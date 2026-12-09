@@ -45,6 +45,10 @@ final class FoundationPlayer: ObservableObject {
     @Published private(set) var shuffleEnabled = false
     @Published private(set) var repeatMode: RepeatMode = .off
     let sessionChanged = PassthroughSubject<Void, Never>()
+    #if DEBUG
+        nonisolated static let failedEndTestTokenKey = "FoundationPlayerFailedEndTestToken"
+        var failedEndProcessedForTesting: ((AVPlayerItem, UUID?) -> Void)?
+    #endif
 
     var history: [FoundationQueueEntry] { selectedIndex.map { Array(queue.prefix($0)) } ?? [] }
     var upcoming: [FoundationQueueEntry] {
@@ -72,7 +76,19 @@ final class FoundationPlayer: ObservableObject {
 
     func removeUpcoming(_ id: UUID) {
         guard upcoming.contains(where: { $0.id == id }) else { return }
+        continuationVisibleIDs?.remove(id)
         rawQueue.removeAll { $0.id == id }
+        sessionChanged.send()
+    }
+
+    /// Explicitly clear played occurrences without replacing the current native item.
+    func clearHistory() {
+        guard let selectedEntryID,
+            let index = rawQueue.firstIndex(where: { $0.id == selectedEntryID }), index > 0
+        else { return }
+        let removed = Set(rawQueue.prefix(index).map(\.id))
+        continuationVisibleIDs?.subtract(removed)
+        rawQueue.removeFirst(index)
         sessionChanged.send()
     }
 
@@ -101,14 +117,79 @@ final class FoundationPlayer: ObservableObject {
         guard snapshot.isValid else { return }
         discardSelection()
         selectedEntryID = nil
+        continuationVisibleIDs = snapshot.visibleEntryIDs.map(Set.init)
         rawQueue = snapshot.entries.map(\.entry)
         // The saved current occurrence stays selected even when an older alternative copy
         // is preferred by the browsing projection; restoration must not jump into history.
         selectedEntryID = rawQueue.first { $0.id == snapshot.selectedEntryID }?.id
+        playbackCollection = snapshot.collection.flatMap { $0.isValid ? $0 : nil }
+        lastPlaybackCollection = snapshot.lastCollection.flatMap { $0.isValid ? $0 : nil }
         shuffleEnabled = snapshot.shuffleEnabled
         repeatMode = snapshot.repeatMode
         state = selectedEntryID == nil ? .idle : .paused
         sessionChanged.send()
+    }
+
+    /// A confirmed Handoff preserves occurrence identity and order. Paused continuation
+    /// retains only a deferred position until the user explicitly requests playback.
+    @discardableResult
+    func continueSession(
+        _ snapshot: FoundationPlaybackSnapshot, position: Double, wasPlaying: Bool,
+        finalPosition: (@MainActor @Sendable () async throws -> Double)? = nil
+    ) -> Bool {
+        guard snapshot.isValid, let selected = snapshot.selectedEntryID,
+            snapshot.entries.contains(where: { $0.id == selected }), position.isFinite,
+            position >= 0, position <= Double(Int64.max / 600) - 1
+        else { return false }
+        restoreSession(snapshot)
+        pausedContinuationPosition = (selected, position)
+        refreshTime()
+        if wasPlaying {
+            select(
+                selected, retainingEndedItem: false, initialPosition: position,
+                finalPosition: finalPosition)
+        }
+        return true
+    }
+
+    /// Reads the native clock at the transfer boundary, not the periodically published UI time.
+    func nativeContinuationPosition(generation expected: UInt64, occurrence: UUID) throws -> Double
+    {
+        guard generation == expected, selectedEntryID == occurrence,
+            selectionTask == nil, initialContinuationSeek == nil,
+            nativePlayer.currentItem?.status == .readyToPlay
+        else { throw FoundationHandoffError.changed }
+        let value = nativePlayer.currentTime().seconds
+        guard value.isFinite, value >= 0, value <= Double(Int64.max / 600) - 1 else {
+            throw FoundationHandoffError.positionUnavailable
+        }
+        return value
+    }
+
+    /// Retirement may cancel only this unstarted continuation, never a newer selection
+    /// or playback that has already completed its readiness/seek boundary.
+    func cancelPendingContinuation(generation expected: UInt64) {
+        guard generation == expected,
+            !(state == .playing && nativePlayer.timeControlStatus == .playing
+                && nativePlayer.rate > 0),
+            initialContinuationSeek?.finalPosition != nil || continuationPositionTask != nil
+                || selectionTask != nil || playTask != nil || wantsPlayback
+        else { return }
+        nativePlayer.currentItem?.cancelPendingSeeks()
+        // Use the existing generation/resource boundary. Keep an already prepared
+        // native item available for the user's new explicit seek or Play command.
+        discardSelection(retainingNativeItem: true)
+        nativePlayer.pause()
+        state = selectedEntryID == nil ? .idle : .paused
+        refreshTime()
+    }
+
+    var continuationGeneration: UInt64 { generation }
+
+    func isNativeContinuationPlaying(generation expected: UInt64, occurrence: UUID) -> Bool {
+        generation == expected && selectedEntryID == occurrence && wantsPlayback
+            && state == .playing && nativePlayer.timeControlStatus == .playing
+            && nativePlayer.rate > 0 && nativePlayer.currentItem?.status == .readyToPlay
     }
 
     @Published private var rawQueue: [FoundationQueueEntry] = [] {
@@ -121,6 +202,23 @@ final class FoundationPlayer: ObservableObject {
     private var observeTrackCopies: ([FoundationItem]) -> Void = { _ in }
     @Published private(set) var queue: [FoundationQueueEntry] = []
     var persistedQueue: [FoundationQueueEntry] { rawQueue }
+    private(set) var playbackCollection: FoundationWidgetSnapshot.Collection?
+    private(set) var lastPlaybackCollection: FoundationWidgetSnapshot.Collection?
+    // A transferred queue keeps its own effective copy selection. Ordinary metadata
+    // learning never changes this queue's visibility or the device's preferences.
+    private var continuationVisibleIDs: Set<UUID>?
+    var persistedVisibleEntryIDs: [UUID]? {
+        continuationVisibleIDs.map { visible in
+            rawQueue.filter { visible.contains($0.id) }.map(\.id)
+        }
+    }
+
+    func clearContinuationVisibilityForPreferenceChange() {
+        guard continuationVisibleIDs != nil else { return }
+        continuationVisibleIDs = nil
+        refreshTrackVisibility()
+        sessionChanged.send()
+    }
 
     func configureTrackProjection(
         project: @escaping ([FoundationItem]) -> [FoundationItem],
@@ -133,8 +231,7 @@ final class FoundationPlayer: ObservableObject {
     }
 
     func refreshTrackVisibility() {
-        let visible = projectedEntries(rawQueue)
-        let visibleIDs = Set(visible.map(\.id))
+        let visibleIDs = continuationVisibleIDs ?? Set(projectedEntries(rawQueue).map(\.id))
         let projection = rawQueue.filter { visibleIDs.contains($0.id) || $0.id == selectedEntryID }
         if projection != queue { queue = projection }
     }
@@ -181,9 +278,17 @@ final class FoundationPlayer: ObservableObject {
 
     @Published private(set) var errorMessage: String?
     @Published private(set) var elapsed: Double = 0
+    /// A requested scrub is presentation intent until the native seek completes.
+    /// Reporting, lyrics and continuation still consume the actual playback clock.
+    @Published private(set) var pendingSeekPosition: Double?
+    var presentationElapsed: Double { pendingSeekPosition ?? elapsed }
+    private var pendingSeekID: UUID?
     @Published private(set) var duration: Double = 0
     @Published private(set) var isInterrupted = false
     let playbackPositionChanged = PassthroughSubject<Void, Never>()
+    /// Explicit commands supersede an outstanding continuation even when state
+    /// already equals the requested value or a native seek has not completed.
+    let playbackCommandReceived = PassthroughSubject<Void, Never>()
 
     // Internal access lets tests await the exact selection, including an obsolete task.
     private(set) var selectionTask: Task<Void, Never>?
@@ -209,6 +314,17 @@ final class FoundationPlayer: ObservableObject {
     func suspendReporting() { reporting?.cancelPending() }
 
     private var generation: UInt64 = 0
+    private var pausedContinuationPosition: (occurrence: UUID, seconds: Double)?
+    private struct InitialContinuationSeek: Sendable {
+        let id = UUID()
+        let generation: UInt64
+        let occurrence: UUID
+        let seconds: Double
+        var issued = false
+        var finalPosition: (@MainActor @Sendable () async throws -> Double)? = nil
+    }
+    private var initialContinuationSeek: InitialContinuationSeek?
+    private var continuationPositionTask: Task<Void, Never>?
     private let resolve: @Sendable (FoundationItem) async throws -> FoundationPlaybackResource
     private var installedResource: FoundationPlaybackResource?
     private let makeItem: (URL) -> AVPlayerItem
@@ -225,9 +341,18 @@ final class FoundationPlayer: ObservableObject {
         private var pendingSessionResumption:
             (generation: UInt64, request: UInt64, item: AVPlayerItem)?
     #endif
-    // AVAudioSession is process-wide; retiring account owners must finish before a new owner activates.
-    private static var lastSessionOperation: Task<Void, Never>?
+    // System players share one process-wide audio-session lane; isolated tests supply their own.
+    final class SessionLane {
+        fileprivate var lastOperation: Task<Void, Never>?
+    }
+    private static let systemSessionLane = SessionLane()
+    private let sessionLane: SessionLane
+    private let diagnostic: @Sendable (String) -> Void
     private let startPlayback: (AVPlayer) -> Void
+    private let seekForUser:
+        @MainActor (AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void) -> Void
+    private let seekForContinuation:
+        @MainActor (AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void) -> Void
     private var isStartingPlayback = false
     private var rejectionDuringStart = false
     private var observations: [NSKeyValueObservation] = []
@@ -275,10 +400,37 @@ final class FoundationPlayer: ObservableObject {
                 else { throw AudioSessionFailure.deactivationDeclined }
             #endif
         },
+        sessionLane: SessionLane? = nil,
+        observeSystemEvents: Bool = true,
+        diagnostic: (@Sendable (String) -> Void)? = nil,
         startPlayback: @escaping (AVPlayer) -> Void = { $0.play() },
+        seekForContinuation:
+            @escaping @MainActor (
+                AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void
+            ) -> Void = { player, time, completion in
+                player.seek(
+                    to: time, toleranceBefore: .zero, toleranceAfter: .zero,
+                    completionHandler: completion)
+            },
+        seekForUser:
+            @escaping @MainActor (
+                AVPlayer, CMTime, @escaping @Sendable (Bool) -> Void
+            ) -> Void = { player, time, completion in
+                player.seek(
+                    to: time, toleranceBefore: .zero, toleranceAfter: .zero,
+                    completionHandler: completion)
+            },
         reportPlayback: (@Sendable (FoundationPlaybackReport) async throws -> Void)? = nil,
         reportingAllowed: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
+        self.sessionLane = sessionLane ?? Self.systemSessionLane
+        #if DEBUG
+            self.diagnostic = diagnostic ?? { FoundationJournal.shared.record($0) }
+        #else
+            self.diagnostic = diagnostic ?? { _ in }
+        #endif
+        self.seekForUser = seekForUser
+        self.seekForContinuation = seekForContinuation
         self.reportingAllowed = reportingAllowed
         if let reportPlayback {
             reporting = FoundationPlaybackReporting { event in
@@ -291,118 +443,104 @@ final class FoundationPlayer: ObservableObject {
         self.activateSession = activateSession
         self.startPlayback = startPlayback
         self.deactivateSession = deactivateSession
-        #if os(iOS)
+        #if os(iOS) || os(macOS)
             // Keep music on the audio route instead of handing video playback to the receiver.
             nativePlayer.allowsExternalPlayback = false
         #endif
         nativePlayer.actionAtItemEnd = .none
-        observations = [
-            nativePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.refreshNativeState() }
-            },
-            nativePlayer.observe(\.status, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in self?.refreshNativeState() }
-            },
-        ]
-        timeObserver = nativePlayer.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refreshTime() }
-        }
-        #if DEBUG
-            notifications.append(
-                NotificationCenter.default.addObserver(
-                    forName: AVPlayerItem.newAccessLogEntryNotification, object: nil, queue: .main
-                ) { [weak self] notification in
-                    guard let item = notification.object as? AVPlayerItem else { return }
-                    Task { @MainActor [weak self] in
-                        guard let self, self.nativePlayer.currentItem === item else { return }
-                        self.recordComparisonAccess(item, retiring: false)
-                    }
-                })
-        #endif
-        notifications.append(
-            NotificationCenter.default.addObserver(
-                forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
-            ) { [weak self] notification in
-                guard let item = notification.object as? AVPlayerItem else { return }
-                Task { @MainActor [weak self] in self?.didReachEnd(item) }
-            })
-        notifications.append(
-            NotificationCenter.default.addObserver(
-                forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main
-            ) { [weak self] notification in
-                guard let item = notification.object as? AVPlayerItem else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.selectionTask == nil,
-                        self.nativePlayer.currentItem === item
-                    else { return }
-                    self.fail(.nativeEnd, error: item.error)
-                }
-            })
-        let rateChangeReasonKey = AVPlayer.rateDidChangeReasonKey
-        notifications.append(
-            NotificationCenter.default.addObserver(
-                forName: AVPlayer.rateDidChangeNotification, object: nativePlayer, queue: .main
-            ) { [weak self] notification in
-                // Only the copied String crosses into the actor; Notification.userInfo is not Sendable.
-                let value = notification.userInfo?[rateChangeReasonKey] as? String
-                MainActor.assumeIsolated {
-                    #if DEBUG
-                        self?.recordSnapshot("native.rate reason=" + Self.rateCategory(value))
-                    #endif
-                    guard let value,
-                        AVPlayer.RateDidChangeReason(rawValue: value) == .setRateFailed
-                    else { return }
-                    self?.reconcileRejectedStart()
-                }
-            })
-        #if os(iOS)
-            notifications.append(
-                NotificationCenter.default.addObserver(
-                    forName: AVAudioSession.didBecomeInactiveNotification,
-                    object: AVAudioSession.sharedInstance(), queue: .main
-                ) { [weak self] notification in
-                    guard
-                        let context = notification.userInfo?[AVAudioSession.deactivationContextKey]
-                            as? AVAudioSession.DeactivationContext
-                    else { return }
-                    // Handle main-queue delivery here, without deferring a pause past a newer command.
-                    MainActor.assumeIsolated {
-                        #if DEBUG
-                            self?.recordSnapshot(
-                                "session.inactive source="
-                                    + Self.deactivationCategory(context.source)
-                                    + " reason="
-                                    + Self.interruptionCategory(context.interruptionContext?.reason)
-                            )
-                        #endif
-                        self?.didDeactivateAudioSession(source: context.source)
-                    }
-                })
-            notifications.append(
-                NotificationCenter.default.addObserver(
-                    forName: AVAudioSession.resumptionRecommendationNotification,
-                    object: AVAudioSession.sharedInstance(), queue: .main
-                ) { [weak self] notification in
-                    guard
-                        let context = notification.userInfo?[AVAudioSession.resumptionContextKey]
-                            as? AVAudioSession.ResumptionContext
-                    else { return }
-                    MainActor.assumeIsolated {
-                        self?.didReceiveSessionResumption(context.recommendation)
-                    }
-                })
+        if observeSystemEvents {
+            observations = [
+                nativePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+                    Task { @MainActor [weak self] in self?.refreshNativeState() }
+                },
+                nativePlayer.observe(\.status, options: [.new]) { [weak self] _, _ in
+                    Task { @MainActor [weak self] in self?.refreshNativeState() }
+                },
+            ]
+            timeObserver = nativePlayer.addPeriodicTimeObserver(
+                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshTime() }
+            }
             #if DEBUG
                 notifications.append(
                     NotificationCenter.default.addObserver(
-                        forName: AVAudioSession.routeChangeNotification,
+                        forName: AVPlayerItem.newAccessLogEntryNotification, object: nil,
+                        queue: .main
+                    ) { [weak self] notification in
+                        guard let item = notification.object as? AVPlayerItem else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.nativePlayer.currentItem === item else { return }
+                            self.recordComparisonAccess(item, retiring: false)
+                        }
+                    })
+            #endif
+            notifications.append(
+                NotificationCenter.default.addObserver(
+                    forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
+                ) { [weak self] notification in
+                    guard let item = notification.object as? AVPlayerItem else { return }
+                    Task { @MainActor [weak self] in self?.didReachEnd(item) }
+                })
+            notifications.append(
+                NotificationCenter.default.addObserver(
+                    forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil,
+                    queue: .main
+                ) { [weak self] notification in
+                    guard let item = notification.object as? AVPlayerItem else { return }
+                    #if DEBUG
+                        let testToken = notification.userInfo?[Self.failedEndTestTokenKey] as? UUID
+                    #endif
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        #if DEBUG
+                            defer { self.failedEndProcessedForTesting?(item, testToken) }
+                        #endif
+                        guard self.selectionTask == nil, self.nativePlayer.currentItem === item
+                        else { return }
+                        self.fail(.nativeEnd, error: item.error)
+                    }
+                })
+            let rateChangeReasonKey = AVPlayer.rateDidChangeReasonKey
+            notifications.append(
+                NotificationCenter.default.addObserver(
+                    forName: AVPlayer.rateDidChangeNotification, object: nativePlayer, queue: .main
+                ) { [weak self] notification in
+                    // Only the copied String crosses into the actor; Notification.userInfo is not Sendable.
+                    let value = notification.userInfo?[rateChangeReasonKey] as? String
+                    MainActor.assumeIsolated {
+                        #if DEBUG
+                            self?.recordSnapshot("native.rate reason=" + Self.rateCategory(value))
+                        #endif
+                        guard let value,
+                            AVPlayer.RateDidChangeReason(rawValue: value) == .setRateFailed
+                        else { return }
+                        self?.reconcileRejectedStart()
+                    }
+                })
+            #if os(iOS)
+                notifications.append(
+                    NotificationCenter.default.addObserver(
+                        forName: AVAudioSession.didBecomeInactiveNotification,
                         object: AVAudioSession.sharedInstance(), queue: .main
                     ) { [weak self] notification in
-                        let raw =
-                            notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                        guard
+                            let context = notification.userInfo?[
+                                AVAudioSession.deactivationContextKey]
+                                as? AVAudioSession.DeactivationContext
+                        else { return }
+                        // Handle main-queue delivery here, without deferring a pause past a newer command.
                         MainActor.assumeIsolated {
-                            self?.recordSnapshot("session.route reason=" + Self.routeCategory(raw))
+                            #if DEBUG
+                                self?.recordSnapshot(
+                                    "session.inactive source="
+                                        + Self.deactivationCategory(context.source)
+                                        + " reason="
+                                        + Self.interruptionCategory(
+                                            context.interruptionContext?.reason)
+                                )
+                            #endif
+                            self?.didDeactivateAudioSession(source: context.source)
                         }
                     })
                 notifications.append(
@@ -410,23 +548,52 @@ final class FoundationPlayer: ObservableObject {
                         forName: AVAudioSession.resumptionRecommendationNotification,
                         object: AVAudioSession.sharedInstance(), queue: .main
                     ) { [weak self] notification in
-                        let context =
-                            notification.userInfo?[AVAudioSession.resumptionContextKey]
-                            as? AVAudioSession.ResumptionContext
+                        guard
+                            let context = notification.userInfo?[
+                                AVAudioSession.resumptionContextKey]
+                                as? AVAudioSession.ResumptionContext
+                        else { return }
                         MainActor.assumeIsolated {
-                            self?.recordSnapshot(
-                                "session.resumption recommendation="
-                                    + Self.resumptionCategory(context?.recommendation))
+                            self?.didReceiveSessionResumption(context.recommendation)
                         }
                     })
+                #if DEBUG
+                    notifications.append(
+                        NotificationCenter.default.addObserver(
+                            forName: AVAudioSession.routeChangeNotification,
+                            object: AVAudioSession.sharedInstance(), queue: .main
+                        ) { [weak self] notification in
+                            let raw =
+                                notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                            MainActor.assumeIsolated {
+                                self?.recordSnapshot(
+                                    "session.route reason=" + Self.routeCategory(raw))
+                            }
+                        })
+                    notifications.append(
+                        NotificationCenter.default.addObserver(
+                            forName: AVAudioSession.resumptionRecommendationNotification,
+                            object: AVAudioSession.sharedInstance(), queue: .main
+                        ) { [weak self] notification in
+                            let context =
+                                notification.userInfo?[AVAudioSession.resumptionContextKey]
+                                as? AVAudioSession.ResumptionContext
+                            MainActor.assumeIsolated {
+                                self?.recordSnapshot(
+                                    "session.resumption recommendation="
+                                        + Self.resumptionCategory(context?.recommendation))
+                            }
+                        })
+                #endif
             #endif
-        #endif
+        }
     }
 
     isolated deinit {
         reporting?.invalidate()
         playTask?.cancel()
         selectionTask?.cancel()
+        continuationPositionTask?.cancel()
         if let timeObserver { nativePlayer.removeTimeObserver(timeObserver) }
         notifications.forEach(NotificationCenter.default.removeObserver)
         nativePlayer.pause()
@@ -435,12 +602,16 @@ final class FoundationPlayer: ObservableObject {
         if let resource = installedResource { Task { await resource.release() } }
     }
 
-    func setQueue(_ items: [FoundationItem], selectedIndex: Int) {
+    func setQueue(
+        _ items: [FoundationItem], selectedIndex: Int, collection: FoundationItem? = nil
+    ) {
         #if DEBUG
             recordSnapshot("command.setQueue")
         #endif
         guard items.allSatisfy({ $0.kind == .track }) else { return }
         if items.isEmpty {
+            playbackCollection = nil
+            continuationVisibleIDs = nil
             discardSelection()
             selectedEntryID = nil
             rawQueue = []
@@ -449,6 +620,8 @@ final class FoundationPlayer: ObservableObject {
             return
         }
         guard items.indices.contains(selectedIndex) else { return }
+        playbackCollection = collection.flatMap(FoundationWidgetSnapshot.Collection.init)
+        if let playbackCollection { lastPlaybackCollection = playbackCollection }
         // Tracks preceding the tapped row were not selected and must not become history.
         var replacements = items[selectedIndex...].map { FoundationQueueEntry(item: $0) }
         observeTrackCopies(items)
@@ -474,6 +647,7 @@ final class FoundationPlayer: ObservableObject {
         }
         discardSelection()
         selectedEntryID = nil
+        continuationVisibleIDs = nil
         rawQueue = retained + replacements
         // An old alternative copy may win the normal duplicate projection. Keep the explicitly
         // requested new occurrence visible as current before select validates its identity.
@@ -488,11 +662,15 @@ final class FoundationPlayer: ObservableObject {
         observeTrackCopies(items)
         let entries = projectedEntries(items.map { FoundationQueueEntry(item: $0) })
         guard !entries.isEmpty else { return }
+        // Manual extension can mix unrelated content. Keep the recent collection,
+        // but do not claim this mixed queue is still that collection's playback.
+        playbackCollection = nil
         let insertion =
             position == .next
             ? selectedEntryID.flatMap { id in rawQueue.firstIndex { $0.id == id }.map { $0 + 1 } }
                 ?? 0
             : rawQueue.endIndex
+        continuationVisibleIDs?.formUnion(entries.map(\.id))
         rawQueue.insert(contentsOf: entries, at: insertion)
         if selectedEntryID == nil { select(entries[0].id) }
         sessionChanged.send()
@@ -511,8 +689,19 @@ final class FoundationPlayer: ObservableObject {
 
     /// Natural successors replace the exhausted item directly, preserving native playback continuity.
     /// Manual selections retain their existing immediate-discard behavior.
-    private func select(_ id: UUID, retainingEndedItem: Bool) {
+    private func select(
+        _ id: UUID, retainingEndedItem: Bool, initialPosition: Double? = nil,
+        finalPosition: (@MainActor @Sendable () async throws -> Double)? = nil
+    ) {
         guard let entry = queue.first(where: { $0.id == id }) else { return }
+        if let previous = selectedEntryID,
+            let oldIndex = rawQueue.firstIndex(where: { $0.id == previous }),
+            let nextIndex = rawQueue.firstIndex(where: { $0.id == id }), nextIndex < oldIndex
+        {
+            // Retained earlier history may belong to another collection. Conservatively
+            // lose this presentation optimization on Back/history/repeat wrap, not the queue.
+            playbackCollection = nil
+        }
         discardSelection(retainingNativeItem: retainingEndedItem)
         isInterrupted = false
         if selectedEntryID != id { selectedEntryID = id }
@@ -520,6 +709,11 @@ final class FoundationPlayer: ObservableObject {
         wantsPlayback = true
         state = .loading
         let selectionGeneration = generation
+        if let initialPosition {
+            initialContinuationSeek = .init(
+                generation: selectionGeneration, occurrence: id, seconds: initialPosition,
+                finalPosition: finalPosition)
+        }
         let resolve = resolve
         #if DEBUG
             comparisonAccessEvents = 0
@@ -554,7 +748,13 @@ final class FoundationPlayer: ObservableObject {
                     self.recordSnapshot("item.installed")
                 #endif
                 self.selectionTask = nil
-                if self.wantsPlayback { self.play() } else { self.refreshNativeState() }
+                if self.initialContinuationSeek != nil {
+                    self.refreshNativeState()
+                } else if self.wantsPlayback {
+                    self.play(allowSessionResumption: true)
+                } else {
+                    self.refreshNativeState()
+                }
             } catch {
                 guard let self, self.generation == selectionGeneration else { return }
                 self.selectionTask = nil
@@ -602,22 +802,52 @@ final class FoundationPlayer: ObservableObject {
 
     /// A completed user scrub applies only to the occurrence that began the gesture.
     func seek(to seconds: Double, entryID: UUID) {
+        guard entryID == selectedEntryID, seconds.isFinite else { return }
+        playbackCommandReceived.send()
+        if let deferred = pausedContinuationPosition, deferred.occurrence == entryID,
+            nativePlayer.currentItem == nil
+        {
+            guard seconds <= Double(Int64.max / 600) - 1 else { return }
+            let requested = max(0, seconds)
+            pausedContinuationPosition = (
+                entryID, duration > 0 ? min(requested, duration) : requested
+            )
+            refreshTime()
+            playbackPositionChanged.send()
+            return
+        }
+        if let pending = initialContinuationSeek, pending.occurrence == entryID {
+            guard seconds <= Double(Int64.max / 600) - 1 else { return }
+            nativePlayer.currentItem?.cancelPendingSeeks()
+            continuationPositionTask?.cancel()
+            continuationPositionTask = nil
+            initialContinuationSeek = .init(
+                generation: generation, occurrence: entryID, seconds: max(0, seconds))
+            refreshNativeState()
+            playbackPositionChanged.send()
+            return
+        }
         guard entryID == selectedEntryID, seconds.isFinite, duration > 0,
             nativePlayer.currentItem?.status == .readyToPlay
         else { return }
         let target = CMTime(seconds: min(max(0, seconds), duration), preferredTimescale: 600)
         let seekGeneration = generation
+        let requestID = UUID()
+        pendingSeekID = requestID
+        pendingSeekPosition = target.seconds
         #if DEBUG
             let direction =
                 target.seconds < nativePlayer.currentTime().seconds ? "backward" : "forward"
-            FoundationTrace.event("seek.request direction=\(direction)")
+            diagnostic("seek.request direction=\(direction)")
         #endif
-        nativePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
+        seekForUser(nativePlayer, target) {
             [weak self] finished in
             Task { @MainActor in
                 guard let self, self.selectedEntryID == entryID,
-                    self.generation == seekGeneration
+                    self.generation == seekGeneration, self.pendingSeekID == requestID
                 else { return }
+                self.pendingSeekID = nil
+                self.pendingSeekPosition = nil
                 self.refreshTime()
                 if finished {
                     self.reporting?.progress(
@@ -626,7 +856,7 @@ final class FoundationPlayer: ObservableObject {
                 self.playbackPositionChanged.send()
                 #if DEBUG
                     let reached = abs(self.nativePlayer.currentTime().seconds - target.seconds) < 1
-                    FoundationTrace.event(
+                    self.diagnostic(
                         "seek.complete direction=\(direction) finished=\(finished ? 1 : 0) current=1 reached=\(reached ? 1 : 0)"
                     )
                 #endif
@@ -636,6 +866,13 @@ final class FoundationPlayer: ObservableObject {
 
     /// A newly selected policy must not leave an old remote asset fetching on cellular.
     /// Keep the selected queue occurrence; the next explicit Play constructs a fresh asset.
+    func enterOfflineMode() {
+        // Also retire unresolved remote preparations, but leave an installed local lease playing.
+        guard installedResource?.url.isFileURL != true || selectionTask != nil else { return }
+        discardSelection()
+        state = .idle
+    }
+
     func invalidateRemoteItemForPolicyChange() {
         guard installedResource?.url.isFileURL == false else { return }
         discardSelection()
@@ -650,7 +887,7 @@ final class FoundationPlayer: ObservableObject {
         #if DEBUG
             recordSnapshot("command.stop")
         #endif
-        let previous = Self.lastSessionOperation
+        let previous = sessionLane.lastOperation
         let deactivate = deactivateSession
         let stopGeneration = generation
         sessionTask = Task { [weak self] in
@@ -660,7 +897,7 @@ final class FoundationPlayer: ObservableObject {
                 self.errorMessage = "Audio session could not be released. Try playback again."
             }
         }
-        Self.lastSessionOperation = sessionTask
+        sessionLane.lastOperation = sessionTask
     }
 
     private var selectedIndex: Int? { queue.firstIndex { $0.id == selectedEntryID } }
@@ -668,6 +905,7 @@ final class FoundationPlayer: ObservableObject {
     /// Requests playback explicitly, retaining the current occurrence when native start was rejected.
     /// Repeated commands during an active start do not reactivate the session or replace the item.
     func play() {
+        playbackCommandReceived.send()
         play(allowSessionResumption: true)
     }
 
@@ -676,6 +914,11 @@ final class FoundationPlayer: ObservableObject {
         #if DEBUG
             recordSnapshot("command.play")
         #endif
+        if initialContinuationSeek != nil {
+            wantsPlayback = true
+            refreshNativeState()
+            return
+        }
         if state == .failed, let selectedEntryID {
             select(selectedEntryID)
             return
@@ -688,7 +931,10 @@ final class FoundationPlayer: ObservableObject {
         }
         guard let item = nativePlayer.currentItem else {
             if let selectedEntryID {
-                select(selectedEntryID)
+                let position = pausedContinuationPosition.flatMap {
+                    $0.occurrence == selectedEntryID ? $0.seconds : nil
+                }
+                select(selectedEntryID, retainingEndedItem: false, initialPosition: position)
             }
             return
         }
@@ -706,15 +952,18 @@ final class FoundationPlayer: ObservableObject {
         playRequest &+= 1
         let request = playRequest
         let selectionGeneration = generation
-        let previous = Self.lastSessionOperation
+        let previous = sessionLane.lastOperation
         let activate = activateSession
+        #if DEBUG
+            let diagnostic = diagnostic
+        #endif
         let task = Task { [weak self] in
             #if DEBUG
-                FoundationTrace.event("audioSession.previous.wait")
+                diagnostic("audioSession.previous.wait")
             #endif
             await previous?.value
             #if DEBUG
-                FoundationTrace.event("audioSession.previous.completed")
+                diagnostic("audioSession.previous.completed")
             #endif
             defer {
                 if self?.playRequest == request { self?.playTask = nil }
@@ -728,11 +977,11 @@ final class FoundationPlayer: ObservableObject {
                     return
                 }
                 #if DEBUG
-                    FoundationTrace.event("audioSession.activation.started")
+                    diagnostic("audioSession.activation.started")
                 #endif
                 try await activate()
                 #if DEBUG
-                    FoundationTrace.event("audioSession.activation.completed")
+                    diagnostic("audioSession.activation.completed")
                 #endif
                 try Task.checkCancellation()
                 guard let self, self.generation == selectionGeneration,
@@ -779,7 +1028,7 @@ final class FoundationPlayer: ObservableObject {
         }
         playTask = task
         sessionTask = task
-        Self.lastSessionOperation = task
+        sessionLane.lastOperation = task
     }
 
     private enum AudioSessionFailure: Error {
@@ -848,6 +1097,10 @@ final class FoundationPlayer: ObservableObject {
     /// Cancels playback intent, including a pending resolution, without discarding the occurrence.
     /// A later explicit Play may resume the same item; inactivity never resumes it automatically.
     func pause() {
+        playbackCommandReceived.send()
+        if initialContinuationSeek?.finalPosition != nil || continuationPositionTask != nil {
+            cancelPendingContinuation(generation: generation)
+        }
         isInterrupted = false
         #if DEBUG
             recordSnapshot("command.pause")
@@ -891,6 +1144,12 @@ final class FoundationPlayer: ObservableObject {
     }
 
     private func discardSelection(retainingNativeItem: Bool = false) {
+        pendingSeekID = nil
+        pendingSeekPosition = nil
+        continuationPositionTask?.cancel()
+        continuationPositionTask = nil
+        pausedContinuationPosition = nil
+        initialContinuationSeek = nil
         #if DEBUG
             if let item = nativePlayer.currentItem { recordComparisonAccess(item, retiring: true) }
         #endif
@@ -948,6 +1207,44 @@ final class FoundationPlayer: ObservableObject {
             fail(.nativeItem, error: item.error)
             return
         }
+        if var pending = initialContinuationSeek {
+            guard pending.generation == generation, pending.occurrence == selectedEntryID else {
+                initialContinuationSeek = nil
+                return
+            }
+            state = wantsPlayback ? .loading : .paused
+            guard !pending.issued, item.status == .readyToPlay else { return }
+            pending.issued = true
+            initialContinuationSeek = pending
+            if let finalPosition = pending.finalPosition {
+                let request = pending
+                continuationPositionTask = Task { [weak self] in
+                    do {
+                        let seconds = try await finalPosition()
+                        try Task.checkCancellation()
+                        guard let self, self.matchesContinuation(request, item: item) else {
+                            return
+                        }
+                        self.continuationPositionTask = nil
+                        guard seconds.isFinite, seconds >= 0,
+                            seconds <= Double(Int64.max / 600) - 1
+                        else { throw FoundationHandoffError.positionUnavailable }
+                        self.issueContinuationSeek(request, item: item, seconds: seconds)
+                    } catch {
+                        guard !Task.isCancelled, let self,
+                            self.matchesContinuation(request, item: item)
+                        else { return }
+                        self.continuationPositionTask = nil
+                        self.fail(.resolution, error: nil)
+                        self.errorMessage =
+                            FoundationHandoffError.positionUnavailable.errorDescription
+                    }
+                }
+            } else {
+                issueContinuationSeek(pending, item: item, seconds: pending.seconds)
+            }
+            return
+        }
         #if os(iOS)
             if pendingSessionResumption != nil, wantsPlayback {
                 state = .waiting
@@ -975,6 +1272,39 @@ final class FoundationPlayer: ObservableObject {
         reporting?.progress(position: elapsed, paused: !wantsPlayback)
     }
 
+    private func matchesContinuation(_ request: InitialContinuationSeek, item: AVPlayerItem) -> Bool
+    {
+        generation == request.generation && selectedEntryID == request.occurrence
+            && initialContinuationSeek?.id == request.id && nativePlayer.currentItem === item
+    }
+
+    private func issueContinuationSeek(
+        _ request: InitialContinuationSeek, item: AVPlayerItem, seconds: Double
+    ) {
+        guard matchesContinuation(request, item: item) else { return }
+        let length = item.duration.seconds
+        let target = length.isFinite && length > 0 ? min(seconds, length) : seconds
+        seekForContinuation(
+            nativePlayer, CMTime(seconds: target, preferredTimescale: 600)
+        ) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.matchesContinuation(request, item: item) else { return }
+                self.initialContinuationSeek = nil
+                self.refreshTime()
+                guard finished else {
+                    self.fail(.resolution, error: nil)
+                    self.errorMessage = FoundationHandoffError.positionUnavailable.errorDescription
+                    return
+                }
+                if self.wantsPlayback {
+                    self.play(allowSessionResumption: true)
+                } else {
+                    self.refreshNativeState()
+                }
+            }
+        }
+    }
+
     private func finishReporting() {
         let position = nativePlayer.currentTime().seconds
         reporting?.stop(position: position.isFinite ? max(0, position) : elapsed)
@@ -982,6 +1312,14 @@ final class FoundationPlayer: ObservableObject {
 
     private func refreshTime() {
         guard selectionTask == nil else { return }
+        if nativePlayer.currentItem == nil, let deferred = pausedContinuationPosition,
+            deferred.occurrence == selectedEntryID
+        {
+            elapsed = deferred.seconds
+            let length = queue.first(where: { $0.id == deferred.occurrence })?.item.duration ?? 0
+            duration = length.isFinite ? max(0, length) : 0
+            return
+        }
         let seconds = nativePlayer.currentTime().seconds
         let length = nativePlayer.currentItem?.duration.seconds ?? 0
         elapsed = seconds.isFinite ? max(0, seconds) : 0
@@ -996,6 +1334,8 @@ final class FoundationPlayer: ObservableObject {
         #if DEBUG
             recordSnapshot("item.ended")
         #endif
+        pendingSeekID = nil
+        pendingSeekPosition = nil
         finishReporting()
         let successor: UUID?
         if repeatMode == .one {
@@ -1022,6 +1362,12 @@ final class FoundationPlayer: ObservableObject {
     }
 
     private func fail(_ category: FailureCategory, error: Error?) {
+        pendingSeekID = nil
+        pendingSeekPosition = nil
+        continuationPositionTask?.cancel()
+        continuationPositionTask = nil
+        initialContinuationSeek = nil
+        pausedContinuationPosition = nil
         finishReporting()
         cancelPendingPlay()
         wantsPlayback = false
@@ -1107,6 +1453,7 @@ final class FoundationPlayer: ObservableObject {
             comparisonAccessEvents += 1
             let selectedGeneration = comparisonInstalledGeneration ?? generation
             let method = installedResource?.source.delivery.rawValue ?? "unknown"
+            let diagnostic = diagnostic
             item.fetchAccessLog { log in
                 guard let event = log?.events.last else { return }
                 let observed: String
@@ -1116,7 +1463,7 @@ final class FoundationPlayer: ObservableObject {
                 case "LIVE": observed = "live"
                 default: observed = "unknown"
                 }
-                FoundationJournal.shared.record(
+                diagnostic(
                     "player.comparison.access generation=\(selectedGeneration) requestedDelivery=\(method) "
                         + "retiring=\(retiring ? 1 : 0) observedType=\(observed) "
                         + "bytes=\(event.numberOfBytesTransferred) requests=\(event.numberOfMediaRequests) "
@@ -1166,7 +1513,7 @@ final class FoundationPlayer: ObservableObject {
                     Int((ProcessInfo.processInfo.systemUptime - $0) * 1000)
                 } ?? -1
             let delivery = installedResource?.source.delivery.rawValue ?? "unresolved"
-            FoundationJournal.shared.record(
+            diagnostic(
                 "player.\(event) generation=\(generation) state=\(state.rawValue) "
                     + "item=\(itemStatus) control=\(control) wait=\(reason) intent=\(wantsPlayback ? 1 : 0) "
                     + "selectionMs=\(selectionMs) requestedDelivery=\(delivery)"
@@ -1238,6 +1585,31 @@ struct FoundationPlaybackSnapshot: Codable {
     let selectedEntryID: UUID?
     let shuffleEnabled: Bool
     let repeatMode: FoundationPlayer.RepeatMode
+    let visibleEntryIDs: [UUID]?
+    var collection: FoundationWidgetSnapshot.Collection? = nil
+    var lastCollection: FoundationWidgetSnapshot.Collection? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case version, entries, selectedEntryID, shuffleEnabled, repeatMode, visibleEntryIDs
+        case collection, lastCollection
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        entries = try values.decode([Entry].self, forKey: .entries)
+        selectedEntryID = try values.decodeIfPresent(UUID.self, forKey: .selectedEntryID)
+        shuffleEnabled = try values.decode(Bool.self, forKey: .shuffleEnabled)
+        repeatMode = try values.decode(FoundationPlayer.RepeatMode.self, forKey: .repeatMode)
+        visibleEntryIDs = try values.decodeIfPresent([UUID].self, forKey: .visibleEntryIDs)
+        // Optional widget context must never invalidate an otherwise restorable queue.
+        collection =
+            (try? values.decode(FoundationWidgetSnapshot.Collection.self, forKey: .collection))
+            .flatMap { $0.isValid ? $0 : nil }
+        lastCollection =
+            (try? values.decode(FoundationWidgetSnapshot.Collection.self, forKey: .lastCollection))
+            .flatMap { $0.isValid ? $0 : nil }
+    }
 
     @MainActor init(player: FoundationPlayer) {
         version = 1
@@ -1245,10 +1617,34 @@ struct FoundationPlaybackSnapshot: Codable {
         selectedEntryID = player.selectedEntryID
         shuffleEnabled = player.shuffleEnabled
         repeatMode = player.repeatMode
+        visibleEntryIDs = player.persistedVisibleEntryIDs
+        collection = player.playbackCollection
+        lastCollection = player.lastPlaybackCollection
+    }
+
+    init(
+        entries: [FoundationQueueEntry], selectedEntryID: UUID, shuffleEnabled: Bool,
+        repeatMode: FoundationPlayer.RepeatMode, visibleEntryIDs: [UUID]? = nil
+    ) {
+        version = 1
+        self.entries = entries.map(Entry.init)
+        self.selectedEntryID = selectedEntryID
+        self.shuffleEnabled = shuffleEnabled
+        self.repeatMode = repeatMode
+        self.visibleEntryIDs = visibleEntryIDs
     }
 
     var isValid: Bool {
         version == 1 && Set(entries.map(\.id)).count == entries.count
             && (selectedEntryID == nil || entries.contains { $0.id == selectedEntryID })
+            && validVisibility
+    }
+
+    private var validVisibility: Bool {
+        guard let visibleEntryIDs else { return true }
+        let visible = Set(visibleEntryIDs)
+        return visible.count == visibleEntryIDs.count
+            && entries.filter { visible.contains($0.id) }.map(\.id) == visibleEntryIDs
+            && (selectedEntryID.map { visible.contains($0) } ?? true)
     }
 }

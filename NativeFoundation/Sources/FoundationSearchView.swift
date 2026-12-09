@@ -1,7 +1,62 @@
 import SwiftUI
 
+/// An explicit submit applies only to the current query and metadata/account scope.
+struct FoundationSearchSubmission: Equatable {
+    let query: String
+    let metadataScope: String
+    private let identity = UUID()
+
+    init(query: String, metadataScope: String) {
+        self.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.metadataScope = metadataScope
+    }
+
+    func matches(query: String, metadataScope: String) -> Bool {
+        self.query == query && self.metadataScope == metadataScope
+    }
+}
+
+/// The view's existing query task owns the debounce; submitting cannot restart a live resolver.
+struct FoundationSearchTypingState {
+    private(set) var hasStarted = false
+    private(set) var immediate = false
+    private(set) var revision = 0
+
+    mutating func submit(
+        _ submission: FoundationSearchSubmission?, query: String, metadataScope: String
+    ) {
+        guard !hasStarted, !immediate,
+            submission?.matches(query: query, metadataScope: metadataScope) == true
+        else { return }
+        immediate = true
+        revision += 1
+    }
+
+    mutating func begin() { hasStarted = true }
+}
+
 /// Native search controls with the existing catalog owner, rows and destinations.
 struct FoundationSearchView<Profile: View>: View {
+    /// Replace from an already-resolved page, even when a retained partial query loaded before.
+    /// This loader performs no provider reads and preserves old rows until replacement is ready.
+    @MainActor
+    static func replaceDirectSnapshot(
+        _ direct: FoundationSearchResolver.DirectSection, in model: FoundationBrowseModel
+    ) async throws {
+        try Task.checkCancellation()
+        model.request(.refresh)
+        await model.loadPending { _ in
+            if let error = direct.error { throw error }
+            return direct.page
+        }
+        try Task.checkCancellation()
+    }
+
+    private struct OverviewIdentity: Hashable {
+        let query: String
+        let metadataScope: String
+        let localOnly: Bool
+    }
     @EnvironmentObject private var connectivity: FoundationConnectivity
     let profile: Profile
     @Environment(\.foundationReduceMotion) private var reduceMotion
@@ -14,10 +69,13 @@ struct FoundationSearchView<Profile: View>: View {
     @State private var openedCategory: FoundationSearchCategorySelection?
     let library: any FoundationLibrary
     @ObservedObject var player: FoundationPlayer
-    @ObservedObject var genres: FoundationBrowseModel
     @Binding var query: String
     let isActive: Bool
     let activation: Int
+    var submission: FoundationSearchSubmission? = nil
+    var submitSearch: () -> Void = {}
+    let openLocalLibrary: () -> Void
+    let isCurrentCatalog: @MainActor (FoundationComposedCatalogModel.Context) -> Bool
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -28,9 +86,13 @@ struct FoundationSearchView<Profile: View>: View {
             } else {
                 FoundationSearchOverview(
                     query: term, library: library, player: player, isActive: isActive,
-                    openedItem: $openedItem, openCategory: { openedCategory = $0 }
+                    submission: submission, openedItem: $openedItem,
+                    openCategory: { openedCategory = $0 }
                 )
-                .id(term + (connectivity.localOnly ? "-local" : "-online"))
+                .id(
+                    OverviewIdentity(
+                        query: term, metadataScope: library.metadataScopeID,
+                        localOnly: connectivity.localOnly))
             }
         }
         // The destination owner survives replacement of query-scoped result models.
@@ -43,15 +105,60 @@ struct FoundationSearchView<Profile: View>: View {
                 set: { if !$0 { openedCategory = nil } })
         ) {
             if let category = openedCategory {
-                FoundationSearchCategory(
-                    title: category.title, query: term, kind: category.kind,
-                    library: library, player: player, isActive: isActive,
-                    initialPage: category.page, initialLocalOnly: category.localOnly,
-                    musicContext: category.musicContext,
-                    initialIncompleteCoverage: category.incompleteCoverage)
+                if category.kind == .genre {
+                    FoundationPrimaryGenresView(
+                        library: library, player: player, isActive: isActive,
+                        context: .libraryRows, initialQuery: term
+                    )
+                    .foundationCatalogHeader("Genres")
+                } else if category.kind == .track {
+                    FoundationComposedSongsView(
+                        query: .search(text: term, kind: .track), library: library, player: player,
+                        isActive: isActive, initialFilter: .all,
+                        openLocalLibrary: openLocalLibrary,
+                        isCurrent: { context in
+                            context.query == .search(text: term, kind: .track)
+                                && openedCategory?.kind == .track && isCurrentCatalog(context)
+                        },
+                        initialSearchSeed: category.searchSeed(for: term, library: library),
+                        searchCoverageMessage: category.coverageMessage,
+                        returnToSearch: { openedCategory = nil }
+                    ) { active, presented in
+                        FoundationSearchCategory(
+                            title: category.title, query: term, kind: .track,
+                            library: library, player: player, isActive: active,
+                            initialPage: category.page, initialLocalOnly: category.localOnly,
+                            initialFallbackCursor: category.fallbackCursor,
+                            allowsInitialSeed: category.allowsSnapshot(for: term, library: library),
+                            searchCoverageMessage: category.coverageMessage,
+                            returnToSearch: { openedCategory = nil },
+                            showsContent: presented)
+                    }
+                } else if let context = category.musicContext, let model = category.contentModel {
+                    FoundationPlaylistLookupView(
+                        title: category.title, context: context, model: model,
+                        library: library, player: player, isActive: isActive
+                    )
+                    .id(category.title + library.metadataScopeID)
+                } else {
+                    FoundationSearchCategory(
+                        title: category.title, query: term, kind: category.kind,
+                        library: library, player: player, isActive: isActive,
+                        initialPage: category.page, initialLocalOnly: category.localOnly,
+                        initialFallbackCursor: category.fallbackCursor,
+                        allowsInitialSeed: category.allowsSnapshot(for: term, library: library),
+                        musicContext: category.musicContext,
+                        initialIncompleteCoverage: category.incompleteCoverage,
+                        searchCoverageMessage: category.coverageMessage,
+                        returnToSearch: { openedCategory = nil })
+                }
             }
         }
         .onChange(of: query) { _, _ in
+            openedItem = nil
+            openedCategory = nil
+        }
+        .onChange(of: library.metadataScopeID) { _, _ in
             openedItem = nil
             openedCategory = nil
         }
@@ -91,6 +198,7 @@ struct FoundationSearchView<Profile: View>: View {
             .focused($searchFocused)
             .autocorrectionDisabled()
             .submitLabel(.search)
+            .onSubmit(of: .search, submitSearch)
             #if os(iOS)
                 .textInputAutocapitalization(.never)
             #endif
@@ -170,166 +278,9 @@ struct FoundationSearchView<Profile: View>: View {
     }
 
     private var genreGrid: some View {
-        FoundationGenreIndex(
-            genres: genres, library: library, player: player, isActive: isActive,
-            openItem: { openedItem = $0 }, loader: { _ in try await library.searchGenres() })
-    }
-}
-
-/// Search and Library share card layout, ownership, pagination and local recovery.
-struct FoundationGenreIndex: View {
-    @EnvironmentObject private var connectivity: FoundationConnectivity
-    @EnvironmentObject private var downloads: FoundationDownloads
-    @ObservedObject var genres: FoundationBrowseModel
-    let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
-    let isActive: Bool
-    var openItem: ((FoundationItem) -> Void)? = nil
-    let loader: (Int) async throws -> FoundationPage
-    @EnvironmentObject private var actions: FoundationLibraryActions
-    @State private var isVisible = false
-    @State private var genreRevision = 0
-    @State private var openedGenre: FoundationItem?
-    #if DEBUG
-        @Environment(\.foundationTraceOrigin) private var traceOrigin
-    #endif
-
-    private var visibleGenres: [FoundationItem] {
-        connectivity.localOnly
-            ? genres.items.filter { !downloads.browseTracks(for: $0).isEmpty } : genres.items
-    }
-
-    private var genreColumns: [GridItem] {
-        #if os(macOS)
-            [GridItem(.adaptive(minimum: 128, maximum: 168), spacing: 12)]
-        #else
-            [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
-        #endif
-    }
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 16) {
-                if connectivity.hasConnectionIssue || genres.hasConnectionIssue {
-                    FoundationOfflineNotice()
-                }
-                LazyVGrid(columns: genreColumns, spacing: 12) {
-                    ForEach(Array(visibleGenres.enumerated()), id: \.offset) { _, genre in
-                        FoundationGenreCard(
-                            genre: genre, library: library,
-                            isActive: isActive && isVisible, open: { openGenre(genre) }
-                        )
-                        .contextMenu {
-                            FoundationItemMenu(
-                                item: genre, actions: actions, initialFavorite: nil,
-                                open: { openGenre(genre) })
-                        }
-                    }
-                }
-                if genres.nextStartIndex != nil {
-                    Button("Load more") { reloadGenres(.more) }.disabled(
-                        genres.isLoading || connectivity.localOnly)
-                }
-                if genres.isLoading, !connectivity.localOnly {
-                    FoundationLoadingPlaceholder(layout: .genreCards)
-                }
-                if genres.loaded, genres.items.isEmpty, !connectivity.hasConnectionIssue,
-                    !genres.hasConnectionIssue
-                {
-                    Text("No genres found.")
-                }
-                if let error = genres.errorMessage, !genres.hasConnectionIssue,
-                    !connectivity.localOnly
-                {
-                    Text(error).foregroundStyle(.red)
-                    Button("Retry") { reloadGenres(genres.retryRequest) }.disabled(
-                        connectivity.localOnly)
-                }
-                if let error = actions.pinErrorMessage { Text(error).foregroundStyle(.red) }
-            }.padding(.horizontal).padding(.bottom)
-        }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
-        .foundationCollectionDestination(
-            item: $openedGenre, library: library, player: player, isActive: isActive
-        )
-        .onChange(of: connectivity.successfulRetryRevision) { _, _ in
-            guard isActive, isVisible else { return }
-            genres.request(.refresh)
-            genreRevision += 1
-        }
-        .task(id: "\(isActive && isVisible)-\(connectivity.localOnly)-\(genreRevision)") {
-            guard isActive, isVisible else { return }
-            #if DEBUG
-                await FoundationTrace.withPage(origin: traceOrigin, page: .genreIndex) {
-                    await genres.refreshVisible(
-                        allowsNetwork: !connectivity.localOnly, using: loader)
-                }
-            #else
-                await genres.refreshVisible(allowsNetwork: !connectivity.localOnly, using: loader)
-            #endif
-        }
-    }
-
-    private func openGenre(_ item: FoundationItem) {
-        if let openItem { openItem(item) } else { openedGenre = item }
-    }
-
-    private func reloadGenres(_ request: FoundationBrowseModel.Request) {
-        guard !connectivity.localOnly else { return }
-        genres.request(request)
-        genreRevision += 1
-    }
-}
-
-struct FoundationGenreCard: View {
-    let genre: FoundationItem
-    let library: any FoundationLibrary
-    let isActive: Bool
-    let open: () -> Void
-    var artworkItem: FoundationItem? = nil
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var tint = Color.indigo
-    @State private var isVisible = false
-
-    var body: some View {
-        Button(action: open) {
-            ZStack(alignment: .bottomLeading) {
-                if dynamicTypeSize.isAccessibilitySize {
-                    Color.clear.frame(minHeight: 150)
-                } else {
-                    Color.clear.aspectRatio(1.6, contentMode: .fit)
-                }
-                Text(genre.title).font(.headline).foregroundStyle(.white)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2).padding(12)
-            }
-            .background {
-                GeometryReader { geometry in
-                    ZStack {
-                        FoundationCatalogArtwork(
-                            item: artworkItem ?? genre, library: library,
-                            isActive: isActive && isVisible, size: geometry.size.width,
-                            sampledColor: $tint
-                        )
-                        .id((artworkItem ?? genre).sharedArtworkIdentity)
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .clipped()
-                        LinearGradient(
-                            stops: [
-                                .init(color: tint.opacity(0.2), location: 0),
-                                .init(color: tint.opacity(0.55), location: 0.55),
-                                .init(color: tint.opacity(0.9), location: 0.85),
-                                .init(color: tint, location: 1),
-                            ], startPoint: .topTrailing, endPoint: .bottomLeading)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(genre.title)
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
+        FoundationPrimaryGenresView(
+            library: library, player: player, isActive: isActive, context: .cards,
+            openItem: { openedItem = $0 })
     }
 }
 
@@ -341,9 +292,31 @@ private struct FoundationSearchCategorySelection {
     let localOnly: Bool
     var musicContext: FoundationMusicSearchContext? = nil
     var incompleteCoverage = false
+    var contentModel: FoundationPlaylistLookupModel? = nil
+    var seedQuery: String? = nil
+    var seedMetadataScope: String? = nil
+    var supplementalIDs: Set<String> = []
+    var fallbackCursor: FoundationSearchResolver.FallbackCursor? = nil
+    var allowsSeed = true
+    var coverageMessage: String? = nil
+
+    func allowsSnapshot(for query: String, library: any FoundationLibrary) -> Bool {
+        allowsSeed && seedQuery == query && seedMetadataScope == library.metadataScopeID
+    }
+
+    func searchSeed(for query: String, library: any FoundationLibrary)
+        -> FoundationCatalogSearchSeed?
+    {
+        guard allowsSnapshot(for: query, library: library), kind == .track, !localOnly
+        else { return nil }
+        return .init(
+            query: query, metadataScope: library.metadataScopeID, page: page,
+            supplementalIDs: supplementalIDs, fallbackCursor: fallbackCursor)
+    }
 }
 
 private struct FoundationSearchOverview: View {
+    @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var actions: FoundationLibraryActions
     @EnvironmentObject private var connectivity: FoundationConnectivity
@@ -351,6 +324,7 @@ private struct FoundationSearchOverview: View {
     let library: any FoundationLibrary
     @ObservedObject var player: FoundationPlayer
     let isActive: Bool
+    let submission: FoundationSearchSubmission?
     @StateObject private var artists = FoundationBrowseModel()
     @StateObject private var albums = FoundationBrowseModel()
     @StateObject private var songs = FoundationBrowseModel()
@@ -359,18 +333,27 @@ private struct FoundationSearchOverview: View {
     @State private var isVisible = false
     @State private var collectionOperationOwner = UUID()
     @State private var revision = 0
+    @State private var typing = FoundationSearchTypingState()
     @State private var rawDirect: [FoundationSearchResolver.DirectSection] = []
     @State private var rawRelated: [FoundationSearchResolver.RelatedSection] = []
     @State private var rawDiscovery: [FoundationItem] = []
-    @State private var playlistContents: FoundationPlaylistContentPage?
+    @State private var playlistLookup: FoundationPlaylistLookupModel?
     @State private var playlistMusicContext = FoundationMusicSearchContext()
     @State private var playlistContentError: FoundationLibraryError?
     @State private var isResolving = false
     @State private var resolutionID = UUID()
     @State private var resolvedRevision: Int?
+    @State private var resolvedMetadataScope: String?
     @State private var hasPartialFailure = false
+    @State private var fallbackCoverage: FoundationSearchFallbackCoverage?
     @Binding var openedItem: FoundationItem?
     let openCategory: (FoundationSearchCategorySelection) -> Void
+
+    private var hasUnwalkedFallback: Bool {
+        fallbackCoverage?.hasUnwalkedPages(
+            query: query, metadataScope: library.metadataScopeID,
+            localOnly: connectivity.localOnly) == true
+    }
 
     private var sections: [(title: String, kind: FoundationItem.Kind, model: FoundationBrowseModel)]
     {
@@ -388,7 +371,8 @@ private struct FoundationSearchOverview: View {
                     page: .init(
                         items: projected(section.page.items),
                         nextStartIndex: section.page.nextStartIndex),
-                    includesFuzzyMatches: section.includesFuzzyMatches, error: section.error)
+                    includesFuzzyMatches: section.includesFuzzyMatches, error: section.error,
+                    originalIDs: section.originalIDs)
             },
             related: rawRelated.map { section in
                 .init(role: section.role, source: section.source, items: projected(section.items))
@@ -407,14 +391,19 @@ private struct FoundationSearchOverview: View {
     }
 
     private func rawCategoryItems(_ kind: FoundationItem.Kind) -> [FoundationItem] {
-        FoundationSearchResolver.displaySections(
-            direct: rawDirect, related: rawRelated, query: query
-        ).first { $0.kind == kind }?.items ?? []
+        FoundationSearchResolver.categoryItems(
+            direct: rawDirect, related: rawRelated, kind: kind, query: query)
     }
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 24) {
+            // The bounded overview must instantiate the playlist lookup even when
+            // earlier result sections place it below the initial viewport.
+            VStack(alignment: .leading, spacing: 24) {
+                if !typing.hasStarted || isResolving {
+                    ProgressView("Searching…")
+                        .accessibilityIdentifier("search-query-progress")
+                }
                 if connectivity.hasConnectionIssue
                     || sections.contains(where: { $0.model.hasConnectionIssue })
                 {
@@ -429,20 +418,39 @@ private struct FoundationSearchOverview: View {
                         let source = sections.first(where: { $0.kind == kind })
                     {
                         resultSection(
-                            displayTitle(section.role), kind: kind,
+                            displayTitle(section.role), kind: kind, role: section.role,
                             model: source.model, items: section.items,
                             rawItems: rawCategoryItems(kind))
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Top Results").font(.title2.bold()).frame(minHeight: 44)
-                            resultRows(section.items, showsItemType: true)
+                            resultRows(section.items, role: section.role, showsItemType: true)
                         }
                     }
                 }
-                if let playlistContents,
-                    !playlistContents.items.isEmpty || playlistContents.hasIncompleteCoverage
-                {
-                    playlistContentSection(playlistContents)
+                ForEach(
+                    sections.filter { source in
+                        FoundationSearchResolver.showsCategoryContinuationPlaceholder(
+                            hasOriginalPage: source.model.nextStartIndex != nil,
+                            hasFallbackPage: rawDirect.first(where: { $0.kind == source.kind })?
+                                .fallbackCursor != nil,
+                            hasVisibleSection: displaySections.contains(where: {
+                                $0.kind == source.kind
+                            }))
+                    }, id: \.kind
+                ) { source in
+                    resultSection(
+                        source.title, kind: source.kind, role: .relatedSongs,
+                        model: source.model, items: [], rawItems: rawCategoryItems(source.kind))
+                }
+                if let playlistLookup {
+                    FoundationPlaylistLookupView(
+                        title: "Playlists with “" + query + "”", context: playlistMusicContext,
+                        model: playlistLookup, library: library, player: player,
+                        isActive: isActive && isVisible, inline: true,
+                        openAll: { openPlaylistLookup(playlistLookup) }
+                    )
+                    .id(ObjectIdentifier(playlistLookup))
                 }
                 if let error = playlistContentError {
                     Text(error.localizedDescription).foregroundStyle(.red)
@@ -459,6 +467,10 @@ private struct FoundationSearchOverview: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Retry search", action: retrySearch)
                 }
+                if hasUnwalkedFallback {
+                    Text("More close matches may exist. Narrow your search.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if isResolving || sections.contains(where: { $0.model.isLoading }) {
                     FoundationLoadingPlaceholder()
                 }
@@ -467,12 +479,27 @@ private struct FoundationSearchOverview: View {
                         $0.model.loaded && $0.model.items.isEmpty && $0.model.errorMessage == nil
                     })
                 {
-                    Text("No results found.").foregroundStyle(.secondary)
+                    Text(
+                        hasUnwalkedFallback
+                            ? "No matches in the pages checked." : "No results found."
+                    )
+                    .foregroundStyle(.secondary)
                 }
                 if !discovery.isEmpty { discoveryCarousel }
             }.padding(.horizontal).padding(.bottom)
+                .foundationBottomChromeEndPadding()
         }
+        .accessibilityIdentifier("foundation-search-results-scroll")
+        .foundationBottomChromeScrollClearance()
+        #if os(iOS)
+            .refreshable { requestVisibleRefresh() }
+        #endif
+        .foundationLibraryRefresh(
+            revision: actions.libraryRefreshRevision,
+            active: isActive && isVisible && !connectivity.localOnly
+        ) { requestVisibleRefresh() }
         .environment(\.foundationCollectionOperationOwner, collectionOperationOwner)
+        .foundationCollectionOutcomePresentation(owner: collectionOperationOwner)
         .onAppear { isVisible = true }
         .onDisappear {
             isVisible = false
@@ -482,14 +509,31 @@ private struct FoundationSearchOverview: View {
             for section in sections { section.model.request(.refresh) }
             resolvedRevision = nil
         }
+        .onChange(of: primaryGenres.publicationRevision) { _, _ in
+            for section in sections { section.model.clearRetainedData() }
+            resolvedRevision = nil
+            revision += 1
+        }
         .onReceive(downloads.objectWillChange) {
             if connectivity.localOnly { revision += 1 }
         }
-        .task(id: "\(isActive && isVisible)-\(revision)-\(connectivity.successfulRetryRevision)") {
+        .onChange(of: submission, initial: true) { _, submission in
             guard isActive, isVisible else { return }
-            if !connectivity.localOnly {
-                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            typing.submit(submission, query: query, metadataScope: library.metadataScopeID)
+        }
+        .task(
+            id:
+                "\(query)-\(library.metadataScopeID)-\(connectivity.localOnly)-\(isActive && isVisible)-\(revision)-\(connectivity.successfulRetryRevision)-\(typing.revision)"
+        ) {
+            guard isActive, isVisible else { return }
+            let submitted =
+                submission?.matches(
+                    query: query, metadataScope: library.metadataScopeID) == true
+            if !connectivity.localOnly, !typing.hasStarted, !typing.immediate, !submitted {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             }
+            guard !Task.isCancelled, isActive, isVisible else { return }
+            typing.begin()
             #if DEBUG
                 await FoundationTrace.withPage(origin: .search, page: .catalog) {
                     await loadSections()
@@ -498,6 +542,12 @@ private struct FoundationSearchOverview: View {
                 await loadSections()
             #endif
         }
+    }
+
+    private func requestVisibleRefresh() {
+        guard isActive, isVisible, !connectivity.localOnly else { return }
+        resolvedRevision = nil
+        retrySearch()
     }
 
     private func retrySearch() {
@@ -509,6 +559,11 @@ private struct FoundationSearchOverview: View {
         // A single query snapshot owns both direct and relationship results.
         guard resolvedRevision != revision else { return }
         let localOnly = connectivity.localOnly
+        let metadataScope = library.metadataScopeID
+        let requestedRevision = revision
+        // Initial typed queries can show completed direct categories immediately.
+        // Explicit same-query refresh keeps its accepted previous snapshot until replacement.
+        let publishesDirectSections = rawDirect.isEmpty
         let identity = UUID()
         resolutionID = identity
         isResolving = true
@@ -516,43 +571,88 @@ private struct FoundationSearchOverview: View {
         let resolver: FoundationSearchResolver
         if localOnly {
             resolver = FoundationSearchResolver(localSearch: { query, kind, limit in
-                await downloads.localSearch(query: query, kind: kind, startIndex: 0, limit: limit)
+                if kind == .genre {
+                    return await primaryGenres.page(query: query, limit: limit, localOnly: true)
+                }
+                return await downloads.localSearch(
+                    query: query, kind: kind, startIndex: 0, limit: limit)
             })
         } else {
-            resolver = FoundationSearchResolver(library: library)
+            let snapshot = primaryGenres.record
+            resolver = FoundationSearchResolver(
+                library: library,
+                genreSearch: { query, _, limit in
+                    snapshot?.page(query: query, limit: limit)
+                        ?? .init(items: [], nextStartIndex: nil)
+                })
         }
         do {
-            let result = try await resolver.resolve(query: query)
+            let result = try await resolver.resolve(
+                query: query,
+                onDirectSection: { resolved in
+                    try Task.checkCancellation()
+                    guard isActive, isVisible, connectivity.localOnly == localOnly,
+                        library.metadataScopeID == metadataScope, revision == requestedRevision,
+                        resolutionID == identity
+                    else { throw CancellationError() }
+                    guard publishesDirectSections,
+                        let section = sections.first(where: { $0.kind == resolved.section.kind })
+                    else { return }
+                    let direct = resolved.section
+                    if !localOnly { section.model.configureFavoriteObservations(actions) }
+                    await section.model.loadPending { _ in
+                        if let error = direct.error { throw error }
+                        return direct.page
+                    }
+                    try Task.checkCancellation()
+                    guard isActive, isVisible, connectivity.localOnly == localOnly,
+                        library.metadataScopeID == metadataScope, revision == requestedRevision,
+                        resolutionID == identity
+                    else { throw CancellationError() }
+                    actions.observeTrackCopies(direct.page.items)
+                    rawDirect.append(direct)
+                    fallbackCoverage = .init(
+                        query: query, metadataScope: metadataScope, localOnly: localOnly,
+                        kinds: Set(rawDirect.filter { $0.fallbackCursor != nil }.map(\.kind)))
+                    resolvedMetadataScope = metadataScope
+                })
             try Task.checkCancellation()
-            guard connectivity.localOnly == localOnly, resolutionID == identity else { return }
-            for section in sections {
+            guard isActive, isVisible, connectivity.localOnly == localOnly,
+                library.metadataScopeID == metadataScope, revision == requestedRevision,
+                resolutionID == identity
+            else { return }
+            for section in sections where !publishesDirectSections {
                 guard let direct = result.direct.first(where: { $0.kind == section.kind }) else {
                     continue
                 }
-                if localOnly {
-                    section.model.request(.refresh)
-                } else {
-                    section.model.configureFavoriteObservations(actions)
-                }
-                await section.model.loadPending { _ in
-                    if let error = direct.error { throw error }
-                    return direct.page
-                }
-                try Task.checkCancellation()
+                if !localOnly { section.model.configureFavoriteObservations(actions) }
+                try await FoundationSearchView<EmptyView>.replaceDirectSnapshot(
+                    direct, in: section.model)
             }
+            guard !Task.isCancelled, isActive, isVisible,
+                connectivity.localOnly == localOnly, library.metadataScopeID == metadataScope,
+                revision == requestedRevision, resolutionID == identity
+            else { return }
             actions.observeTrackCopies(
                 result.direct.flatMap { $0.page.items } + result.related.flatMap(\.items)
                     + result.discovery)
             rawDirect = result.direct
             rawRelated = result.related
             rawDiscovery = result.discovery
-            playlistContents = result.playlistContents
+            playlistLookup?.cancel()
+            playlistLookup = result.playlistContents.map {
+                FoundationPlaylistLookupModel(scope: library.metadataScopeID, seed: $0)
+            }
             playlistMusicContext = result.musicContext
             playlistContentError = result.playlistContentError
             hasPartialFailure = result.failures.contains {
                 if case .direct = $0 { return false }
                 return true
             }
+            fallbackCoverage = .init(
+                query: query, metadataScope: library.metadataScopeID, localOnly: localOnly,
+                kinds: result.unwalkedFallbackKinds)
+            resolvedMetadataScope = library.metadataScopeID
             resolvedRevision = revision
         } catch {
             // Resolver cancellation never publishes an obsolete query snapshot.
@@ -576,67 +676,75 @@ private struct FoundationSearchOverview: View {
             Text("You May Also Like").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) {
-                    ForEach(Array(discovery.enumerated()), id: \.offset) { index, item in
+                    ForEach(
+                        FoundationLibraryIndexSelection.positionedItems(discovery, actions: actions)
+                    ) { row in
+                        let item = row.item
                         FoundationCollectionCard(
                             item: item, library: library, player: player,
                             isActive: isActive && isVisible,
-                            showsTrackArtwork: true, subtitleOverride: typedSubtitle(for: item),
+                            showsTrackArtwork: true,
+                            subtitleOverride: explainedSubtitle(
+                                typedSubtitle(for: item), item: item),
                             open: {
-                                if item.kind == .track {
-                                    playResult(discovery, index: index)
-                                } else {
-                                    openedItem = item
-                                }
-                            }, navigate: { openedItem = $0 }
+                                activateDiscovery(row.id)
+                            }, navigate: { navigateResult($0, from: row.id, in: discovery) },
+                            canPerform: { _ in
+                                FoundationLibraryIndexSelection.admits(
+                                    row.item, current: currentResult(row.id, in: discovery)?.item)
+                            }
                         ).frame(width: 150)
                     }
                 }.scrollTargetLayout()
             }
-            .scrollIndicators(.hidden)
+            .foundationHorizontalScrollIndicators()
             .scrollTargetBehavior(.viewAligned)
             .foundationMacShelfUnderlap(horizontalInset: 0, contentInset: 0)
         }
     }
 
-    private func playlistContentSection(_ page: FoundationPlaylistContentPage) -> some View {
-        let title = "Playlists with “" + query + "”"
-        return VStack(alignment: .leading, spacing: 12) {
-            Button {
-                openCategory(
-                    .init(
-                        title: title, kind: .playlist,
-                        page: .init(items: page.items, nextStartIndex: page.nextStartIndex),
-                        localOnly: false, musicContext: playlistMusicContext,
-                        incompleteCoverage: page.hasIncompleteCoverage
-                            || page.partialFailureCount > 0))
-            } label: {
-                HStack(spacing: 6) {
-                    Text(title).font(.title2.bold())
-                    Image(systemName: "chevron.right").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }.frame(minHeight: 44)
-            }.buttonStyle(.plain).accessibilityLabel("See all " + title)
-            resultRows(page.items)
-            if page.hasIncompleteCoverage {
-                Text("More playlists or tracks may contain matching music.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if page.partialFailureCount > 0 {
-                Text("Some playlists could not be checked.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
+    private func openPlaylistLookup(_ model: FoundationPlaylistLookupModel) {
+        openCategory(
+            .init(
+                title: "Playlists with “" + query + "”", kind: .playlist,
+                page: .init(items: [], nextStartIndex: nil), localOnly: false,
+                musicContext: playlistMusicContext, contentModel: model))
     }
 
-    private func resultRows(_ items: [FoundationItem], showsItemType: Bool = false) -> some View {
-        ForEach(Array(items.prefix(5).enumerated()), id: \.offset) { index, item in
-            FoundationLibraryItemRow(
-                item: item, library: library, isActive: isActive && isVisible,
-                open: { openedItem = item },
-                play: item.kind == .track ? { playResult(items, index: index) } : nil,
-                player: player, showsTrackArtwork: true, navigate: { openedItem = $0 },
-                subtitleOverride: showsItemType
-                    ? typedSubtitle(for: item) : relatedSubtitle(for: item))
+    @ViewBuilder
+    private func resultRows(
+        _ items: [FoundationItem], role: FoundationSearchResolver.DisplaySection.Role,
+        showsItemType: Bool = false
+    ) -> some View {
+        if !items.isEmpty, items.allSatisfy({ $0.kind == .genre }) {
+            ForEach(Array(items.prefix(5)), id: \.genreIdentity) { item in
+                FoundationGenrePresentation(
+                    genre: item, library: library, player: player,
+                    isActive: isActive && isVisible, context: .libraryRow,
+                    open: { openedItem = item }, navigate: { openedItem = $0 })
+            }
+        } else {
+            ForEach(
+                FoundationLibraryIndexSelection.positionedItems(
+                    Array(items.prefix(5)), actions: actions)
+            ) { row in
+                let item = row.item
+                FoundationLibraryItemRow(
+                    item: item, library: library, isActive: isActive && isVisible,
+                    open: { openResult(row.id, in: currentItems(for: role)) },
+                    play: item.kind == .track
+                        ? { playResult(row.id, in: currentItems(for: role)) } : nil,
+                    player: player, showsTrackArtwork: true,
+                    navigate: { navigateResult($0, from: row.id, in: currentItems(for: role)) },
+                    subtitleOverride: explainedSubtitle(
+                        showsItemType ? typedSubtitle(for: item) : relatedSubtitle(for: item),
+                        item: item),
+                    canPerform: { _ in
+                        FoundationLibraryIndexSelection.admits(
+                            row.item,
+                            current: currentResult(row.id, in: currentItems(for: role))?.item)
+                    })
+            }
         }
     }
 
@@ -652,6 +760,10 @@ private struct FoundationSearchOverview: View {
         return item.subtitle.isEmpty ? type : type + " · " + item.subtitle
     }
 
+    private func explainedSubtitle(_ subtitle: String?, item: FoundationItem) -> String? {
+        FoundationSearchResolver.explainedSubtitle(subtitle, item: item, query: query)
+    }
+
     private func relatedSubtitle(for item: FoundationItem) -> String? {
         guard item.kind == .track else { return nil }
         let artist = item.subtitle.isEmpty ? (item.artist?.title ?? "") : item.subtitle
@@ -659,28 +771,83 @@ private struct FoundationSearchOverview: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func playResult(_ items: [FoundationItem], index: Int) {
-        guard items.indices.contains(index), items[index].kind == .track else { return }
-        let selected = items[index]
-        let ready = items.filter {
-            $0.kind == .track && (!connectivity.localOnly || downloads.isReady($0))
-        }
-        guard let selectedIndex = ready.firstIndex(where: { $0.id == selected.id }) else { return }
-        player.setQueue(ready, selectedIndex: selectedIndex)
+    private func currentItems(for role: FoundationSearchResolver.DisplaySection.Role)
+        -> [FoundationItem]
+    {
+        displaySections.first(where: { $0.role == role })?.items ?? []
+    }
+
+    private func currentResult(
+        _ id: FoundationLibraryIndexSelection.Identity, in items: [FoundationItem]
+    ) -> FoundationLibraryIndexSelection.Match? {
+        guard isActive, isVisible else { return nil }
+        return FoundationLibraryIndexSelection.resolve(id, in: items, actions: actions)
+    }
+
+    private func openResult(
+        _ id: FoundationLibraryIndexSelection.Identity, in items: [FoundationItem]
+    ) {
+        guard let match = currentResult(id, in: items) else { return }
+        openedItem = match.item
+    }
+
+    private func activateDiscovery(_ id: FoundationLibraryIndexSelection.Identity) {
+        let items = discovery
+        if id.kind == .track { playResult(id, in: items) } else { openResult(id, in: items) }
+    }
+
+    private func navigateResult(
+        _ target: FoundationItem, from id: FoundationLibraryIndexSelection.Identity,
+        in items: [FoundationItem]
+    ) {
+        guard isActive, isVisible,
+            let item = FoundationLibraryIndexSelection.relatedDestination(
+                target, from: id, in: items, actions: actions)
+        else { return }
+        openedItem = item
+    }
+
+    private func playResult(
+        _ id: FoundationLibraryIndexSelection.Identity, in items: [FoundationItem]
+    ) {
+        guard isActive, isVisible,
+            let match = FoundationLibraryIndexSelection.resolve(id, in: items, actions: actions),
+            let selection = FoundationTrackQueueSelection(
+                in: items, selecting: match.sourceIndex,
+                isAvailable: { !connectivity.localOnly || downloads.isReady($0) })
+        else { return }
+        player.setQueue(selection.items, selectedIndex: selection.index)
     }
 
     private func resultSection(
-        _ title: String, kind: FoundationItem.Kind, model: FoundationBrowseModel,
+        _ title: String, kind: FoundationItem.Kind,
+        role: FoundationSearchResolver.DisplaySection.Role, model: FoundationBrowseModel,
         items: [FoundationItem], rawItems: [FoundationItem]
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if model.nextStartIndex != nil || items.count > 5 {
+            if model.nextStartIndex != nil
+                || rawDirect.first(where: { $0.kind == kind })?.fallbackCursor != nil
+                || items.count > 5
+            {
                 Button {
+                    let direct = rawDirect.first { $0.kind == kind }
+                    let partial = FoundationSearchResolver.categoryHasPartialFailure(
+                        direct: rawDirect, kind: kind, hasOtherFailures: hasPartialFailure)
                     openCategory(
                         .init(
                             title: title, kind: kind,
                             page: .init(items: rawItems, nextStartIndex: model.nextStartIndex),
-                            localOnly: connectivity.localOnly))
+                            localOnly: connectivity.localOnly,
+                            seedQuery: query, seedMetadataScope: resolvedMetadataScope,
+                            supplementalIDs: Set(rawItems.map(\.id)).subtracting(
+                                direct?.originalIDs ?? []),
+                            fallbackCursor: direct?.fallbackCursor,
+                            allowsSeed: FoundationSearchResolver.canSeedCategory(
+                                directSucceeded: direct.map { $0.error == nil } ?? false,
+                                itemCount: rawItems.count, hasNextPage: model.nextStartIndex != nil),
+                            coverageMessage: FoundationSearchResolver.categoryCoverageMessage(
+                                hasPartialFailure: partial, itemCount: rawItems.count,
+                                hasUnwalkedFallback: direct?.fallbackCursor != nil)))
                 } label: {
                     HStack(spacing: 6) {
                         Text(title).font(.title2.bold())
@@ -691,12 +858,13 @@ private struct FoundationSearchOverview: View {
             } else {
                 Text(title).font(.title2.bold()).frame(minHeight: 44)
             }
-            resultRows(items)
+            resultRows(items, role: role)
         }
     }
 }
 
 private struct FoundationSearchCategory: View {
+    @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var connectivity: FoundationConnectivity
     let title: String
@@ -707,19 +875,111 @@ private struct FoundationSearchCategory: View {
     let isActive: Bool
     let initialPage: FoundationPage
     let initialLocalOnly: Bool
+    var allowsInitialSeed = true
     var musicContext: FoundationMusicSearchContext? = nil
     var initialIncompleteCoverage = false
+    var searchCoverageMessage: String? = nil
+    var returnToSearch: (() -> Void)? = nil
+    var showsContent = true
     @State private var contentCoverage = false
-    @StateObject private var results = FoundationBrowseModel()
+    @State private var seedLease: FoundationSearchSeedLease
+    @StateObject private var results: FoundationBrowseModel
 
-    var body: some View {
+    init(
+        title: String, query: String, kind: FoundationItem.Kind, library: any FoundationLibrary,
+        player: FoundationPlayer, isActive: Bool, initialPage: FoundationPage,
+        initialLocalOnly: Bool,
+        initialFallbackCursor: FoundationSearchResolver.FallbackCursor? = nil,
+        allowsInitialSeed: Bool = true, musicContext: FoundationMusicSearchContext? = nil,
+        initialIncompleteCoverage: Bool = false, searchCoverageMessage: String? = nil,
+        returnToSearch: (() -> Void)? = nil, showsContent: Bool = true
+    ) {
+        // This scoped snapshot seeds the view-owned model once; source/query
+        // replacement still retires the entire destination in its existing owner.
+        let source = (library as? FoundationJellyfinLibrary).flatMap {
+            try? FoundationCatalogSource.jellyfin(scope: $0.catalogAccountIdentity)
+        }
+        let categorySeed = FoundationSearchResolver.categorySeed(
+            initialPage, kind: kind, source: source)
+        let acceptsSeed = allowsInitialSeed && categorySeed != nil
+        self.title = title
+        self.query = query
+        self.kind = kind
+        self.library = library
+        self.player = player
+        self.isActive = isActive
+        self.initialPage = initialPage
+        self.initialLocalOnly = initialLocalOnly
+        self.allowsInitialSeed = acceptsSeed
+        self.musicContext = musicContext
+        self.initialIncompleteCoverage = initialIncompleteCoverage
+        self.searchCoverageMessage =
+            searchCoverageMessage
+            ?? (allowsInitialSeed && categorySeed == nil
+                ? "Some close or related matches could not be loaded. Return to Search to retry."
+                : nil)
+        self.returnToSearch = returnToSearch
+        self.showsContent = showsContent
+        let lease = FoundationSearchSeedLease(
+            page: categorySeed?.page ?? .init(items: [], nextStartIndex: nil))
+        _seedLease = State(initialValue: lease)
+        let model = FoundationBrowseModel(onLoadSettled: { lease.settle() })
+        model.searchRefreshEnabled = !initialLocalOnly
+        model.configureSearchContinuation(
+            query: query, kind: kind, metadataScope: library.metadataScopeID,
+            fallback: initialLocalOnly ? nil : initialFallbackCursor,
+            seed: acceptsSeed && !initialLocalOnly ? categorySeed : nil, seedLease: lease,
+            refresh: musicContext == nil
+                ? {
+                    let fresh = try await FoundationSearchResolver(library: library)
+                        .resolveCategory(query: query, kind: kind)
+                    try Task.checkCancellation()
+                    guard
+                        let seed = FoundationSearchResolver.categorySeed(
+                            fresh.page, kind: kind, source: source)
+                    else { throw FoundationLibraryError.invalidResponse }
+                    return .init(
+                        seed: seed, fallback: fresh.direct.fallbackCursor,
+                        coverageMessage: fresh.incomplete
+                            ? "Some close or related matches could not be loaded. Return to Search to retry or narrow your search."
+                            : nil)
+                } : nil,
+            fetch: { term, kind, cursor in
+                try await library.search(query: term, kind: kind, startIndex: cursor, limit: 50)
+            })
+        _results = StateObject(wrappedValue: model)
+    }
+
+    @ViewBuilder var body: some View {
+        if showsContent { categoryBody }
+    }
+
+    private var categoryBody: some View {
         FoundationCatalogView(
             title: title, model: results, library: library, player: player,
             isActive: isActive, showsTrackArtwork: true,
-            coverageMessage: musicContext != nil && (contentCoverage || initialIncompleteCoverage)
-                ? "More playlists or tracks may contain matching music." : nil
+            subtitleForItem: {
+                FoundationSearchResolver.explainedSubtitle(nil, item: $0, query: query)
+            },
+            coverageMessage: FoundationSearchResolver.continuationCoverageMessage(
+                results.hasRefreshedSearchRelations
+                    ? results.searchRefreshCoverageMessage : searchCoverageMessage,
+                hasFallback: results.searchFallbackCursor != nil)
+                ?? (musicContext != nil && (contentCoverage || initialIncompleteCoverage)
+                    ? "More playlists or tracks may contain matching music." : nil),
+            coverageAction: searchCoverageMessage != nil
+                || results.searchRefreshCoverageMessage != nil ? returnToSearch : nil
         ) { offset in
-            if offset == 0, connectivity.localOnly == initialLocalOnly { return initialPage }
+            if kind == .genre {
+                return primaryGenres.page(
+                    query: query, startIndex: offset, localOnly: connectivity.localOnly)
+            }
+            if offset == 0,
+                let seed = seedLease.offer(
+                    eligible: allowsInitialSeed && connectivity.localOnly == initialLocalOnly)
+            {
+                return seed
+            }
             if connectivity.localOnly {
                 if musicContext != nil { return .init(items: [], nextStartIndex: nil) }
                 return downloads.localSearch(
@@ -734,7 +994,11 @@ private struct FoundationSearchCategory: View {
             }
             return try await library.search(query: query, kind: kind, startIndex: offset, limit: 50)
         }
-        .onChange(of: connectivity.localOnly) { _, _ in results.clearRetainedData() }
+        .onChange(of: connectivity.localOnly) { _, _ in
+            results.searchRefreshEnabled = !connectivity.localOnly
+            seedLease.invalidate()
+            results.clearRetainedData()
+        }
         .task(id: connectivity.localOnly) {
             if connectivity.localOnly { installLocalResults() }
         }
@@ -752,6 +1016,10 @@ private struct FoundationSearchCategory: View {
     }
 
     private func installLocalResults() {
+        if kind == .genre {
+            results.installSnapshot(primaryGenres.items(query: query, localOnly: true))
+            return
+        }
         guard musicContext == nil else {
             results.installSnapshot([])
             return
@@ -763,4 +1031,109 @@ private struct FoundationSearchCategory: View {
             + current.filter { seedIdentities.contains($0.id) }
         results.installSnapshot(FoundationSearchResolver.ranked(matches, query: query))
     }
+}
+
+private struct FoundationPlaylistLookupView: View {
+    @EnvironmentObject private var connectivity: FoundationConnectivity
+    @EnvironmentObject private var downloads: FoundationDownloads
+    let title: String
+    let context: FoundationMusicSearchContext
+    @ObservedObject var model: FoundationPlaylistLookupModel
+    let library: any FoundationLibrary
+    @ObservedObject var player: FoundationPlayer
+    let isActive: Bool
+    var inline = false
+    var openAll: (() -> Void)? = nil
+    @State private var visible = false
+    @State private var visibilityOwner = UUID()
+    @State private var openedItem: FoundationItem?
+
+    private var displayedItems: [FoundationItem] {
+        connectivity.localOnly ? downloads.itemsWithDownloadedMusic(in: model.items) : model.items
+    }
+
+    var body: some View {
+        Group {
+            if inline {
+                contents
+            } else {
+                ScrollView { contents.padding().foundationBottomChromeEndPadding() }
+                    .accessibilityIdentifier("foundation-playlist-lookup-scroll")
+                    .foundationBottomChromeScrollClearance()
+                    .foundationCatalogHeader(title)
+            }
+        }
+        .foundationCollectionDestination(
+            item: $openedItem, library: library, player: player, isActive: isActive
+        )
+        .onAppear {
+            visible = true
+            registerVisibility()
+        }
+        .onDisappear {
+            visible = false
+            model.releaseVisible(visibilityOwner)
+        }
+        .onChange(of: connectivity.localOnly) { _, offline in
+            if offline { model.cancel() } else { registerVisibility() }
+        }
+        .onChange(of: isActive) { _, active in
+            if active { registerVisibility() } else { model.releaseVisible(visibilityOwner) }
+        }
+    }
+
+    private func registerVisibility() {
+        guard isActive, visible, !connectivity.localOnly else { return }
+        model.registerVisible(visibilityOwner, context: context, library: library)
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !displayedItems.isEmpty {
+                if inline, let openAll, displayedItems.count > 5 {
+                    Button(action: openAll) {
+                        HStack(spacing: 6) {
+                            Text(title).font(.title2.bold())
+                            Image(systemName: "chevron.right").font(.subheadline.weight(.semibold))
+                        }.frame(minHeight: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("See all " + title)
+                } else if inline {
+                    Text(title).font(.title2.bold()).frame(minHeight: 44)
+                }
+                ForEach(inline ? Array(displayedItems.prefix(5)) : displayedItems) { item in
+                    FoundationLibraryItemRow(
+                        item: item, library: library,
+                        isActive: isActive && visible, open: { openedItem = item },
+                        player: player, showsTrackArtwork: true, navigate: { openedItem = $0 })
+                }
+            }
+            if !connectivity.localOnly {
+                if model.showsSearchProgress {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Searching playlists…").font(.caption).foregroundStyle(.secondary)
+                    }.accessibilityIdentifier("search-playlists-progress")
+                }
+                if model.error != nil {
+                    Text("Playlist search could not finish. Results found so far are shown.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if model.canRetryContinuation {
+                        Button("Retry playlist search") {
+                            guard isActive, visible, !connectivity.localOnly else { return }
+                            model.retryVisible(
+                                visibilityOwner, context: context, library: library)
+                        }
+                        .accessibilityIdentifier("search-playlists-retry")
+                        .disabled(!isActive || !visible)
+                    }
+                } else if !model.searching, model.incomplete, model.cursor == nil {
+                    Text("Some music relationships could not be checked in this library.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if !inline, displayedItems.isEmpty {
+                Text("No downloaded music in these playlists.").foregroundStyle(.secondary)
+            }
+        }
+    }
+
 }

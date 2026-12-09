@@ -1,331 +1,360 @@
-# VelaCanto agent guide
+# VelaCanto agent instructions
 
-## Authority and current product
+## Current authority and starting point
 
-GitHub `schillt/velacanto` is the shared source of truth: integrated source,
-versioned project instructions, issues and their latest relevant comments.
-Projects and milestones track delivery status; they do not override the issue
-contract or prove integration. Fetch `origin/alpha` before starting current
-implementation. Local notes, chat summaries and unpublished plans are working
-material, not integrated dependencies. Record approved changes in GitHub through
-the workspace maintainer so every worker receives the same contract.
-
-The owner-approved workflow, updated 2026-10-10, keeps development branches and
-worktrees local. Publish accepted changes to `alpha`; promote candidates through
-an **alpha → beta PR**. A local `codex/` branch name is an implementation detail,
-not a reason to create a GitHub development branch. Main/release distribution
-requires its own authorization and acceptance. See [workflow](docs/development-workflow.md).
-This supersedes the earlier requirement to publish every task branch and open a
-PR into alpha. Preserve existing branches and historical PR evidence; do not
-force-push, rewrite history or delete unintegrated work during this transition.
-
-Owner naming clarification (2026-10-23): spell the product **VelaCanto**.
-Canonical Release/TestFlight builds display **VelaCanto**, without Alpha. Local
-Debug/UITesting builds retain **VelaCanto Alpha**; an explicitly local Release
-build may override the name. Preserve targets, bundle IDs and stored-data identities.
-See the product-naming section of docs/development-workflow.md.
-
-Before editing, compare the fetched alpha guide, applicable nested guides, current
-owner instructions and the issue contract. Check that board workflow descriptions
-agree. Report material conflicts before dependent work; never replace a dirty
-checkout's instructions to make them appear current. Explicit owner instructions
-take precedence, but a scoped exception does not permanently change the default
-workflow. Record its scope and reconcile shared documentation.
-
-Current release work targets **0.5.0 — Alpha Preview**, candidate build 217,
-from accepted local build 215. Read `docs/0.5.0-acceptance.md`,
-`docs/0.5.0-release-notes.md` and `docs/0.5.0-testflight-notes.md` for current scope,
-known limits and separate publication/distribution gates. The 0.4 development
-record remains chronological evidence, not a current feature exclusion list.
-The owner authorizes accepted integration to alpha and preparation for TestFlight;
-beta/main promotion remains separate. Defer unfinished scope to the next milestone
-without converting incomplete checks into passes. “Preview” does not require a
-preview branch.
+Current owner instructions, live issue contracts and their latest relevant comments
+govern the work. Development is now **0.7.0**, tracked in
+[milestone 7](https://github.com/schillt/velacanto/milestone/7). Read the
+[current handoff](docs/0.7.0-agent-handoff.md), the nested native guide and
+[playback protection](docs/playback-protection.md) before changing shared behavior.
+Older release plans, build records and worker reservations are historical evidence,
+not active assignments. Do not resume an old worker or release checklist by default.
 
 The maintained app is `NativeFoundation/VelacantoFoundation.xcodeproj`, scheme
-`VelacantoFoundation`, product `Velacanto`; distribution display name VelaCanto.
-Read the nested guide, ADR 0012/0013 and playback contract before implementation.
-Native CarPlay, HLS streaming, quality/download options, playlist management and
-modern Mac credentials are now implemented. Historical plans marking them excluded
-or DEBUG-only are superseded for current source. Preserve internal bundle/storage
-identities and retained work. Build 107 remains rejected; never restore legacy
-controllers to satisfy superseded plans.
+`VelacantoFoundation`, using Xcode 27. Product spelling is **VelaCanto**. Preserve
+target, bundle, Keychain and storage identities. Canonical distribution naming is
+VelaCanto; local validation may use VelaCanto Alpha. Publisher documentation uses
+**NovoLuxor**, `support@novoluxor.dev`, United States; privacy and terms remain drafts.
 
-The historical 0.3.5 exception authorized PR #174 into alpha after passing checks,
-a GitHub prerelease and existing-workflow internal TestFlight, with documented
-known bugs and the native volume slider retained. That exception did not authorize
-main promotion. The later accepted preview `de7abe9` was promoted through PR #190
-on 2026-10-07; newer 0.4 source is excluded. These recorded release decisions do
-not establish that the volume defect is fixed. Record current checks,
-exceptions and signed distribution status separately; no public App Store
-submission is implied. Do not change runtime/version metadata in planning-only
-work. Apply `docs/engineering-rubric.md` to future reviews without inventing grades.
+At startup, verify live `alpha`, the checkout/branch/full SHA and dirty state. Keep
+installed runtime, published source and Apple distribution identities separate.
+Use a clean non-synchronized local checkout or isolated worktree for the selected
+issue. Do not develop inside iCloud folders. At closeout, inspect committed, staged,
+unstaged, untracked and ignored content; integrate useful work, retain only necessary
+unique evidence, discard superseded material and remove obsolete checkouts under
+the owner's cleanup authority. Leave retained development checkouts clean. Do not
+carry dirty or redundant checkouts between rounds; protect unreviewed work during
+active development until its disposition is known.
 
-## Roles and parallel delegation
+## Owner-approved hosted simulator exception — 2026-11-12
 
-Subagents are authorized for independent, bounded tasks without asking for each
-assignment. Delegate when it enables useful parallel progress; simple tasks can
-remain with one agent. Delegation does not expand scope or count as acceptance.
+Owner direction on 2026-11-12: all local VelaCanto iOS testing and reviews use
+one dedicated iPhone Duo simulator, named `VelaCanto Duo Test Sim`. Verify its
+unique identity, device type and availability before each run; preserve other
+simulators and data. The former `Velacanto Test Sim` selection is superseded.
+For the GitHub-hosted `xcode-27` quality job only, the existing workflow may
+use its uniquely selected available iOS 27.0 iPhone Air. This is a scoped hosted
+exception, not permission to use another project's local simulator. A prior quality
+job's metadata identified the GitHub Actions runner group and `xcode-27` label;
+GitHub documents that label as a hosted image. Verify the actual runner and
+destination for the exact authorized run; CI environment variables alone do not
+establish ownership. No hosted run is authorized by this documentation.
 
-Owner instruction (2026-10-13): create a fresh subagent for each distinct topic or
-issue. Do not reuse an agent from another topic by assigning unrelated work through
-a follow-up. Follow-ups may clarify or continue that agent's original task. When
-agent capacity is exhausted, finish work with the primary agent or wait for a new
-agent slot; do not repurpose an older agent to bypass the boundary.
+## Scope and efficient execution
 
-- **Implementation agent:** implements one assigned issue per isolated worktree,
-  writes meaningful focused tests and hands off exact commits and limitations.
-- **Acceptance agent:** independently tests the supplied exact candidate and
-  records pass/fail/pending plus reproduction. Does not silently modify the source
-  being accepted or invent physical/audible evidence.
-- **Workspace maintainer:** maintains project/setup/docs, publishes accepted local
-  integration to alpha, coordinates promotion PRs and build/device slots, and
-  executes authorized promotion merges.
-  Does not self-certify product acceptance.
-- **Auditor:** reviews scope, design, ownership, privacy, findings and acceptance
-  evidence; requests focused corrections and records disposition.
-- **Owner:** resolves scope/release decisions and authorizes final merges or
-  explicitly delegates that authority. A task assignment alone is not release
-  publication or automatic merge authorization.
+Through the v1 release, prioritize architecture stability and maintainability,
+including reliability and bounded ownership cleanup. Measured performance and
+UI/UX improvements are a close second: faster loading, smoother animations and
+transitions, and clear, actionable errors and status. Give new features lower
+priority until v1. Preserve accepted behavior, existing safeguards and issue
+acceptance; reprioritization does not silently close, defer or remove milestone
+items. Continue authorized active investigations and raise material scope decisions
+with the owner.
 
-Each handoff includes issue/subtask, exact base SHA, owned paths, dependencies,
-acceptance criteria and privacy constraints. Separate issues use separate
-worktrees. Workers within one issue require non-overlapping write ownership;
-never edit a file concurrently. Read-only review/research can run alongside
-implementation. Resolve conflicts before writes; preserve others' dirty work.
-Report completion or blockers promptly to the coordinating agent with the exact
-candidate and next owner; do not wait for the owner to ask for status. For a small
-patch, use focused implementation, one independent acceptance pass, an integrated
-build and the relevant physical sanity check. Repeat gates only for changed scope,
-failures or unresolved evidence. Keep runtime candidates local until buildable
-and physically sanity-checked unless the owner authorizes earlier publication.
+Read the selected issue before editing. Execute clear requests without a separate
+planning exchange for every small refinement. Batch related visual changes into
+one reviewable candidate with a short platform-specific checklist. Separate product
+preferences from functional regressions. Ask the owner only for a material decision,
+missing authority or interaction evidence that cannot be obtained independently.
 
-All agents currently using one GitHub account are one GitHub identity. Their
-independent reports are useful evidence but cannot satisfy an approving review
-from a different account. Never impersonate another reviewer or bypass a required
-review. Configure required approval counts only when eligible reviewers exist;
-otherwise record agent review and the owner's merge decision explicitly.
+Choose a complete issue deliverable and its acceptance exit criteria before
+starting a slice; continue toward the whole authorized contract, including review
+and required evidence, instead of treating a narrow passing test as completion.
+Timebox repeated validation: after two unsuccessful iterations on the same symptom,
+preserve the evidence, reassess the hypothesis and change approach before further
+repetition. Collect bounded reproduction, screenshots, crash or lifecycle evidence
+where relevant; do not assume a platform, network or scheduling cause. Prove the
+smallest supported public-API path before promising parity with Apple's own apps.
 
-## Local development, alpha publication and promotion
+Run appropriate focused and integrated gates on the exact candidate. Once they pass,
+do not repeat them without a changed path, failure, new evidence or unresolved
+concern. Escalate a material missing decision or authority with a concrete,
+reviewable recommendation, while continuing independent authorized work. Report
+closed and owner-accepted issues separately from partial implementation, evidence
+and outstanding release gates; do not invent weighted progress percentages. Close
+a completed issue only after its required acceptance and actual owner approval;
+record any separate owner-directed disposition explicitly. Preserve safety, issue
+ownership and exact-source release requirements.
 
-The normal flow is **issue → local task branch/worktree → accepted local
-integration → alpha publication → alpha → beta PR**. Beta is the validation
-stage. Promotion from beta into main and tagged distribution needs a separate
-owner-authorized release decision; preview is not a mandatory stage.
+## Owner-directed keyboard scope through v1
 
-1. Read the assigned issue and latest relevant comments. Record outcome, user
-   behavior, boundaries, acceptance, dependencies, verification and P0–P3 priority.
-2. Fetch alpha. Confirm dependencies and worktree ownership. Start one clean,
-   isolated local branch/worktree per issue from current `origin/alpha`; record
-   its full base SHA. Never reuse another worker's dirty tree. Do not publish
-   temporary task branches unless the owner explicitly requests a remote review.
-3. Implement the issue contract and commit only explicit owned paths. Run focused
-   checks and `git diff --check`; preserve others' dirty work and references.
-4. Acceptance and audit review the exact local candidate. Resolve discussions and
-   scoped P0/P1 findings, and complete relevant physical checks or record an
-   owner-approved pending gate. A task assignment alone is not acceptance or
-   permission to publish unreviewed work.
-5. The maintainer integrates accepted local commits serially from current alpha.
-   If alpha advanced, integrate its changes locally and rerun affected checks.
-   Review the complete publication diff and sanitized issue evidence before writing.
-6. Publish accepted integration to alpha with a normal fast-forward push or the
-   GitHub connector's non-force ref update guarded by the expected old SHA. Never
-   force-push or bypass actual protection. If a rule blocks publication, report
-   the rule; do not weaken settings or create a remote task branch as a workaround.
-7. Verify the published source/tree and record its integrated SHA, local evidence
-   and remaining gates in the issue or development record. Do not publish local
-   signed apps, private evidence, credentials or raw traces.
-8. Freeze an owner-selected alpha candidate. Run the required hosted release gate
-   on its exact SHA, then open/merge **alpha → beta** with a merge commit after
-   success and the owner-authorized promotion decision. Recheck head/base before
-   merging. If alpha changes, freeze and validate the new candidate rather than
-   silently promoting untested changes. No separate remote candidate branch is
-   required. Use immutable candidate tags when tagging is authorized.
-9. Update issues/milestones after integration and actual acceptance. Keep
-   implementation, accepted behavior and distribution separate. Remove local
-   task worktrees only after proving integration and preserving needed evidence.
+The owner explicitly defers general keyboard navigation/focus enhancements post-v1
+under [#226](https://github.com/schillt/velacanto/issues/226), assigned to Post-1.0
+Backlog, unless Apple requires a specific repair for release. Preserve existing
+standard shortcuts, native text entry and accepted #225 shelf keyboard scrolling;
+do not remove working controls. This does not defer VoiceOver/touch, Dynamic Type,
+other accessibility, or unrelated functional input requirements. Existing #22,
+#137, #168 and release contracts carry this explicit exception; deferral is not a
+pass. Before release, check current Apple requirements on the exact candidate and
+bring any specifically mandatory fix into the active milestone. The current HIG
+recommendation for Full Keyboard Access is not by itself proof of a blanket App
+Review requirement. Do not start general keyboard expansion before v1 solely to
+satisfy superseded historical checklists.
 
-Do not squash long-lived promotion branches or rebase/force-push shared branches.
-Retain existing beta/preview/recovery branches until explicitly retired. Independent
-agent review is useful evidence, not an approving review from another GitHub account.
+## Engineering standards through v1
 
-## GitHub access and enforcement
+Treat correctness, data preservation and understandable ownership as release
+requirements. The owner accepted the scoped local #219 reauthentication repair
+and #203 account-lifetime work with their recorded evidence and limitations.
+Preserve those changes and do not restart or reopen accepted work without new
+evidence. Remaining #30 Keychain, token-rejection and deployed-server checks
+remain open. Keep bounded test reliability #201 urgent. The owner deferred
+unfinished playback-URL privacy #25 to 0.9.0 on 2026-11-12; preserve its
+operational redaction and retention guidance. Measure performance and improve
+accessibility on affected flows, with new features sequenced behind correctness.
+A code-review score does not substitute for release acceptance.
 
-Before a GitHub write verify the authenticated account, intended repository and
-write permission using the available interface. The authenticated GitHub plugin
-is an approved interface for repository/issues/PRs and supported Git data writes.
-Authenticated `gh` or Git may also be used when already available; CLI sign-in is
-not a prerequisite when the plugin can perform the task. Use an authenticated
-browser only for capabilities the connector does not expose, such as workflow
-manual dispatch. Never extract or copy tokens/cookies between interfaces.
+Before changing a path, identify its owner, affected invariants, failure outcome
+and smallest meaningful verification. Prefer cohesive functions and concrete,
+narrow boundaries over shared mutable state, duplicated lifecycle wiring or a new
+generic framework. Refactor around a demonstrated responsibility or change risk;
+file length, naming style or a preferred architecture alone does not justify a
+rewrite. Keep unrelated cleanup out of the candidate.
 
-Private Project work requires appropriate access; query field/option IDs rather
-than copying stale values. Stop on actual missing authorization or a rejected
-write. Diagnose sandbox/network failures through the normal permission mechanism
-before asking for reauthentication. Do not change credentials, bypass protection
-or retry a rejected write blindly.
+For authentication, replacement and deletion, separate preparation from the point
+at which ownership or durable state changes. Preserve current data while an
+operation is pending, fails or is cancelled; destructive cleanup needs the
+applicable authenticated scope and user intent. Preserve successful sign-out's
+explicit cleanup contract and pending-upgrade quarantine. Validate identity before
+irreversible work, not only after an await. Return structured partial outcomes
+where callers need them; never convert incomplete cleanup into reported success.
 
-Desired alpha policy permits the maintainer's accepted non-force publication,
-with no force pushes/deletion or routine bypass. Beta/main promotions use PRs,
-resolved discussions and the applicable exact-candidate hosted gate. Require
-eligible independent approvals when configured; never impersonate a reviewer.
-Until settings enforce a rule, agents enforce it procedurally and report that
-distinction. Documentation does not install or change GitHub protection.
+Give tasks, subscriptions, permits, continuations, files and playback leases an
+explicit lifetime owner. Define cancellation and retirement ordering, reject stale
+results, and drain or release held work where the contract requires completion.
+Cancelling a task is not proof its resources have retired. Keep sharing and
+cancellation scoped so one consumer cannot cancel another consumer's valid work.
+Bound input size, parsing, queued demand, concurrency and retained storage; test
+relevant limits and failure paths without weakening playback protection.
 
-Check actual rulesets/protection and required-check names before changing settings.
-Do not mark a job required simply because a workflow calls it a gate; do not treat
-an advisory failure as success of that advisory. The OS 27 gate is the current
-product gate; legacy toolchain advisory status is reported separately. Never
-remove tests or make failures optional to merge a change.
+Keep potentially expensive I/O, encoding, decoding and catalog projection out of
+UI-critical execution where evidence justifies it. An async function or Task does
+not itself move work off the main actor. Measure the actual path before choosing
+an optimization; preserve serialization, write ordering, durability, account scope
+and cancellation when changing execution context. Do not replace a measured cost
+with speculative caching, retries, polling or background infrastructure.
 
-## Public publication boundary
+Use deterministic event/condition acknowledgements with elapsed-time deadlines in
+async tests. A yield count is not a time bound. Release held operations on success,
+failure, timeout and cancellation; preserve strict assertions and original failed
+evidence. For a critical regression, verify that its test is included in the
+applicable scheme and quality entry point, not just present in the source tree.
+Keep compiler and formatting checks strict; do not grow a debt baseline, suppress
+warnings, skip a failure or lengthen all deadlines to obtain a pass. Repair the
+owned findings or record an explicit owner disposition for unrelated blockers.
 
-The repository is **public**; the development Project is private. A private
-Project does not make linked issues, PRs, commits, Actions logs or release assets
-private. Follow [Publication safety](docs/publication-safety.md) before staging
-or posting. Inspect exact owned paths, stage them explicitly, then review the
-staged names and complete diff locally. Never use broad `git add .`, `git add -A`
-or force-add ignored local material as a shortcut.
+For each changed behavior, run proportionate focused checks and applicable
+integration/package checks on the exact candidate. Report source observations,
+synthetic tests, measured runtime results and physical acceptance separately.
+Performance evidence names the artifact/configuration, workload and comparable
+before/after result; absence of a measurement is not proof of speed or a diagnosed
+cause. Review user-visible errors for an honest state and useful next action,
+without exposing implementation details or private data. Carry these standards
+into each milestone through v1 using existing issues before creating duplicates.
 
-Ignored/untracked files are not tracked release content. Ignore rules do not
-remove already tracked files or sanitize history. Inventory local artifacts
-without publishing contents or identifying paths; keep deliberate source,
-examples and synthetic test fixtures trackable. Review the exact candidate and
-intended release artifacts, not the entire private filesystem. Report bounded
-categories/counts and limitations, never credentials, private origins, personal
-media, stable device/account IDs, raw traces or unnecessary local home paths.
+## Project coordination and issue ownership
 
-Sanitize issue/PR/comment text before posting: an edit can leave the earlier
-value visible in GitHub revision history. If remediation is needed, use GitHub's
-revision-removal workflow or an authorized sanitized replacement plus removal
-of the old comment; verify the exposed revisions are no longer visible. Do not
-quote the value again, rewrite Git history or change credentials without the
-separately authorized response. Local review, PR publication and owner-approved
-merge remain separate steps; this guardrail grants no publication permission.
+The GitHub Project board is the source of truth for development tracking across
+turns. At the start of work, read the live board and the selected issue, including
+its latest comments. Reconcile status with actual work: queued work is Todo,
+active implementation or investigation is In Progress, review-ready work with
+supporting evidence is Ready for Review, and Done requires actual acceptance and
+owner approval or explicit disposition. Planning alone is not active implementation.
+Do not silently close an issue, mark unverified work complete or move unrelated
+items just to clear a board. Owner direction and live issue contracts continue to
+govern scope and acceptance.
 
-Keep publication exposure, runtime data handling and server/proxy logging separate
-in privacy reports. State the reviewed snapshots/artifacts, categories and limits;
-use “no secrets found in the reviewed scope,” not “everything is sanitized.”
-GitHub source archives contain the tracked tag snapshot, not live Keychain or
-UserDefaults contents. Synthetic API routes/test fixtures are not evidence of
-private data solely because a broad scanner matches them. Review matches locally
-before reporting, without copying their contents into public evidence. HTTPS
-protects transit; it does not establish safe endpoint logging or local retention.
+Every feature, bug fix or issue being worked on has a named implementation-owner
+subagent. The main agent acts as coordinator: assign issue scope and file ownership,
+manage dependencies, integrate and audit the resulting work, coordinate validation,
+update the board and issue comments, report to the owner and request feedback on
+material choices or acceptance. Do not have the coordinator replace the implementation
+owner. Reuse existing Implementation, Acceptance and Auditor assignments when present;
+use bounded parallel workers only for independent scope, keep integration serial and
+avoid unnecessary review passes. If a required subagent is unavailable, report that
+limitation rather than silently bypassing this ownership model. One coordinator
+controls the serialized Xcode, simulator and physical-device lane; delegated execution
+must not overlap it. No historical worker reservation carries into a new round.
 
-The current LICENSE makes VelaCanto public-source proprietary software, not an
-open-source-licensed app. Check the candidate LICENSE and third-party notices;
-do not change licensing, grant rights or describe dependencies as covered by the
-app's license without authorization.
+When work is ready for owner review, present a concrete candidate with its scope,
+source identity, checks, remaining gaps and any requested acceptance; distinguish
+implementation completion from owner approval. Move the issue to Ready for Review
+and keep it open while approval is pending. The owner can approve it or return it for
+revision: move it back to In Progress, route feedback to its implementation owner,
+coordinate the revision and proportionate revalidation, update tracking, and present
+the revised candidate again. Do not infer approval or publication permission from
+elapsed time, passing tests, or board status.
 
-## Builds, devices and release provenance
+For each active issue, the coordinator keeps the Project item current and posts a
+sanitized issue comment when work starts, at meaningful progress or handoff points,
+and when it completes, pauses or is blocked. If new feature or bug work lacks an
+issue, create or identify its issue and add it to the Project before tracking progress.
+Comments state the assigned scope, local candidate or published SHA where applicable,
+actual checks and platform, limitations, blockers and next action; distinguish local
+work from published source and unperformed acceptance. Read back remote writes. Keep
+credentials, private server/media/account/device information, raw logs, signed
+artifacts and private evidence out of the public Project and comments. If GitHub or
+Project access prevents an update, report the precise gap and reconcile it when
+access is restored. Use the GitHub Project's status update function for concise,
+sanitized project-level summaries at meaningful milestones, blockers, decisions,
+review handoffs and revisions; do not substitute these for issue comments or post
+routine unchanged updates. Describe progress, next actions and owner decisions needed,
+including the status and limits of acceptance. Read back updates and use the actual
+available status options. Status and tracking updates are authorized; they do not
+authorize source publication, release promotion, distribution or device resets.
 
-Use per-worktree derived data from `./scripts/build.sh`. The maintainer serializes
-Xcode builds and simulator/physical tests. Explicitly select an existing authorized
-destination using `VELACANTO_IOS_SIMULATOR_DESTINATION`; a script default may be
-stale. Keep only the retained iPhone and iPad simulators; do not create more for
-parallel testing. Protect original-reference apps and Foundation106. Physical
-**iPhone 17 Pro is excluded** from testing and cleanup. Do not overwrite a reference
-or delete archives/unintegrated work to make room for tests.
+Run focused tests for changed behavior, then the applicable integrated iOS/macOS
+build and package checks. Reuse scoped acceptance unless a changed path or new
+regression warrants another check. Preserve assertions and deadlines; no arbitrary
+sleeps, skipped failures or privacy weakening to make tests pass. Poll the same
+live process handle; a timeout is not completion. Report actual platform/count/scope;
+an owner pass with an unspecified platform stays unspecified. Device installation,
+audible playback, accessibility, server behavior and distribution are distinct.
 
-Local checks include `./scripts/preflight.sh --skip-xcode`, `git diff --check`,
-lint and relevant tests/builds. Ordinary patches, documentation changes
-and development integrations use local verification; do not dispatch, wait for or
-rerun hosted quality gates for them. Scope verification proportionately for
-documentation; runtime/interface changes require relevant regression, platform
-and physical evidence. Compiler/test success does
-not prove streaming, audibility, signed distribution or accessibility.
+## Shared VelaCanto simulator
 
-Hosted quality gates are reserved for owner-approved release candidates/builds,
-including prereleases and hotfix releases. Run them on the frozen exact source SHA
-before publication, record the result and rerun only if that candidate changes or
-a diagnosed failure requires it. The workflow runs for immutable `rc-*` candidate
-tags; creating such a tag requires release-candidate authorization. Manual dispatch
-is also supported once the workflow's dispatch trigger is integrated into GitHub's
-default branch. Never create a candidate tag just to check a routine patch. A local
-Release configuration build is not, by itself, a release candidate. Keep hosted
-validation, signed distribution and TestFlight authorization separate.
+Use exactly one dedicated iPhone Duo simulator for local VelaCanto iOS testing
+and reviews, named `VelaCanto Duo Test Sim`; the hosted-only exception above is
+separate. The coordinator owns the serialized simulator/device lane and verifies
+the unique available name, iPhone Duo device type and current UUID in the live
+inventory before each run; never assume a saved simulator ID. Reuse it for all VelaCanto fixtures and tests;
+do not create parallel or task-specific simulators. If the named simulator is absent,
+unavailable or ambiguous, report the gap and resolve it before simulator testing.
+Do not alter or remove simulators belonging to other projects. Remove temporary test
+trust installed by a VelaCanto fixture after that fixture finishes; if removal cannot
+be verified, report it. Do not modify host trust to work around simulator setup.
 
-For physical checks, record the installed candidate, action order, debugger and
-Mirroring state, route and user-confirmed audible outcome in sanitized evidence.
-If the installed build or intervening actions are uncertain, mark the result
-unverified and repeat only the affected check. A defect absent in TestFlight is
-an observation, not proof of an SDK/compiler cause or a fix; retain its disposition
-until controlled comparison establishes the result. Do not start TestFlight or
-release publication merely to verify a local patch.
+## Regular local owner review
 
-Freeze an exact release candidate from accepted alpha. Record source SHA,
-version/build, toolchain, signing mode, artifact hashes, test results, known issues
-and physical acceptance. Label beta/preview candidates with immutable tags/build
-identities. Do not move published tags. Any source change produces a new candidate
-and invalidates affected evidence; re-signing/rebuilding produces a new artifact
-whose provenance must be recorded. TestFlight acceptance names the actual upload.
+The owner directs regular local Mac and iPhone review builds during development,
+so they can try meaningful increments and approve them or request revisions while
+other independent work continues. At each review handoff, freeze or otherwise
+identify the exact source snapshot and any uncommitted changes, configuration,
+version/build, artifact and destination. Run proportionate affected build, test and
+safety checks before presenting or installing it; report actual results and open
+risks. A build, install or elapsed time is not owner acceptance.
 
-Open a release PR from beta into main after full candidate acceptance and a
-separate owner-authorized main promotion decision. Verify its final integrated
-source and checks, retain the candidate-to-release mapping,
-and tag the accepted release. Build signed artifacts from recorded source and
-verify distribution separately; an unsigned CI build is not a TestFlight build.
-Keep alpha frozen through release promotion or use a separately approved release
-branch strategy if continued development is necessary. Hotfixes use a focused PR
-from current main, then reconcile the accepted fix locally and publish it to alpha
-before further release promotion. No routine cherry-pick-only divergence between
-shared branches.
+The coordinator schedules all build, simulator and physical-device activity through
+the single native lane. Preserve real account, Keychain, downloads, queue and other
+app data; do not reset devices, delete data, overwrite an app under active review or
+interrupt the owner's use. Verify destination and existing app identity before an
+update, and do not claim a data-preserving update without evidence. If the intended
+device or safe update path is unavailable, report the gap and use available safe
+checks; do not present a different platform as equivalent. Keep the reviewed snapshot
+and artifact identifiable while owners examine them. Independent subagent work may
+continue without changing that snapshot; route feedback to the issue owner and
+revalidate changes before the next review.
 
-## Playback protection
+Local review, installation and owner feedback do not authorize publishing source,
+release promotion, cloud builds or distribution. Keep review artifacts and private
+evidence on non-synchronized local disk and update issue/Project tracking with a
+sanitized summary and actual platform outcomes.
 
-Read [Playback and Now Playing protection](docs/playback-protection.md) before
-changing playback, Now Playing, shared catalog/artwork loading, caching or async
-ownership. This owner-established contract applies even when the visible change
-is on a browsing screen. Only playback and Now Playing receive preferential
-admission; all browsing screens remain equal and publish independently. Audio
-must never depend on optional content or its admission queue. Preserve protected
-capacity, shared-request promotion, cancellation and recoverable artwork.
+## Mandatory pre-release milestone disposition gate
 
-Shared loading changes require affected regression checks and exact-candidate
-physical playback acceptance; untouched player files do not exempt them. Record
-initial acceptance separately from exhaustive validation and root-cause proof.
-Silent playback with persistent loading is a P1 acceptance blocker. Use the
-document's verification matrix and diagnostic boundaries; do not mask stalls with
-speculative retries, transport replacement, cache purges or global serialization.
+Before any release, release promotion, tag, GitHub release or prerelease, or
+app distribution, inspect the live release milestone and every page of its
+issues. Every issue must have one of these recorded dispositions:
 
-## Quality, privacy and completion
+- Completed against its acceptance criteria, owner accepted, and closed as
+  completed with evidence.
+- Explicitly deferred to a specific later milestone, removed from the current
+  milestone, and updated consistently in active Project tracking.
+- Explicitly discarded with a recorded reason, closed as not planned or an
+  equivalent state, and removed from the current milestone and active Project
+  or roadmap tracking, while preserving its historical issue record.
 
-Prefer one owner per mutable state, explicit task lifetime/cancellation, complete
-user-visible async outcomes and small justified abstractions. Apply the reusable
-rubric when it is present in the integrated source; never claim local-only rubric
-or planning files are canonical. Use P0 (critical), P1 (release blocker), P2
-(normal correction/investigation), P3 (cleanup/polish). Separate confirmed defects,
-hypotheses and unverified gates; no grade substitutes for acceptance.
+Unresolved, newly opened or reopened issues block the action. Do not mark work
+complete, defer or discard it merely to bypass this gate. Record the milestone,
+dispositions, evidence, verification time and unresolved count, and recheck
+actual membership immediately before each release or distribution action.
+An unavailable Project readback or missing acceptance is not a passed gate;
+earlier tests, source publication or TestFlight activity do not replace it.
 
-Provider-neutral catalog/actions remain the boundary; Jellyfin account UI is
-provider-specific. No speculative retry/session-retirement/watchdog/player layer,
-offline audio, playlist mutation, CarPlay, new providers or reporting outside the
-assigned scope. Keep credentials, origins, full request URLs, personal media and
-account/item IDs out of issues, PRs and shared logs. Detailed diagnostics stay
-bounded and DEBUG-only; use sanitized aggregate evidence.
+## Released milestones must have no open work
 
-Account privacy changes must preserve coherent credential, account-model, task and
-account-owned metadata lifetimes, including explicit cleanup/failure outcomes.
-Read [Sign-out privacy](docs/sign-out-privacy.md) and
-[Pin storage privacy](docs/pin-storage-privacy.md) when changing those paths.
-Successful local cleanup does not erase old backups or prove server revocation.
-Keep playback credential/delivery changes isolated from account-cleanup patches;
-follow [Playback URL privacy](docs/playback-url-privacy.md), use supported Apple
-APIs and require seeking, background, queue and AirPlay acceptance before combining
-transport changes. Do not replace media delivery speculatively to satisfy an audit.
+After a release, its milestone must contain zero open work issues. Audit every
+page of actual issue and pull-request membership, including already closed older
+milestones; summary counts alone are not sufficient. Complete and close an item
+only with its required evidence and owner acceptance. Otherwise explicitly carry
+its unfinished contract into the active milestone or defer it to a named future
+milestone under current owner authority, and move the actual GitHub milestone
+assignment. Record the origin, destination, remaining requirements and reason in
+the issue and current handoff; preserve prior acceptance and failed evidence.
+Do not leave unfinished work in a released milestone, merely say it is deferred,
+remove its milestone without a destination, or mark it complete to improve a
+percentage. If a released issue needs reopening, assign the current or future
+milestone before reopening it. Keep completed issues in their historical release.
 
-Final handoff: base and final SHA, PR/issue, owned paths, tests/results, privacy
-review, pending gates, integration status and next owner. Report local, published,
-merged, accepted and distributed as distinct states. Never mark documentation or
-implementation Done merely because a local commit or draft PR exists.
+The owner directs 0.7.0 to reconcile all earlier milestone work: finish it here or
+explicitly assign its remaining work to an appropriate future milestone. Before
+release closeout, read back every reassignment and verify every prior release
+has zero actual open items, then close any released milestone still left open.
+Report actual completed/accepted issues and remaining work separately from test
+counts, builds and administrative milestone closure. Moving work or closing an
+empty historical milestone does not establish implementation, verification or
+release acceptance, and does not authorize source promotion or distribution.
 
-## Delivery clarification — 2026-10-23
+## Publication and closeout
 
-Automatic TestFlight delivery is main-only. Keep an owner's explicitly started
-manual Cloud/TestFlight push separate from automatic branch-triggered delivery;
-do not remove its post-actions or promote branches as a workaround. For the
-0.5.0 preview the owner handles that manual push while GitHub checks are resolved
-independently. No Cloud workflow edits/removals were saved during this cleanup.
-Do not change tester groups, agreements or public-release scope. Record actual
-source, checks, Apple processing and availability separately; TestFlight activity
-does not turn a failed GitHub quality gate into a pass.
+Preserve permanent `alpha`, `beta` and `main`; never delete, replace, force-push or
+rewrite them. Temporary task/worktree refs stay local. The 2026-11-02 preparation
+authorizes reviewed documentation/instruction and tracking updates to `alpha`.
+It does not grant standing publication of future implementation, beta/main
+promotion, tags, Cloud builds, TestFlight or App Store submission. Continue locally
+until the owner authorizes the relevant next external action.
+
+Before release freeze/promotion, inspect the actual delivery entry point, selected
+branch/SHA, configuration, entitlement selection and required CI/scanner toolchain.
+Native Xcode Cloud archives may not run a local archive script. Surface blockers
+before the final gate. Gate the exact frozen candidate, including amendments.
+Security exceptions need explicit owner approval for that candidate and remain
+exceptions. Stop on protection rejection; do not weaken a rule or publish a task
+branch as a workaround. Source publication, signing/export, Apple processing and
+tester availability require their own evidence.
+
+Audit every page of the live milestone before release disposition. Record accepted
+scope, explicit carry-forward or an owner-approved discarded item; never silently
+check historical criteria or close issues just to clear a gate. At closeout, update
+the existing current handoff/checkpoint after remote readback: exact source, changed
+paths, checks, acceptance, remaining work and next owner. Remove completed actions
+from the active next-step list; keep their historical evidence in release records.
+
+## Runtime and privacy invariants
+
+Keep one existing player/queue and the native activation/continuation owners.
+Audio and Now Playing never wait for optional browsing or artwork. Only actual
+playback/Now Playing receive preferential admission; browsing remains bounded,
+equal and independently published. Preserve cancellation, occurrence identity,
+account retirement and rejection of stale callbacks. No new player, generic
+retry/polling/watchdog framework, hidden whole-catalog scan or speculative provider.
+
+Preserve native appearance/underlap. End-of-scroll clearance must not become an
+opaque overlay or clipped viewport. Related sheets respect system appearance.
+Continue Listening remains remote-only, using the existing media card and one
+song/usable-reported-queue action. Dismissal hides the card without stopping audio.
+Non-native source stopping is best effort after receiver start and a matching-source
+recheck; retain native Handoff safeguards and never silently truncate occurrences,
+invent missing shuffle state or transfer credentials. Show Handoff guidance only
+on clients/platforms that can use it.
+
+On 2026-11-02 the owner accepted Production pin sync as working, with residual
+iCloud delivery lag considered Apple-managed and no actionable app defect reported.
+Do not reopen #198/#218 or add polling/retry work solely for that accepted lag.
+Reopen only for new evidence of an app-controlled regression. Keep runtime opt-in,
+account isolation, local availability, merge/deletion rules and existing identities.
+Release selects Production entitlements/container; Debug/UITesting stay unconfigured
+unless explicitly overridden for Development testing. Owner acceptance is not an
+independent archive/profile audit or blanket edge-case pass.
+
+Validate account/source ownership and server permissions before async results or
+mutations. Keep modern Mac Data Protection Keychain and no legacy access/migration
+or fallback. Local-file work remains unfinished and hidden until its actual scope
+is accepted; do not confuse it with working offline Jellyfin downloads.
+
+The repository is public. Read `SECURITY.md` and `docs/publication-safety.md`.
+Stage explicit reviewed paths only, never broad `git add .`/`git add -A`.
+Keep credentials, private server/media/account/device details, profiles, signed apps,
+raw traces, receipts, generated Xcode state and Cloud manifests out of commits.
+Keep build output and detailed evidence on non-synchronized local disk. Preserve
+historical archives, installed apps and data. Legal drafts are not effective agreements.

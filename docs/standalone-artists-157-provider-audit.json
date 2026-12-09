@@ -1,0 +1,152 @@
+{
+  "issue": "https://github.com/schillt/velacanto/issues/157",
+  "status": "OPEN; source audit and regression fixture only; no standalone implementation or acceptance claim",
+  "base": "5477affc6d60e8301c4fb71ff7182322b427aa1a",
+  "contract_source": "Coordinator fetched live issue and all comments (zero); connector unavailable to worker. No issue writes.",
+  "scope": "Shared iOS/macOS Library and Search artist inclusion. No production changes.",
+  "finding": "Library, artist Search and alphabet pages consistently use AlbumArtists. A track-only artist lacking an AlbumArtist relation is not discoverable through this index. An artist with AlbumArtist relations on audio may already appear even without a MusicAlbum item; missing/zero album counts do not establish track-only status.",
+  "local_evidence": [
+    "NativeFoundation/Sources/FoundationLibrary.swift:1057 alphabet artist page;1102 artist search;1348 artists;1353 albumArtists single page <=50;2467 mappedPage provider-relative cursor;2482 mappedItems preserves provider IDs without count eligibility",
+    "NativeFoundation/Sources/FoundationLibraryIndexView.swift:411 loadPage routes Artists and filtered Search through same library protocol",
+    "NativeFoundation/Sources/FoundationSearchResolver.swift:123 shared resolver uses library.search; no separate artist inclusion policy",
+    "NativeFoundation/Sources/FoundationBrowseModel.swift:98 uniqueCatalogItems deduplicates kind+provider ID rather than display name; existing snapshot/page owners remain unchanged",
+    "NativeFoundation/Tests/FoundationLibraryTests.swift:testArtistPagesAndSelectedArtistAlbumsUseExplicitSinglePageRequests;testInvalidArtistScopeAndNegativeArtistPageStartNoTransport;testArtistPageFailureDoesNotRetryAndLaterAlbumReadSucceeds;testAlphabetWindowsAreBoundedScopedRelativeAndShareOneCapabilityRequest",
+    "NativeFoundation/Sources/FoundationCatalogPageCache.swift:4 account-owned disposable cache; limits32pages,200items/page,256KiBentry,2MiBtotal unchanged. No new artist index/cache namespace or scan introduced."
+  ],
+  "provider_evidence": [
+    {
+      "source": "https://github.com/jellyfin/jellyfin/blob/v10.11.6/Jellyfin.Api/Controllers/ArtistsController.cs",
+      "observed": "GetArtists lacks a standalone/primary-credit predicate. Type filters constrain related items, not performer role. Counts are conditionally copied into artist DTOs."
+    },
+    {
+      "source": "https://github.com/jellyfin/jellyfin/blob/v10.11.6/Jellyfin.Server.Implementations/Item/BaseItemRepository.cs",
+      "observed": "GetArtists and GetAlbumArtists select Artist and AlbumArtist relations respectively. ContributingArtistIds tests Artist membership absent AlbumArtist membership on an item; it needs known IDs and includes featured-only credits."
+    },
+    {
+      "source": "https://github.com/jellyfin/jellyfin/blob/v10.11.6/Jellyfin.Api/Controllers/ItemsController.cs",
+      "observed": "artistIds, albumArtistIds and contributingArtistIds filter known identities; they do not discover standalone primary artists as a bounded classification query."
+    }
+  ],
+  "minimum_runtime_change": "None until a trustworthy bounded provider distinction or owner-approved narrower policy exists. Do not swap to Artists, infer eligibility from nil/zero counts, parse display names, scan the entire catalog, or fan out per artist.",
+  "standalone_definition_gap": "A provider identity appearing only in Artist relations can denote either a meaningful standalone primary artist or a featured-only performer/combination. Reviewed server contracts do not distinguish those roles. AlbumCount==0 is insufficient, and nil remains unknown.",
+  "fixture_matrix": [
+    {
+      "case": "album artist with albums",
+      "expected": "Retain provider identity"
+    },
+    {
+      "case": "album artist with missing counts",
+      "expected": "Retain; absence is not zero"
+    },
+    {
+      "case": "album artist with explicit zero album count and audio relations",
+      "expected": "Retain; no count heuristic"
+    },
+    {
+      "case": "same display name, distinct provider IDs",
+      "expected": "Keep both identities"
+    },
+    {
+      "case": "same provider ID encountered across pages",
+      "expected": "Existing consumer dedup preserves provider cursor"
+    },
+    {
+      "case": "track-only primary vs featured-only vs combination credit",
+      "expected": "Unresolved provider distinction; no invented admission rule"
+    }
+  ],
+  "new_test": "testLibraryAndSearchPreserveAlbumArtistIdentityWithoutInferringFromCounts",
+  "new_test_scope": "Synthetic adapter fixture checks missing/zero/positive counts, equal names with distinct IDs, consistent Library/Search identity, four repeated calls yielding four single bounded requests and no per-artist reads. Not a standalone discovery implementation or measured performance benchmark.",
+  "verification": {
+    "diff_check": "pass",
+    "json_parse": "pass",
+    "xcode_tests": "NOT RUN: installer224 has exclusive build/sign lane",
+    "runtime_or_real_server": "NOT RUN; no private catalog or server queried",
+    "alpha_fetch": "Failed DNS; explicit coordinator local base used; no reset or remote writes",
+    "synthetic_fixture_json": "Parsed successfully; three distinct provider IDs, two equal display names, counts absent/zero/positive"
+  },
+  "remaining_acceptance": [
+    "Owner resolves precise standalone eligibility and supported provider scope.",
+    "If a bounded trustworthy query is established, implement once in shared artist page path including Search/alphabet, preserve provider IDs and page cursor, then add eligible/featured/duplicate/missing-count fixtures.",
+    "Run focused Mac/iOS tests in serialized lane after integration; cold/warm request counts, latency and metadata footprint remain unmeasured.",
+    "Sanitized real-library check on both platforms and exact-candidate stream/browse/Now Playing/track-change/seek checks remain pending for any shared catalog runtime change."
+  ],
+  "owner_disposition_proposal": {
+    "current": "Keep #157 open in v0.6.0. Evaluation does not clear release disposition gate.",
+    "if_owner_accepts_provider_limitation": "Explicitly replan implementation and live acceptance to v0.7.0 with recorded provider dependency, remove from v0.6.0 and update active Project tracking consistently. Proposal only; no milestone or tracking changes made.",
+    "if_required_for_v0_6": "Keep release blocked on #157 until a bounded eligible classification can be implemented and accepted. Do not broaden the feature silently."
+  },
+  "provider_scope_limit": "Official server v10.11.6 source inspected. No real server version queried; this is not an exhaustive proof across every supported server release or plugin. A future documented role-aware endpoint requires separate validation before adoption.",
+  "current_0_7_review": {
+    "date": "2026-11-14",
+    "authority": "Live #157 body and latest owner comments read; historical fields above retain their original source/evidence scope.",
+    "outcome": "Owner accepted completion of the 0.7 provider/policy evaluation through the issue's documented-limitation criterion. No standalone supplementation or universal classification capability is implemented or claimed.",
+    "current_policy": "Library, artist Search and alphabetical artist pages share the AlbumArtists identity set. Primary standalone-only credits absent from that set may be omitted. Missing counts remain unknown; zero album counts are not proof of standalone status. Equal names do not merge distinct provider IDs.",
+    "provider_review": [
+      {
+        "source": "https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/PersonsController.cs",
+        "finding": "GetPersons accepts personTypes/excludePersonTypes and bounded paging; no trustworthy primary-standalone versus featured-only predicate is established by those role filters."
+      },
+      {
+        "source": "https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Providers/MediaInfo/AudioFileProber.cs",
+        "finding": "Standard music handling assigns AlbumArtist to album-artist tags and Artist to every performer; this path supplies no primary-versus-featured distinction."
+      },
+      {
+        "source": "https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/ArtistsController.cs",
+        "finding": "GetArtists and GetAlbumArtists remain implemented compatibility endpoints marked obsolete in favor of GetPersons. That replacement does not itself resolve the missing semantic distinction."
+      }
+    ],
+    "request_budget": {
+      "scope": "Static shared adapter contract, not measured latency, UI-wide total traffic or live-server acceptance. Authentication, artwork and unrelated catalog requests are outside these artist-query counts.",
+      "cold_library_page": "One GET /Artists/AlbumArtists per requested page, limit 50, provider-relative startIndex, SortName ascending, user and selected-library scope; no per-artist classification requests.",
+      "artist_search_page": "One GET /Artists/AlbumArtists per nonempty requested search page, trimmed searchTerm and limit 1...50. Blank query or invalid page input sends no request.",
+      "warm_repeated_adapter_call": "The adapter does not memoize artist pages: one repeated uncached Library/Search page call still makes one bounded GET. A caller using an existing valid page cache can avoid the adapter request; a universal zero-request warm result is not claimed.",
+      "alphabet_page": "One bounded artist page after capability verification. The account-shared capability check uses two one-row probe requests once while its verified result is retained; later verified pages do not repeat the probe. No whole-catalog walk is added.",
+      "failure": "A failed artist page does not retry or scan automatically. A later separately requested page/read remains independent.",
+      "retention": "Existing account-owned catalog page cache remains unchanged: 32 pages, 200 items per page, 256 KiB per entry and 2 MiB total. No standalone artist index or cache is introduced."
+    },
+    "current_code": [
+      "NativeFoundation/Sources/FoundationLibrary.swift:1804-1813 alphabet path;1849-1856 artist Search;2103-2139 albumArtists shared query",
+      "NativeFoundation/Sources/FoundationCatalogPageCache.swift:7-11 existing cache limits"
+    ],
+    "focused_selectors": [
+      "FoundationLibraryTests/testLibraryAndSearchPreserveAlbumArtistIdentityWithoutInferringFromCounts",
+      "FoundationLibraryTests/testArtistPagesAndSelectedArtistAlbumsUseExplicitSinglePageRequests",
+      "FoundationLibraryTests/testInvalidArtistScopeAndNegativeArtistPageStartNoTransport",
+      "FoundationLibraryTests/testArtistPageFailureDoesNotRetryAndLaterAlbumReadSucceeds",
+      "FoundationLibraryTests/testAlphabetWindowsAreBoundedScopedRelativeAndShareOneCapabilityRequest"
+    ],
+    "verification_status": {
+      "source": "All five existing focused methods remain in FoundationLibraryTests.swift; no new mirror tests or production source edits.",
+      "normal_host_membership": "All five identifiers are present in retained Mac and Duo final-normal runtime enumeration inventories (including disabled inventory outside each original selection). Discovery is not execution; those artifacts predate later changes and are not the final candidate.",
+      "retained_normal_inventory_root": "Private retained normal-host enumeration records; exact paths remain in private verification manifest",
+      "full_core_scope": "These five selectors are absent from retained final-full Mac/Duo isolated result trees. The full isolated suite does not establish their execution.",
+      "current_focused_execution": "All five named existing artist/query methods qualified individually on the frozen current normal Mac host: 1/1 passed per selection, zero failures/skips/structured runtime warnings/legacy warnings, all result exports and postguards passed. The separate mixed nine-selector timeout is not used as passing evidence. Duo focused execution was not performed or claimed; no further native checks are required for this owner-accepted #157 disposition.",
+      "real_library": "On installed 0.7.0 (322), the owner reported Pass for choosing an artist in Library Artists, finding it through Search, opening both and confirming the expected artist/albums without duplicate entries. Platform was unspecified. This is a scoped real-library report, not a both-platform physical pass, universal catalog classification or standalone-inclusion result. No private artist/server/account data is recorded.",
+      "qualified_mac_artist_query_execution": {
+        "platform": "macOS 27.3 arm64, normal app-hosted XCTest",
+        "source_manifest_sha256": "df406d60d6daaae21bee7a5ffddf5d158fc17c24560d2f95260908e78ca54e55",
+        "prelaunch_report_sha256": "ac1335620b60b256940da8f8aa3b7ed9b4131ae27491bc913065482aee4b3508",
+        "methods": [
+          "FoundationLibraryTests/testLibraryAndSearchPreserveAlbumArtistIdentityWithoutInferringFromCounts",
+          "FoundationLibraryTests/testArtistPagesAndSelectedArtistAlbumsUseExplicitSinglePageRequests",
+          "FoundationLibraryTests/testInvalidArtistScopeAndNegativeArtistPageStartNoTransport",
+          "FoundationLibraryTests/testArtistPageFailureDoesNotRetryAndLaterAlbumReadSucceeds",
+          "FoundationLibraryTests/testAlphabetWindowsAreBoundedScopedRelativeAndShareOneCapabilityRequest"
+        ],
+        "individual_results": "Five separate selections, each exactly one intended method passed once; no other methods in those result trees. Strict qualification/postguards passed.",
+        "source_scope": "Artist adapter and FoundationLibraryTests bytes match active source at readback; private host confinement and later unrelated changes retain their own scope. This is not whole-candidate or physical/server acceptance.",
+        "evidence_location": "Private current normal-host individual result records; exact paths and hashes remain in private verification manifest.",
+        "mixed_timeout": "Separate mixed nine-selector timeout and its failure artifacts remain preserved; it is not substituted for the five individual results."
+      }
+    },
+    "remaining_acceptance": "None for the owner-accepted 0.7 documented provider-limit evaluation. Actual standalone supplementation remains unsupported. Any future implementation requires trustworthy bounded provider semantics and its own acceptance; no name/count heuristic, per-artist classification reads or whole-catalog scan is authorized by this disposition.",
+    "owner_disposition": {
+      "date": "2026-11-14",
+      "instruction": "Accept, comment and close #157",
+      "accepted_scope": "Documented provider-limitation branch of the existing issue contract, composed official API review, bounded query/mapping evidence and the scoped installed322 real-library report. This resolves the evaluation without claiming standalone inclusion implemented.",
+      "platform_limits": "Five focused Mac methods passed; Duo focused execution is not claimed. The owner real-library report did not specify a platform. No universal physical/server or whole-release pass is inferred.",
+      "historical_evidence": "Original audit fields and old open/remaining statements above remain historical records of their own source/checkpoint; this current owner disposition supersedes them for 0.7 acceptance."
+    }
+  }
+}

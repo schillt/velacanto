@@ -1,6 +1,9 @@
 # Development and promotion workflow
 
-Owner-approved 2026-10-10. [AGENTS.md](../AGENTS.md) is the detailed operational guide.
+Use [AGENTS.md](../AGENTS.md), the [current 0.7.0 handoff](0.7.0-agent-handoff.md)
+and live issue contracts. The November 2 preparation permits documentation and
+tracking publication now; future implementation publication, promotion and delivery
+retain their separately scoped owner authority. Preserve all permanent branch heads.
 
 Develop and test in isolated local branches/worktrees. Temporary development
 branches stay local; their names do not create a GitHub publication requirement.

@@ -9,10 +9,15 @@ struct FoundationLibraryIndexView: View {
     let player: FoundationPlayer
     let isActive: Bool
     var refreshToken = 0
+    var showsContent = true
+    /// Downloads uses the same presentation with a strictly local data source, even online.
+    var downloadedOnly = false
+    @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var connectivity: FoundationConnectivity
     @EnvironmentObject private var actions: FoundationLibraryActions
     @Environment(\.foundationAddToPlaylist) private var addToPlaylist
+    @Environment(\.foundationManagePlaylist) private var managePlaylist
     @Environment(\.foundationRequestDownloadRemoval) private var requestRemoval
     @Environment(\.foundationReduceMotion) private var reduceMotion
     @Environment(\.foundationReduceTransparency) private var reduceTransparency
@@ -43,6 +48,11 @@ struct FoundationLibraryIndexView: View {
         if !term.isEmpty { return searchModel }
         return selectedLetter == nil ? model : letterModel
     }
+    private var indexActionContext: FoundationLibraryIndexSelection.Context? {
+        FoundationLibraryIndexSelection.context(
+            model: displayed, actions: actions, catalogScope: library.metadataScopeID,
+            query: term, letter: selectedLetter)
+    }
     private var alphabetAvailable: Bool { kind == .track && term.isEmpty }
     private var wantsNativeAlphabet: Bool { alphabetAvailable }
     private var alphabetTitles: [String] {
@@ -60,28 +70,30 @@ struct FoundationLibraryIndexView: View {
         }
     }
 
+    private var usesLocalCatalog: Bool { downloadedOnly || connectivity.localOnly }
+
     private var localItems: [FoundationItem] {
+        let candidates: [FoundationItem]
         switch kind {
-        case .album: return downloads.downloadedAlbums
-        case .artist: return downloads.downloadedArtists
-        case .track: return downloads.downloadedSongs
-        case .playlist: return downloads.downloadedPlaylists
+        case .album: candidates = downloads.downloadedAlbums
+        case .artist: candidates = downloads.downloadedArtists
+        case .track: candidates = downloads.downloadedSongs
+        case .playlist: candidates = downloads.downloadedPlaylists
         case .genre:
-            let references = (downloads.downloadedSongs + downloads.downloadedAlbums)
-                .flatMap(\.genres)
-            var seen: Set<String> = []
-            return references.filter { seen.insert($0.id).inserted }.map {
-                FoundationItem(
-                    id: $0.id, title: $0.title, subtitle: "", kind: .genre, duration: nil)
-            }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            return primaryGenres.items(localOnly: true)
         }
+        return downloads.itemsWithDownloadedMusic(in: candidates)
     }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if showsContent { indexBody }
+    }
+
+    private var indexBody: some View {
         // The task key and its closure must describe the same rendered activation.
         // Reading live @State after onAppear could start work under a superseded key.
         let active = isActive && isVisible
-        let allowsNetwork = !connectivity.localOnly
+        let allowsNetwork = !usesLocalCatalog
         let requestRevision = revision
         return GeometryReader { geometry in
             FoundationCollectionTransitionReader { transition in
@@ -134,6 +146,7 @@ struct FoundationLibraryIndexView: View {
             if item == nil { usesNativeAlphabet = wantsNativeAlphabet }
         }
         .environment(\.foundationCollectionOperationOwner, collectionOperationOwner)
+        .foundationCollectionOutcomePresentation(owner: collectionOperationOwner)
         .onDisappear {
             actions.cancelQueueAdditionOwned(by: collectionOperationOwner)
             isVisible = false
@@ -147,6 +160,10 @@ struct FoundationLibraryIndexView: View {
             selectedLetter = nil
             awaitingLetterAnchor = false
         }
+        .foundationLibraryRefresh(
+            revision: actions.libraryRefreshRevision,
+            active: isActive && isVisible && (!connectivity.localOnly || downloadedOnly)
+        ) { requestVisibleRefresh() }
         .onChange(of: refreshToken) { _, _ in
             selectedLetter = nil
             awaitingLetterAnchor = false
@@ -155,7 +172,7 @@ struct FoundationLibraryIndexView: View {
             revision += 1
         }
         .onChange(of: connectivity.successfulRetryRevision) { _, _ in
-            guard isActive, isVisible else { return }
+            guard isActive, isVisible, !usesLocalCatalog else { return }
             selectedLetter = nil
             awaitingLetterAnchor = false
             displayed.request(.refresh)
@@ -177,7 +194,7 @@ struct FoundationLibraryIndexView: View {
             anchorRevision += 1
         }
         .onReceive(downloads.objectWillChange) {
-            if connectivity.localOnly { revision += 1 }
+            if usesLocalCatalog { revision += 1 }
         }
         .onChange(of: library.catalogScopeID) { _, _ in
             letterModel.clearRetainedData()
@@ -220,46 +237,68 @@ struct FoundationLibraryIndexView: View {
 
     private func indexList(placeholderRows: Int) -> some View {
         let active = isActive && isVisible
-        let allowsNetwork = !connectivity.localOnly
+        let allowsNetwork = !usesLocalCatalog
         let pageModel = displayed
+        let rows =
+            indexActionContext.map {
+                FoundationLibraryIndexSelection.rows(in: pageModel, context: $0)
+            } ?? []
         return ScrollViewReader { proxy in
             List {
-                if connectivity.hasConnectionIssue || displayed.hasConnectionIssue {
+                if !usesLocalCatalog,
+                    connectivity.hasConnectionIssue || displayed.hasConnectionIssue
+                {
                     FoundationOfflineNotice()
                 }
                 if displayed.items.isEmpty, !displayed.loaded, displayed.errorMessage == nil,
-                    !connectivity.localOnly
+                    !usesLocalCatalog
                 {
                     FoundationLoadingPlaceholder(rowCount: placeholderRows, rowSpacing: 24)
                         .listRowSeparator(.hidden)
                 } else {
-                    ForEach(Array(displayed.items.enumerated()), id: \.offset) { index, item in
-                        FoundationLibraryItemRow(
-                            item: item, library: library, isActive: isActive && isVisible,
-                            open: { openedItem = item },
-                            play: kind == .track ? { play(index) } : nil,
-                            player: player, showsTrackArtwork: true,
-                            navigate: { openedItem = $0 }
-                        )
-                        .foundationLibraryListRow()
-                        .id("\(kind):\(item.id)")
+                    if kind == .genre {
+                        ForEach(displayed.items, id: \.genreIdentity) { genre in
+                            FoundationGenrePresentation(
+                                genre: genre, library: library, player: player,
+                                isActive: isActive && isVisible, context: .libraryRow,
+                                open: { openedItem = genre }, navigate: { openedItem = $0 }
+                            )
+                            .foundationLibraryListRow()
+                            .id(genre.genreIdentity)
+                        }
+                    } else {
+                        ForEach(rows) { row in
+                            let item = row.item
+                            FoundationLibraryItemRow(
+                                item: item, library: library, isActive: isActive && isVisible,
+                                open: { openIndexItem(row.intent) },
+                                play: kind == .track ? { play(row.intent) } : nil,
+                                player: player, showsTrackArtwork: true,
+                                navigate: { navigate($0, from: row.intent) },
+                                canPerform: { _ in canPerformIndexAction(row.intent) }
+                            )
+                            .foundationLibraryListRow()
+                            .id("\(kind):\(item.id)")
+                        }
                     }
                 }
                 if displayed.loaded, displayed.items.isEmpty {
                     Text(term.isEmpty ? "No \(title.lowercased()) found." : "No results found.")
                         .foregroundStyle(.secondary)
                 }
-                if let error = displayed.errorMessage, !displayed.hasConnectionIssue {
+                if let error = displayed.errorMessage, !displayed.hasConnectionIssue,
+                    !usesLocalCatalog
+                {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(error).foregroundStyle(.red)
                         Button("Retry") {
                             awaitingLetterAnchor = selectedLetter != nil
                             displayed.request(displayed.retryRequest)
                             revision += 1
-                        }.disabled(connectivity.localOnly)
+                        }.disabled(usesLocalCatalog)
                     }
                 }
-                if displayed.nextStartIndex != nil, !connectivity.localOnly {
+                if displayed.nextStartIndex != nil, !usesLocalCatalog {
                     VStack(spacing: 0) {
                         if displayed.isLoading {
                             ProgressView("Loading more…")
@@ -277,17 +316,19 @@ struct FoundationLibraryIndexView: View {
                     }
                 }
             }
+            .foundationBottomChromeListClearance()
+            #if DEBUG && os(iOS) && targetEnvironment(simulator)
+                .environment(\.foundationChromeUIContext, "index-\(kind)")
+                .environment(\.foundationChromeUIItemCount, displayed.items.count)
+                .environment(\.foundationChromeUIHasMore, displayed.nextStartIndex != nil)
+            #endif
             .listStyle(.plain)
             #if os(macOS)
                 .padding(.horizontal, FoundationMacLayout.catalogHorizontalInset)
             #endif
             .accessibilityIdentifier("library-index-\(kind)")
             .refreshable {
-                guard isActive, isVisible, !connectivity.localOnly else { return }
-                selectedLetter = nil
-                awaitingLetterAnchor = false
-                displayed.request(.refresh)
-                revision += 1
+                requestVisibleRefresh()
             }
             .onChange(of: anchorRevision) { _, _ in
                 if let anchorRowID { proxy.scrollTo(anchorRowID, anchor: .top) }
@@ -331,15 +372,17 @@ struct FoundationLibraryIndexView: View {
 
     private func collectionGrid(viewport: CGSize) -> some View {
         let active = isActive && isVisible
-        let allowsNetwork = !connectivity.localOnly
+        let allowsNetwork = !usesLocalCatalog
         let pageModel = displayed
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if connectivity.hasConnectionIssue || displayed.hasConnectionIssue {
+                if !usesLocalCatalog,
+                    connectivity.hasConnectionIssue || displayed.hasConnectionIssue
+                {
                     FoundationOfflineNotice()
                 }
                 if displayed.items.isEmpty, !displayed.loaded, displayed.errorMessage == nil,
-                    !connectivity.localOnly
+                    !usesLocalCatalog
                 {
                     FoundationLoadingPlaceholder(
                         layout: .albumGrid,
@@ -357,16 +400,18 @@ struct FoundationLibraryIndexView: View {
                     Text(term.isEmpty ? "No \(title.lowercased()) found." : "No results found.")
                         .foregroundStyle(.secondary)
                 }
-                if let error = displayed.errorMessage, !displayed.hasConnectionIssue {
+                if let error = displayed.errorMessage, !displayed.hasConnectionIssue,
+                    !usesLocalCatalog
+                {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(error).foregroundStyle(.red)
                         Button("Retry") {
                             displayed.request(displayed.retryRequest)
                             revision += 1
-                        }.disabled(connectivity.localOnly)
+                        }.disabled(usesLocalCatalog)
                     }
                 }
-                if displayed.nextStartIndex != nil, !connectivity.localOnly {
+                if displayed.nextStartIndex != nil, !usesLocalCatalog {
                     VStack(spacing: 0) {
                         if displayed.isLoading {
                             ProgressView("Loading more…")
@@ -383,12 +428,17 @@ struct FoundationLibraryIndexView: View {
                     }
                 }
             }.padding(.horizontal, catalogHorizontalInset).padding(.vertical, 12)
+                .foundationBottomChromeEndPadding()
         }
+        .foundationBottomChromeScrollClearance()
+        #if DEBUG && os(iOS) && targetEnvironment(simulator)
+            .environment(\.foundationChromeUIContext, "index-\(kind)")
+            .environment(\.foundationChromeUIItemCount, displayed.items.count)
+            .environment(\.foundationChromeUIHasMore, displayed.nextStartIndex != nil)
+        #endif
         .accessibilityIdentifier("library-index-\(kind)")
         .refreshable {
-            guard isActive, isVisible, !connectivity.localOnly else { return }
-            displayed.request(.refresh)
-            revision += 1
+            requestVisibleRefresh()
         }
     }
 
@@ -408,6 +458,12 @@ struct FoundationLibraryIndexView: View {
     }
 
     private func loadPage(_ offset: Int) async throws -> FoundationPage {
+        // A policy change can arrive after an earlier task captured online demand.
+        guard !usesLocalCatalog else { throw CancellationError() }
+        if kind == .genre {
+            return primaryGenres.page(
+                query: term, startIndex: offset, localOnly: usesLocalCatalog)
+        }
         if !term.isEmpty {
             return try await library.search(query: term, kind: kind, startIndex: offset, limit: 50)
         }
@@ -421,8 +477,18 @@ struct FoundationLibraryIndexView: View {
             }
             return try await library.songs(startIndex: offset)
         case .playlist: return try await library.playlists(startIndex: offset)
-        case .genre: return try await library.genres(startIndex: offset)
+        case .genre:
+            return primaryGenres.page(startIndex: offset, localOnly: usesLocalCatalog)
         }
+    }
+
+    private func requestVisibleRefresh() {
+        guard isActive, isVisible else { return }
+        selectedLetter = nil
+        awaitingLetterAnchor = false
+        if !usesLocalCatalog { displayed.request(.refresh) }
+        // Local indexes reinstall only their downloaded snapshot through the existing task.
+        revision += 1
     }
 
     private func offlineSortKey(_ item: FoundationItem) -> String {
@@ -432,7 +498,7 @@ struct FoundationLibraryIndexView: View {
 
     private func chooseLetter(_ letter: String) {
         guard FoundationAlphabetAnchors.titles.contains(letter) else { return }
-        if connectivity.localOnly {
+        if usesLocalCatalog {
             let items = displayed.items
             guard
                 let index = items.firstIndex(where: {
@@ -458,6 +524,7 @@ struct FoundationLibraryIndexView: View {
             transition: FoundationCollectionTransitionContext?, viewport: CGSize,
             placeholderRows: Int
         ) -> some View {
+            let actionContext = indexActionContext
             let rows = displayed.items.map { item in
                 FoundationAlphabetRow(id: "\(kind):\(item.id)", item: item)
             }
@@ -478,13 +545,13 @@ struct FoundationLibraryIndexView: View {
             }
             return VStack(spacing: 0) {
                 FoundationLibraryAlphabetIndex(
-                    contextID: library.catalogScopeID,
+                    contextID: library.catalogScopeID + (downloadedOnly ? ":downloads" : ""),
                     sections: sections,
                     columnCount: isCoverGrid
                         ? gridColumnCount(width: viewport.width, nativeIndex: true) : 1,
                     isCoverGrid: isCoverGrid,
                     rowHeight: rowHeight,
-                    allowsDemand: isActive && isVisible && !connectivity.localOnly
+                    allowsDemand: isActive && isVisible && !usesLocalCatalog
                         && displayed.errorMessage == nil,
                     isRefreshing: displayed.isLoading,
                     nextPageIdentity: displayed.nextStartIndex.map { "\($0):\(revision)" },
@@ -492,30 +559,27 @@ struct FoundationLibraryIndexView: View {
                     anchorRevision: anchorRevision,
                     onDemandNextPage: { demandRevision += 1 },
                     onRefresh: {
-                        guard isActive, isVisible, !connectivity.localOnly else { return }
-                        selectedLetter = nil
-                        awaitingLetterAnchor = false
-                        displayed.request(.refresh)
-                        revision += 1
+                        requestVisibleRefresh()
                     }
                 ) { entry in
+                    let intent = actionContext.map {
+                        FoundationLibraryIndexSelection.intent(for: entry.item, context: $0)
+                    }
                     Group {
                         if isCoverGrid {
                             collectionTile(entry.item)
                         } else {
                             FoundationLibraryItemRow(
                                 item: entry.item, library: library, isActive: isActive && isVisible,
-                                open: { openedItem = entry.item },
+                                open: { if let intent { openIndexItem(intent) } },
                                 play: kind == .track
-                                    ? {
-                                        if let index = displayed.items.firstIndex(where: {
-                                            $0.id == entry.item.id
-                                        }) {
-                                            play(index)
-                                        }
-                                    } : nil,
+                                    ? { if let intent { play(intent) } } : nil,
                                 player: player, showsTrackArtwork: true,
-                                navigate: { openedItem = $0 }
+                                navigate: { if let intent { navigate($0, from: intent) } },
+                                canPerform: { _ in
+                                    guard let intent else { return false }
+                                    return canPerformIndexAction(intent)
+                                }
                             )
                             .lineLimit(1)
                         }
@@ -530,6 +594,7 @@ struct FoundationLibraryIndexView: View {
                         library.catalogScopeID + ":" + entry.id
                     )
                     .environment(\.foundationAddToPlaylist, addToPlaylist)
+                    .environment(\.foundationManagePlaylist, managePlaylist)
                     .environment(\.foundationRequestDownloadRemoval, requestRemoval)
                     .environment(\.foundationShowsDownloadBadges, showsBadges)
                     .environment(\.foundationReduceMotion, reduceMotion)
@@ -542,7 +607,7 @@ struct FoundationLibraryIndexView: View {
                 }
                 .overlay(alignment: .topLeading) {
                     if displayed.items.isEmpty, !displayed.loaded, displayed.errorMessage == nil,
-                        !connectivity.localOnly
+                        !usesLocalCatalog
                     {
                         FoundationLoadingPlaceholder(
                             layout: isCoverGrid ? .albumGrid : .rows,
@@ -557,14 +622,14 @@ struct FoundationLibraryIndexView: View {
                 }
                 .task(
                     id:
-                        "\(demandRevision)-\(isActive)-\(isVisible)-\(connectivity.localOnly)-\(library.catalogScopeID)"
+                        "\(demandRevision)-\(isActive)-\(isVisible)-\(usesLocalCatalog)-\(library.catalogScopeID)"
                 ) {
                     let demand = demandRevision
                     guard demand > consumedDemandRevision else { return }
                     await loadDemandedPage(
                         displayed, active: isActive && isVisible,
-                        allowsNetwork: !connectivity.localOnly)
-                    if !Task.isCancelled, isActive, isVisible, !connectivity.localOnly {
+                        allowsNetwork: !usesLocalCatalog)
+                    if !Task.isCancelled, isActive, isVisible, !usesLocalCatalog {
                         consumedDemandRevision = max(consumedDemandRevision, demand)
                     }
                 }
@@ -574,36 +639,233 @@ struct FoundationLibraryIndexView: View {
                     FoundationAlphabetRail(onChooseLetter: chooseLetter)
                         .frame(width: 36)
                 }
-                if connectivity.hasConnectionIssue || displayed.hasConnectionIssue {
+                if !usesLocalCatalog,
+                    connectivity.hasConnectionIssue || displayed.hasConnectionIssue
+                {
                     FoundationOfflineNotice()
                 }
                 if displayed.loaded, displayed.items.isEmpty {
                     Text("No \(title.lowercased()) found.").foregroundStyle(
                         .secondary)
                 }
-                if let error = displayed.errorMessage, !displayed.hasConnectionIssue {
+                if let error = displayed.errorMessage, !displayed.hasConnectionIssue,
+                    !usesLocalCatalog
+                {
                     Text(error).foregroundStyle(.red)
                     Button("Retry") {
                         awaitingLetterAnchor = selectedLetter != nil
                         displayed.request(displayed.retryRequest)
                         revision += 1
-                    }.disabled(connectivity.localOnly)
+                    }.disabled(usesLocalCatalog)
                 }
             }
         }
     #endif
 
-    private func play(_ index: Int) {
-        guard let selection = displayed.trackQueue(selecting: index) else { return }
-        if connectivity.localOnly {
-            guard downloads.isReady(selection.items[selection.index]) else { return }
-            let ready = selection.items.filter { downloads.isReady($0) }
-            let selected = selection.items.prefix(selection.index).filter { downloads.isReady($0) }
-                .count
-            player.setQueue(ready, selectedIndex: selected)
-        } else {
-            player.setQueue(selection.items, selectedIndex: selection.index)
+    private func currentIndexItem(_ intent: FoundationLibraryIndexSelection.Intent)
+        -> FoundationLibraryIndexSelection.Match?
+    {
+        guard isActive, isVisible else { return nil }
+        return FoundationLibraryIndexSelection.resolve(
+            intent, current: indexActionContext, model: displayed, actions: actions)
+    }
+
+    private func openIndexItem(_ intent: FoundationLibraryIndexSelection.Intent) {
+        guard let match = currentIndexItem(intent) else { return }
+        openedItem = match.item
+    }
+
+    private func navigate(
+        _ item: FoundationItem, from intent: FoundationLibraryIndexSelection.Intent
+    ) {
+        guard isActive, isVisible,
+            let destination = FoundationLibraryIndexSelection.relatedDestination(
+                item, from: intent, current: indexActionContext, model: displayed, actions: actions)
+        else { return }
+        openedItem = destination
+    }
+
+    private func canPerformIndexAction(_ intent: FoundationLibraryIndexSelection.Intent) -> Bool {
+        FoundationLibraryIndexSelection.admits(
+            intent, current: indexActionContext, model: displayed, actions: actions,
+            isActive: isActive && isVisible)
+    }
+
+    private func play(_ intent: FoundationLibraryIndexSelection.Intent) {
+        guard isActive, isVisible,
+            let selection = FoundationLibraryIndexSelection.trackQueue(
+                intent, current: indexActionContext, model: displayed, actions: actions,
+                isAvailable: { !connectivity.localOnly || downloads.isReady($0) })
+        else { return }
+        player.setQueue(selection.items, selectedIndex: selection.index)
+    }
+}
+
+/// Only LibraryIndex's configured unique catalogs may resolve a held item action.
+/// Collection/playlist occurrences keep their separate source-position policy.
+@MainActor
+enum FoundationLibraryIndexSelection {
+    struct Identity: Hashable {
+        let sourceScopeKey: String
+        let kind: FoundationItem.Kind
+        let itemID: String
+    }
+    struct Context: Equatable {
+        let sourceScopeKey: String
+        let owner: ObjectIdentifier
+        let model: ObjectIdentifier
+        let clearLifetime: UUID
+        let catalogScope: String
+        let query: String
+        let letter: String?
+    }
+    struct Intent {
+        let identity: Identity
+        let context: Context
+        let snapshot: FoundationItem
+    }
+    struct Row: Identifiable {
+        let id: Identity
+        let item: FoundationItem
+        let intent: Intent
+    }
+    struct Match {
+        let item: FoundationItem
+        let sourceIndex: Int
+    }
+
+    /// Only catalog-entity producers use this projection; collection occurrences
+    /// retain their separate owner. Positions remain selection data, never IDs.
+    struct PositionedItem: Identifiable {
+        let id: Identity
+        let item: FoundationItem
+        let sourceIndex: Int
+    }
+
+    static func positionedItems(
+        _ items: [FoundationItem], actions: FoundationLibraryActions
+    ) -> [PositionedItem] {
+        guard let scope = actions.catalogIdentityScope else { return [] }
+        return items.enumerated().map { index, item in
+            PositionedItem(
+                id: Identity(sourceScopeKey: scope, kind: item.kind, itemID: item.id),
+                item: item, sourceIndex: index)
         }
+    }
+
+    static func resolve(
+        _ identity: Identity, in items: [FoundationItem], actions: FoundationLibraryActions
+    ) -> Match? {
+        guard actions.catalogIdentityScope == identity.sourceScopeKey else { return nil }
+        var match: Match?
+        for (index, item) in items.enumerated()
+        where item.kind == identity.kind && item.id == identity.itemID {
+            // A catalog callback never guesses between ambiguous occurrences.
+            guard match == nil else { return nil }
+            match = Match(item: item, sourceIndex: index)
+        }
+        return match
+    }
+
+    static func relatedDestination(
+        _ target: FoundationItem, from identity: Identity, in items: [FoundationItem],
+        actions: FoundationLibraryActions
+    ) -> FoundationItem? {
+        guard let match = resolve(identity, in: items, actions: actions) else { return nil }
+        return relatedDestination(target, from: match.item)
+    }
+
+    static func context(
+        model: FoundationBrowseModel, actions: FoundationLibraryActions,
+        catalogScope: String, query: String, letter: String?
+    ) -> Context? {
+        guard let scope = actions.catalogIdentityScope else { return nil }
+        return Context(
+            sourceScopeKey: scope, owner: ObjectIdentifier(actions), model: ObjectIdentifier(model),
+            clearLifetime: model.catalogIdentityContext, catalogScope: catalogScope,
+            query: query, letter: letter)
+    }
+
+    static func intent(for item: FoundationItem, context: Context) -> Intent {
+        Intent(
+            identity: Identity(
+                sourceScopeKey: context.sourceScopeKey, kind: item.kind, itemID: item.id),
+            context: context, snapshot: item)
+    }
+
+    static func rows(in model: FoundationBrowseModel, context: Context) -> [Row] {
+        model.items.map { item in
+            let intent = intent(for: item, context: context)
+            return Row(id: intent.identity, item: item, intent: intent)
+        }
+    }
+
+    static func resolve(
+        _ intent: Intent, current: Context?, model: FoundationBrowseModel,
+        actions: FoundationLibraryActions
+    ) -> Match? {
+        guard let current, current == intent.context,
+            current.owner == ObjectIdentifier(actions), current.model == ObjectIdentifier(model),
+            current.clearLifetime == model.catalogIdentityContext,
+            actions.catalogIdentityScope == current.sourceScopeKey,
+            intent.identity.sourceScopeKey == current.sourceScopeKey,
+            model.hasUniqueCatalogIdentity
+        else { return nil }
+        return resolve(intent.identity, in: model.items, actions: actions)
+    }
+
+    /// The existing row/menu capability seam must use the same current row fence.
+    static func admits(
+        _ intent: Intent, current: Context?, model: FoundationBrowseModel,
+        actions: FoundationLibraryActions, isActive: Bool
+    ) -> Bool {
+        guard isActive else { return false }
+        return admits(
+            intent.snapshot,
+            current: resolve(intent, current: current, model: model, actions: actions)?.item)
+    }
+
+    /// Identity may survive a metadata refresh, but an old menu must not write
+    /// its captured metadata back into pins, downloads or queued item snapshots.
+    static func admits(_ snapshot: FoundationItem, current: FoundationItem?) -> Bool {
+        guard let current else { return false }
+        return current == snapshot
+    }
+
+    /// A held related-route action may use refreshed metadata for the same target,
+    /// but must not silently follow an old association after the source row changes.
+    static func relatedDestination(
+        _ target: FoundationItem, from intent: Intent, current: Context?,
+        model: FoundationBrowseModel, actions: FoundationLibraryActions
+    ) -> FoundationItem? {
+        guard let match = resolve(intent, current: current, model: model, actions: actions) else {
+            return nil
+        }
+        return relatedDestination(target, from: match.item)
+    }
+
+    static func relatedDestination(
+        _ target: FoundationItem, from item: FoundationItem
+    ) -> FoundationItem? {
+        let related: FoundationItem?
+        switch target.kind {
+        case .album: related = item.relatedAlbum
+        case .artist: related = item.relatedArtist
+        default: related = nil
+        }
+        guard let related, related.kind == target.kind, related.id == target.id else { return nil }
+        return related
+    }
+
+    static func trackQueue(
+        _ intent: Intent, current: Context?, model: FoundationBrowseModel,
+        actions: FoundationLibraryActions,
+        isAvailable: (FoundationItem) -> Bool = { _ in true }
+    ) -> FoundationTrackQueueSelection? {
+        guard intent.identity.kind == .track,
+            let match = resolve(intent, current: current, model: model, actions: actions)
+        else { return nil }
+        return model.trackQueue(selecting: match.sourceIndex, isAvailable: isAvailable)
     }
 }
 

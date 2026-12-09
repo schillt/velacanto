@@ -1,86 +1,91 @@
-# VelaCanto rebuilt-app contract
+# Maintained native app
 
-Read root AGENTS.md, ADR 0012 and ADR 0013. This directory is the sole maintained
-application; the legacy app code/targets are removed. Internal Foundation names
-remain implementation names, not a separate product or authorization to restore
-old controllers. Use the exact assigned base; never edit another worktree.
+Read the root [agent instructions](../AGENTS.md), current
+[0.7.0 handoff](../docs/0.7.0-agent-handoff.md) and
+[playback protection](../docs/playback-protection.md). Older checkpoint exclusions
+and worker assignments do not override current owner direction.
 
-## Release boundary
+The project/scheme are VelacantoFoundation. Keep existing targets, application,
+Keychain/storage identities and iOS/macOS shared model boundaries. Preserve the
+accepted 0.6 behavior while continuing active 0.7 development.
+The current handoff records the installed review build, exact source and scoped
+acceptance; do not infer those states from an earlier preparation checkpoint.
 
-Current candidate is **0.5.0 (217), Alpha Preview**, packaging accepted build 215
-runtime with release metadata changes. Read `docs/0.5.0-acceptance.md` and the
-0.5.0 release/TestFlight notes before relying on historical scope exclusions.
-Alpha publication, exact-candidate hosted checks, signed distribution, Apple
-processing and tester availability must be recorded separately. Beta/main
-promotion is not implied. Earlier 0.3/0.4 documents retain historical evidence;
-build 107 remains rejected. Preserve accepted runtime during release preparation.
+One player owns playback/queue intent, native items and activation. Existing
+Handoff owns continuation. Shared catalog/actions remain source/account scoped.
+Do not add a second player, broad coordinator, retry/polling layer or hidden scan.
+Local catalog groundwork stays distinct from working offline Jellyfin downloads.
 
-## Product
+Retain natural viewports/translucency and end-of-content player clearance. Test
+changed keyboard/focus, sheet and pointer/touch behavior in its actual platform.
+Preserve the single remote Continue Listening card, unified song/queue action,
+presentation-only dismissal and existing source-stop guards.
 
-Jellyfin is the implemented provider. Use neutral catalog items and existing
-adapter APIs; no speculative provider framework. Preserve occurrence identity
-and explicit cancellable collection expansion. Retained loaded/empty destination
-models avoid reloading; work follows live ownership. Native URLSession bounds
-remain. No automatic retry, session retirement, cooldown, health checker, player
-replacement layer, prefetch scans or new transport without demonstrated need.
+Keep DEBUG fixtures/probes out of Release. Verify identity, privacy manifest,
+Handoff registration, encryption declaration and diagnostic exclusion on the exact
+applicable package. A false ITSAppUsesNonExemptEncryption value is metadata.
 
-Now Playing system controls, shared artwork, native AirPlay, synchronized lyrics,
-inline queue and native iOS volume are implemented. macOS volume is existing-player
-gain. The player owns playback intent and native items; the account-lifetime system
-bridge forwards commands and metadata. Views must not create players, activate the
-audio session, restore system volume or trigger catalog/artwork work on redraw.
-Lyrics and artwork retain explicit cancellation and stale-result protection.
-Collection Shuffle, persistent shuffle/repeat, paused queue restoration, playlist
-management and account-owned Original/AAC downloads are implemented. Remote playback
-uses HLS; native HLS offline assets remain unimplemented. iOS quality selectors
-live in system Settings; Mac streaming is Original. Native CarPlay browsing,
-playback and view-only queue selection are implemented; queue editing stays off
-CarPlay. Basic Siri/system control support does not imply Apple Intelligence.
-Bounded Jellyfin playback reporting is implemented; live-server acceptance remains
-open. Local-library indexing and new providers remain deferred or unimplemented.
-Keep implementation distinct from physical/server acceptance.
+Follow the root project coordination and issue ownership instructions: a named
+subagent owns each native issue implementation, while the main agent coordinates,
+keeps the GitHub Project and issue comments current, and reports to the owner.
+Use one coordinator-controlled serialized native lane and the dedicated iPhone
+Duo simulator `VelaCanto Duo Test Sim` for all local VelaCanto iOS testing and
+reviews. The root guide records the separate owner-approved hosted quality-job
+exception. Verify the unique available name, iPhone Duo device type and current
+UUID in live inventory before each run; do not assume an ID or alter unrelated
+project simulators, and remove temporary fixture test trust after use. Follow the root
+regular local owner-review workflow for Mac
+and iPhone builds: identify the exact snapshot and destination, run proportionate
+safety and affected checks, preserve user data and active reviews, and record owner
+feedback and platform-specific gaps. Continue independent work outside that frozen
+review snapshot. If a device or safe update path is unavailable, report the gap.
+Run proportionate affected tests/builds; retain failures and exact source evidence.
+Do not infer audibility, server behavior, accessibility, CarPlay or Apple delivery
+from compilation. Preserve data/privacy protections. Production pin sync is owner
+accepted; normal iCloud lag alone is not an open app defect or new retry assignment.
+No publication, distribution or device reset is implied by a source assignment.
 
-## Playback and shared loading guardrails
+## Owner-directed keyboard deferral
 
-Read and follow [Playback and Now Playing protection](../docs/playback-protection.md).
-Only playback and Now Playing are privileged. Explicit collection Play resolution
-is playback work; queue additions and every browsing screen remain ordinary.
-Keep AVPlayer/audio-session ownership independent of optional loading. Preserve
-cached/independent publication and bounded parallel browsing.
+General keyboard navigation/focus enhancements are explicitly post-v1 in #226
+(Post-1.0 Backlog), unless Apple requires a specific release repair. Preserve the
+currently working native shortcuts/text entry and accepted #225 shelf scrolling.
+This exception supersedes broader pre-v1 keyboard-expansion checklists; it does
+not defer VoiceOver/touch, Dynamic Type or other functional/accessibility scope.
+Recheck current Apple requirements before release and keep mandatory repairs in
+the active milestone. Record this as deferred work, never a keyboard pass.
 
-Changes to shared artwork or catalog components must preserve reserved worker and
-pending capacity, promotion of coalesced requests, detached-task intent, cancellation
-cleanup and account retirement. Keep current artwork sharp during upgrades, reset
-identity before resolution comparisons, and retain defined missing-image recovery.
-Use existing player intent/state/pending activation to drive protection; do not
-create another player or state machine. Test protected work against held and
-saturated ordinary work through production seams, then complete affected physical
-audio acceptance before claiming the runtime change accepted. Documentation-only
-edits do not require new builds or device installs.
+## Native implementation review
 
-## Verification and delivery
+Apply the root engineering standards to the changed native path; do not turn this
+checklist into a blanket rewrite or a requirement to repeat unaffected acceptance.
 
-Root scripts/build.sh targets this project and its current test suite. Compiler
-warnings are errors. Existing 106 formatting debt is baselined only to preserve
-the accepted source; do not add findings or expand that baseline. Run focused
-checks for development and combined iOS/macOS/Release gates for integration.
-Use serial Xcode slots and the existing retained simulators. Do not overwrite the
-original-reference Simulator or build 106 physical comparison without instruction.
+- Keep view-owned state private and distinguish owned state from injected models.
+  Give a view the state it reads; investigate broad observation and expensive
+  derived work when measuring updates rather than mandating an observation rewrite.
+- Use stable item identity for unique catalog entries and stable occurrence identity
+  for repeated queue/playlist entries. Position is selection/order information, not
+  the identity of a mutable row. Verify deletion, reorder and replacement behavior
+  where a change affects retained state, focus or animations.
+- Keep storage and projection work from delaying interaction or playback. Inspect
+  main-actor execution and measure realistic workloads; preserve persistence and
+  account-lifetime ordering when moving work to a narrow storage/worker boundary.
+- Prefer native controls and supported public APIs. Preserve accessibility labels,
+  focus and keyboard/touch behavior, Dynamic Type and reduced-motion/transparency
+  settings in changed UI. Errors and loading/empty/offline states must tell the
+  user what happened and the available next action.
+- Keep synthetic fixtures isolated from real credentials, data and system services.
+  Check critical regression tests' target/scheme membership and applicable Mac/iOS
+  execution. Verify DEBUG-only fixtures remain excluded from the Release artifact.
 
-Workers commit only their assigned paths and proactively report exact base,
-parent/final SHA, clean status, changed paths, deletions, commands/results and
-limitations. The workspace maintainer integrates accepted local work and publishes
-it to alpha without remote task branches. Acceptance and audit precede publication;
-alpha → beta promotion uses a PR and the exact-candidate release gate. Root
-AGENTS.md governs authorization, protected branches and subsequent main release
-promotion. Never force-push or bypass actual GitHub rules.
-Passing synthetic tests is not physical streaming or TestFlight acceptance.
+## Release milestone closeout
 
-## Identity and privacy
+Apply the root mandatory pre-release and pre-distribution disposition gate,
+including a fresh audit of newly opened or reopened milestone issues immediately
+before each action. Do not infer acceptance or clear an issue merely to ship.
 
-Product/distribution display name VelaCanto; local Debug/UITesting display name
-VelaCanto Alpha; bundle com.chameleonenterprise.velacanto. Keep the rebuilt
-Keychain format/protections; fresh sign-in is allowed, no legacy migration.
-Detailed diagnostics/test injection are internal DEBUG-only. Never log server
-origins, credentials, headers, media names or account/item IDs. Retain original
-signed build archives and sanitized aggregate findings; raw traces stay local.
+Follow the root released-milestone rule: no released milestone may retain open
+work. For 0.7.0, finish prior milestone work or explicitly move its unfinished
+contract to a named future milestone, preserving evidence and owner acceptance.
+Read back actual membership and close empty historical milestones; never mark
+unverified work complete just to clear them.

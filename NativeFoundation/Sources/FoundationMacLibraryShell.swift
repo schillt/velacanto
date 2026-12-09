@@ -14,6 +14,8 @@ import SwiftUI
         static let transportContentHeight: CGFloat = 48
         static let catalogHorizontalInset: CGFloat = 24
         static let minimumSidebarWidth: CGFloat = 170
+        static let defaultSidebarWidth: CGFloat = 254
+        static let defaultInspectorWidth: CGFloat = 316
         // Includes the fixed transport groups, shell margins and a usable artwork/title area.
         static let minimumDetailWidth: CGFloat = 480
         static let minimumInspectorWidth: CGFloat = 280
@@ -35,8 +37,31 @@ import SwiftUI
         }
     }
 
-    struct FoundationMacNavigationItem: Hashable {
+    /// Keep the native playlist glyph until the shared artwork loader supplies an image.
+    struct FoundationMacSidebarPlaylistArtwork: View {
         let item: FoundationItem
+        let library: any FoundationLibrary
+        let isActive: Bool
+        @State private var loadedImage: Image?
+
+        var body: some View {
+            ZStack {
+                FoundationCatalogArtwork(
+                    item: item, library: library, isActive: isActive, size: 20,
+                    cornerRadius: 4, loadedImage: $loadedImage
+                )
+                .opacity(loadedImage == nil ? 0 : 1)
+                if loadedImage == nil {
+                    Image(systemName: "music.note.list").font(.system(size: 18))
+                }
+            }
+            .frame(width: 20, height: 20)
+            .accessibilityHidden(true)
+        }
+    }
+
+    struct FoundationMacNavigationItem: Hashable {
+        var item: FoundationItem
         let headerOwnerID = UUID().uuidString
 
         static func == (lhs: Self, rhs: Self) -> Bool { lhs.headerOwnerID == rhs.headerOwnerID }
@@ -51,6 +76,17 @@ import SwiftUI
 
         func open(_ item: FoundationItem) { path.append(.init(item: item)) }
         func returnToRoot() { path.removeAll() }
+
+        /// Incoming Handoff is a destination, not a local collection-binding change.
+        /// Replace the live stack directly even when its root has no such binding.
+        func continueBrowsing(_ item: FoundationItem) { path = [.init(item: item)] }
+
+        func updatePlaylistTitle(id: String, name: String) {
+            for index in path.indices
+            where path[index].item.kind == .playlist && path[index].item.id == id {
+                path[index].item.title = name
+            }
+        }
     }
 
     private struct FoundationMacNavigationKey: EnvironmentKey {
@@ -114,7 +150,7 @@ import SwiftUI
         @ObservedObject var navigation: FoundationMacNavigation
         @FocusState private var searchFocused: Bool
         @State private var columnVisibility = NavigationSplitViewVisibility.all
-        @State private var sidebarWidth: CGFloat = 230
+        @State private var sidebarWidth = FoundationMacLayout.defaultSidebarWidth
         @State private var headerScrollByItem: [String: Bool] = [:]
         private var rootHeaderOwnerID: String {
             "root-\(selection.rawValue)-\(libraryNavigationID)-\(navigationRevision)"
@@ -123,6 +159,7 @@ import SwiftUI
             let owner = navigation.path.last?.headerOwnerID ?? rootHeaderOwnerID
             return headerScrollByItem[owner] ?? false
         }
+        @Environment(\.foundationHandoff) private var handoff
         @Binding var playbackInset: CGFloat
         let showsMiniPlayer: Bool
         private let homeIconSize: CGFloat = 18
@@ -131,6 +168,9 @@ import SwiftUI
         private let librarySidebar: () -> LibrarySidebar
         private let profile: () -> Profile
         private let activateSearch: () -> Void
+        private let submitSearch: () -> Void
+        private let catalogPageCache: FoundationCatalogPageCache?
+        @EnvironmentObject private var connectivity: FoundationConnectivity
         private let destination: (FoundationItem) -> Destination
 
         init(
@@ -138,13 +178,14 @@ import SwiftUI
             searchQuery: Binding<String>, searchActivation: Int, libraryNavigationID: String,
             navigationRevision: Int, navigation: FoundationMacNavigation,
             playbackInset: Binding<CGFloat>,
-            showsMiniPlayer: Bool,
+            showsMiniPlayer: Bool, catalogPageCache: FoundationCatalogPageCache? = nil,
             @ViewBuilder content: @escaping (FoundationDestination) -> Content,
             @ViewBuilder miniPlayer: @escaping () -> MiniPlayer,
             @ViewBuilder librarySidebar: @escaping () -> LibrarySidebar,
             @ViewBuilder profile: @escaping () -> Profile,
             @ViewBuilder destination: @escaping (FoundationItem) -> Destination,
-            activateSearch: @escaping () -> Void
+            activateSearch: @escaping () -> Void,
+            submitSearch: @escaping () -> Void = {}
         ) {
             _selection = selection
             _searchQuery = searchQuery
@@ -154,11 +195,13 @@ import SwiftUI
             self.navigation = navigation
             _playbackInset = playbackInset
             self.showsMiniPlayer = showsMiniPlayer
+            self.catalogPageCache = catalogPageCache
             self.content = content
             self.miniPlayer = miniPlayer
             self.librarySidebar = librarySidebar
             self.profile = profile
             self.activateSearch = activateSearch
+            self.submitSearch = submitSearch
             self.destination = destination
         }
 
@@ -207,6 +250,7 @@ import SwiftUI
                     librarySidebar()
                 }
                 .listStyle(.sidebar)
+                .toolbar(removing: .sidebarToggle)
                 .environment(\.defaultMinListRowHeight, FoundationMacLayout.sidebarRowHeight)
                 .labelStyle(.titleAndIcon)
                 .accessibilityLabel("Main navigation")
@@ -229,7 +273,8 @@ import SwiftUI
                 }
                 .navigationTitle("VelaCanto")
                 .navigationSplitViewColumnWidth(
-                    min: FoundationMacLayout.minimumSidebarWidth, ideal: 230, max: 280
+                    min: FoundationMacLayout.minimumSidebarWidth,
+                    ideal: FoundationMacLayout.defaultSidebarWidth, max: 280
                 )
                 .onGeometryChange(for: CGFloat.self) {
                     $0.size.width
@@ -237,7 +282,16 @@ import SwiftUI
                     sidebarWidth = $0
                 }
             } detail: {
-                NavigationStack(path: $navigation.path) {
+                NavigationStack(
+                    path: Binding(
+                        get: { navigation.path },
+                        set: { path in
+                            if path != navigation.path {
+                                handoff?.navigationChangedByUser()
+                                navigation.path = path
+                            }
+                        })
+                ) {
                     content(selection)
                         .modifier(FoundationMacScrollChrome())
                         .environment(\.foundationMacHeaderOwnerID, rootHeaderOwnerID)
@@ -246,6 +300,9 @@ import SwiftUI
                                 .modifier(FoundationMacScrollChrome())
                                 .environment(\.foundationMacHeaderOwnerID, route.headerOwnerID)
                         }
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if connectivity.localOnly { FoundationOfflineStatus(cache: catalogPageCache) }
                 }
                 .scrollClipDisabled()
                 .scrollEdgeEffectStyle(.soft, for: .top)
@@ -256,6 +313,10 @@ import SwiftUI
             // detail-stack identity change. Recreate that navigation owner on activation.
             .id(navigationRevision)
             .searchable(text: $searchQuery, placement: .sidebar, prompt: "Search music")
+            .onSubmit(of: .search) {
+                // Detail search fields keep their own submit actions and cannot flush this query.
+                if searchFocused, selection == .search { submitSearch() }
+            }
             .searchFocused($searchFocused)
             .onChange(of: searchActivation, initial: true) { _, activation in
                 if selection == .search, activation > 0 { searchFocused = true }
@@ -271,8 +332,24 @@ import SwiftUI
             .onPreferenceChange(FoundationMacScrolledHeaderPreference.self) {
                 headerScrollByItem = $0
             }
+            // Album/artist routes already keep their revealed native title item mounted.
+            // Other routes need a real location item, including roots without any actions.
+            .toolbar {
+                if navigation.path.last?.item.kind != .album,
+                    navigation.path.last?.item.kind != .artist
+                {
+                    ToolbarItem(placement: .navigation) {
+                        Text(navigation.path.last?.item.title ?? selection.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("mac-window-location-title")
+                    }.sharedBackgroundVisibility(.hidden)
+                }
+            }
+            .toolbar(removing: .title)
+            .toolbarVisibility(.visible, for: .windowToolbar)
             .toolbarBackground(.ultraThinMaterial, for: .windowToolbar)
-            // Keep native window geometry stable; the noninteractive overlay reveals frost on scroll.
+            // The noninteractive overlay reveals frost on scroll without toggling the toolbar.
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             .overlay(alignment: .top) {
                 GeometryReader { geometry in
@@ -403,6 +480,7 @@ import SwiftUI
         @FocusedValue(\.foundationMacActions) private var actions
 
         var body: some Commands {
+            SidebarCommands()
             CommandMenu("Navigate") {
                 ForEach(FoundationDestination.allCases, id: \.self) { destination in
                     Button(destination.title) { actions?.navigate(destination) }
@@ -425,7 +503,7 @@ import SwiftUI
                     .disabled(actions?.canAdvance != true)
                 Divider()
                 Button("Show / Hide Queue") { actions?.queue() }
-                    .keyboardShortcut("q", modifiers: [.command, .shift])
+                    .keyboardShortcut("u", modifiers: [.command, .option])
                     .disabled(actions == nil)
                 Button("Show / Hide Lyrics") { actions?.lyrics() }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
@@ -441,11 +519,13 @@ import SwiftUI
         let item: FoundationItem?
         let state: FoundationPlayer.State
         let lyricsEnabled: Bool
+        let lyricsUnavailable: Bool
         let lyricsSelected: Bool
         let queueSelected: Bool
         let toggleLyrics: () -> Void
         let toggleQueue: () -> Void
         let navigate: (FoundationItem) -> Void
+        let showCredits: (FoundationItem) -> Void
         @ViewBuilder let artwork: () -> Artwork
 
         var body: some View {
@@ -485,7 +565,7 @@ import SwiftUI
                     if let item {
                         FoundationMacPlaybackTimeline(
                             player: player, item: item, state: state, navigate: navigate,
-                            artwork: artwork
+                            showCredits: showCredits, artwork: artwork
                         )
                     } else {
                         Image(nsImage: NSApplication.shared.applicationIconImage)
@@ -496,6 +576,7 @@ import SwiftUI
                 .frame(maxWidth: .infinity, minHeight: FoundationMacLayout.transportContentHeight)
                 FoundationMacTransportTools(
                     player: player, lyricsEnabled: lyricsEnabled,
+                    lyricsUnavailable: lyricsUnavailable,
                     lyricsSelected: lyricsSelected, queueSelected: queueSelected,
                     toggleLyrics: toggleLyrics, toggleQueue: toggleQueue
                 ).frame(width: 184)
@@ -509,10 +590,15 @@ import SwiftUI
     @MainActor private final class FoundationMacTrackMenu: NSObject {
         let item: FoundationItem
         let navigate: (FoundationItem) -> Void
+        let showCredits: (FoundationItem) -> Void
 
-        init(item: FoundationItem, navigate: @escaping (FoundationItem) -> Void) {
+        init(
+            item: FoundationItem, navigate: @escaping (FoundationItem) -> Void,
+            showCredits: @escaping (FoundationItem) -> Void
+        ) {
             self.item = item
             self.navigate = navigate
+            self.showCredits = showCredits
         }
 
         func show() {
@@ -537,10 +623,21 @@ import SwiftUI
                 entry.image = NSImage(systemSymbolName: "music.mic", accessibilityDescription: nil)
                 menu.addItem(entry)
             }
+            if item.kind == .track {
+                if !menu.items.isEmpty { menu.addItem(.separator()) }
+                let credits = NSMenuItem(
+                    title: "Song Credits", action: #selector(openCredits), keyEquivalent: "")
+                credits.target = self
+                credits.image = NSImage(
+                    systemSymbolName: "person.text.rectangle", accessibilityDescription: nil)
+                menu.addItem(credits)
+            }
             menu.popUp(
                 positioning: nil,
                 at: view.convert(window.mouseLocationOutsideOfEventStream, from: nil), in: view)
         }
+
+        @objc private func openCredits() { showCredits(item) }
 
         @objc private func openAlbum() {
             if let album = item.relatedAlbum { navigate(album) }
@@ -554,6 +651,7 @@ import SwiftUI
     private struct FoundationMacTransportTools: View {
         @ObservedObject var player: FoundationPlayer
         let lyricsEnabled: Bool
+        let lyricsUnavailable: Bool
         let lyricsSelected: Bool
         let queueSelected: Bool
         let toggleLyrics: () -> Void
@@ -565,12 +663,15 @@ import SwiftUI
         var body: some View {
             HStack(spacing: 8) {
                 Button(action: toggleLyrics) {
-                    Image(systemName: "quote.bubble").frame(width: 40, height: 44)
-                        .contentShape(Rectangle())
+                    FoundationLyricsIcon(unavailable: lyricsUnavailable).frame(
+                        width: 40, height: 44
+                    )
+                    .contentShape(Rectangle())
                 }
                 .disabled(!lyricsEnabled)
                 .foregroundStyle(lyricsSelected ? Color.accentColor : Color.primary)
-                .help("Lyrics (⇧⌘L)").accessibilityLabel("Show lyrics")
+                .help("Lyrics (⇧⌘L)")
+                .accessibilityLabel(lyricsUnavailable ? "Lyrics unavailable" : "Show lyrics")
                 .accessibilityAddTraits(lyricsSelected ? .isSelected : [])
                 Button(action: toggleQueue) {
                     Image(systemName: "list.bullet").frame(width: 40, height: 44)
@@ -578,7 +679,7 @@ import SwiftUI
                 }
                 .disabled(player.queue.isEmpty)
                 .foregroundStyle(queueSelected ? Color.accentColor : Color.primary)
-                .help("Queue (⇧⌘Q)").accessibilityLabel("Show queue")
+                .help("Queue (⌥⌘U)").accessibilityLabel("Show queue")
                 .accessibilityAddTraits(queueSelected ? .isSelected : [])
                 FoundationAirPlayPicker(player: player).frame(width: 40, height: 44)
                 volumeButton
@@ -657,6 +758,7 @@ import SwiftUI
         let item: FoundationItem
         let state: FoundationPlayer.State
         let navigate: (FoundationItem) -> Void
+        let showCredits: (FoundationItem) -> Void
         @ViewBuilder let artwork: () -> Artwork
         @Environment(\.foundationReduceMotion) private var reduceMotion
         @State private var scrubbing = false
@@ -667,7 +769,7 @@ import SwiftUI
         @State private var entryID: UUID?
 
         private var showsDetails: Bool { hovering || scrubbing || keyboardFocused }
-        private var currentPosition: Double { scrubbing ? position : player.elapsed }
+        private var currentPosition: Double { scrubbing ? position : player.presentationElapsed }
 
         var body: some View {
             HStack(spacing: 10) {
@@ -686,8 +788,9 @@ import SwiftUI
                         height: FoundationMacLayout.transportContentHeight, alignment: .top
                     )
                     .contentShape(Rectangle())
-                    .disabled(!canNavigate)
-                    .accessibilityLabel("View album or artist")
+                    .disabled(!canShowTrackMenu)
+                    .accessibilityLabel("Track options")
+                    .help("View album, artist or song credits")
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsDetails)
                     Text(time(currentPosition))
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -704,8 +807,9 @@ import SwiftUI
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).disabled(!canNavigate)
-                    .accessibilityLabel("View album or artist")
+                    .buttonStyle(.plain).disabled(!canShowTrackMenu)
+                    .accessibilityLabel("Track options")
+                    .help("View album, artist or song credits")
                     timeline
                 }
             }
@@ -727,7 +831,7 @@ import SwiftUI
                     in: 0...max(1, player.duration),
                     onEditingChanged: { editing in
                         if editing {
-                            position = player.elapsed
+                            position = player.presentationElapsed
                             entryID = player.selectedEntryID
                             scrubbing = true
                         } else {
@@ -744,7 +848,8 @@ import SwiftUI
                 .sliderThumbVisibility(showsDetails ? .visible : .hidden)
                 .focused($focused)
                 .accessibilityLabel("Playback position")
-                .accessibilityValue("\(time(player.elapsed)) of \(time(player.duration))")
+                .accessibilityValue(
+                    "\(time(player.presentationElapsed)) of \(time(player.duration))")
                 Text(time(player.duration)).frame(width: 44, alignment: .trailing)
                     .opacity(showsDetails ? 1 : 0).accessibilityHidden(true)
             }
@@ -757,10 +862,13 @@ import SwiftUI
             .onChange(of: focused) { _, focused in keyboardFocused = focused && !hovering }
         }
 
-        private var canNavigate: Bool { item.relatedAlbum != nil || item.relatedArtist != nil }
+        private var canShowTrackMenu: Bool {
+            item.kind == .track || item.relatedAlbum != nil || item.relatedArtist != nil
+        }
 
         private func showTrackMenu() {
-            let menu = FoundationMacTrackMenu(item: item, navigate: navigate)
+            let menu = FoundationMacTrackMenu(
+                item: item, navigate: navigate, showCredits: showCredits)
             withExtendedLifetime(menu) { menu.show() }
         }
 
@@ -831,11 +939,26 @@ private struct FoundationMacShelfUnderlap: ViewModifier {
                 .background(FoundationMacCarouselWheelRouting())
                 .contentMargins(.horizontal, contentInset, for: .scrollContent)
                 .padding(.horizontal, -horizontalInset)
-                // Overflow is visual; the viewport still starts inside the detail column.
                 .scrollClipDisabled()
+                .clipShape(FoundationHorizontalShelfClip())
         #else
             content
+                // Move the viewport to the page edge without moving its first item.
+                // Zero-inset callers already own their content padding.
+                .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
+                .padding(.horizontal, -horizontalInset)
+                .scrollClipDisabled()
+                .clipShape(FoundationHorizontalShelfClip())
         #endif
+    }
+}
+
+/// Permit lateral artwork underlap without painting into adjacent vertical shelves.
+/// The extra viewport on each side covers page padding and native side controls;
+/// it changes drawing only, leaving scroll gestures and control hit regions intact.
+private struct FoundationHorizontalShelfClip: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: -rect.width, dy: 0))
     }
 }
 
@@ -856,6 +979,102 @@ extension View {
         modifier(
             FoundationMacShelfUnderlap(horizontalInset: horizontalInset, contentInset: contentInset)
         )
+    }
+}
+
+#if os(macOS)
+    private struct FoundationMacHorizontalShelfGeometry: Equatable {
+        let offset: CGFloat
+        let minimum: CGFloat
+        let maximum: CGFloat
+        let viewport: CGFloat
+
+        init(_ geometry: ScrollGeometry, layoutDirection: LayoutDirection) {
+            let left =
+                layoutDirection == .leftToRight
+                ? geometry.contentInsets.leading : geometry.contentInsets.trailing
+            let right =
+                layoutDirection == .leftToRight
+                ? geometry.contentInsets.trailing : geometry.contentInsets.leading
+            offset = geometry.contentOffset.x
+            minimum = -left
+            maximum = max(
+                minimum, geometry.contentSize.width + right - geometry.containerSize.width)
+            viewport = geometry.containerSize.width
+        }
+
+        var canScroll: Bool {
+            offset.isFinite && minimum.isFinite && maximum.isFinite && viewport.isFinite
+                && viewport > 0 && maximum - minimum > 1
+        }
+    }
+
+    /// Each shelf owns its geometry without publishing every wheel/trackpad update.
+    @MainActor
+    private final class FoundationMacHorizontalShelfGeometryCache {
+        var current: FoundationMacHorizontalShelfGeometry?
+    }
+
+    private struct FoundationMacHorizontalShelfInput: ViewModifier {
+        private enum Focus: Hashable {
+            case shelf
+        }
+
+        @Environment(\.layoutDirection) private var layoutDirection
+        @State private var position = ScrollPosition(idType: Never.self)
+        @State private var geometryCache = FoundationMacHorizontalShelfGeometryCache()
+        @State private var canScroll = false
+        @FocusState private var focus: Focus?
+
+        func body(content: Content) -> some View {
+            content
+                .scrollPosition($position)
+                .onScrollGeometryChange(for: FoundationMacHorizontalShelfGeometry.self) {
+                    geometry in
+                    FoundationMacHorizontalShelfGeometry(geometry, layoutDirection: layoutDirection)
+                } action: { _, geometry in
+                    geometryCache.current = geometry
+                    if canScroll != geometry.canScroll {
+                        canScroll = geometry.canScroll
+                    }
+                }
+                .focusable(canScroll, interactions: .activate)
+                .focused($focus, equals: .shelf)
+                .onKeyPress(keys: [.leftArrow, .rightArrow], phases: [.down, .repeat]) { press in
+                    scroll(for: press)
+                }
+        }
+
+        private func scroll(for press: KeyPress) -> KeyPress.Result {
+            // Descendant controls and modified shortcuts keep their native dispatch.
+            guard focus == .shelf,
+                press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                let geometry = geometryCache.current, geometry.canScroll
+            else { return .ignored }
+
+            let requested = position.isPositionedByUser ? nil : position.x
+            let current = min(max(requested ?? geometry.offset, geometry.minimum), geometry.maximum)
+            let direction: CGFloat = press.key == .rightArrow ? 1 : -1
+            // Keep part of the previous viewport visible and clamp both end positions.
+            let target = min(
+                max(current + direction * geometry.viewport * 0.8, geometry.minimum),
+                geometry.maximum)
+            guard target.isFinite, abs(target - current) > 0.5 else { return .ignored }
+            position.scrollTo(x: target)
+            return .handled
+        }
+    }
+#endif
+
+extension View {
+    /// Hide horizontal overflow indicators even when macOS detects a mouse.
+    @ViewBuilder func foundationHorizontalScrollIndicators() -> some View {
+        #if os(macOS)
+            self.scrollIndicators(.never, axes: .horizontal)
+                .modifier(FoundationMacHorizontalShelfInput())
+        #else
+            self.scrollIndicators(.hidden)
+        #endif
     }
 }
 

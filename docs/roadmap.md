@@ -1,42 +1,58 @@
-# Velacanto roadmap
+# VelaCanto roadmap
 
-GitHub issues, latest owner scope comments and the [Development Project](https://github.com/users/schillt/projects/1) control current work. This roadmap records direction, not implementation or acceptance. No future milestone has a committed date.
+## Owner-approved 0.7 scope — updated 2026-11-21
 
-## Current checkpoint: 0.4.0 development on alpha
+The native 0.7.0 goal is a reliable internal TestFlight candidate for iOS/iPadOS and macOS. Prioritize correctness, sign-out, playback, maintainability, measured performance and accessibility; retain search #46 and iPhone Duo adaptive support under #22. Artist policy #157, widget #227 and system-media evaluation #228 have owner-accepted dispositions. CarPlay implementation is retained, with physical verification explicitly moved to 0.8.0 under #209. The owner deferred animated artwork and every aspect of its integration on November 21: #231 is future work in 0.8.0, and the 0.7 candidate preserves static artwork only. The accepted #111 evaluation does not authorize animation integration. The owner requested a one-hour closeout, while explicitly retaining #15/#30/#214/#215/#216 acceptance in 0.7; the deadline does not mark missing evidence passed.
 
-The combined iOS/iPadOS and Mac source is integrated at `488d0af65f215d5a781f8c4077b521537cd7b5d2`,
-version 0.4.0 (124). Downloads, playlist management, persistent queue modes/restoration,
-shared account artwork and native platform refinements are implemented. Both Release
-builds and 332 Mac tests passed on the final combined source. See the
-[development and acceptance record](0.4-development-record.md) for exact handoffs,
-security remediation, source-specific tests and outstanding physical/server gates.
-This round did not establish a 0.4 release or both-platform TestFlight availability.
+Local-library work #112/#115 is deferred to 0.8.0. Playback URL credential elimination #25 is deferred to 0.9.0 and remains unfinished; operational log redaction/retention guidance still applies. The browser client is a separate workstream. Reconcile active Project tracking and apply the milestone disposition and separate publication/distribution gates in the current handoff. This section supersedes conflicting historical scope below.
 
-The earlier accepted preview `de7abe9` was promoted to main through
-[PR #190](https://github.com/schillt/velacanto/pull/190) on 2026-10-07, preserving ancestry.
-The newer 0.4 work is excluded from that release snapshot. The published 0.3.5
-prerelease and its historical evidence remain intact. Fetch current alpha before
-starting an assignment; the original 0.4 planning base is not the current source.
+Development is now **0.7.0**. The [live milestone](https://github.com/schillt/velacanto/milestone/7),
+selected issue's latest contract/comments and current owner instructions govern
+scope. Start with the [current handoff](0.7.0-agent-handoff.md). No date is committed.
 
-## 0.4.0 — Downloads, Playlists and Queue Management
+## Accepted baseline
 
-See the [0.4 execution plan](0.4-plan.md). Major features are track/album downloads, automatically updated downloaded playlists, basic playlist management, and editable Up Next with persistent modes and paused queue restoration. Supporting work includes storage/artwork policy, collection/favorite outcomes, bounded playback reporting and verification of current alpha's remaining privacy/reliability checks.
+The accepted 0.6 development runtime is build309, source
+`5adcf3a9fb4c8e3e66bb78d1742e56090f6ea91a`; 0.6 alpha source/configuration was
+published through `90a74144471e36558599b57c298fc546b519b057`. The owner accepted
+Production pin sync on November 2, 2026, including remaining iCloud delivery lag.
+No app-controlled sync defect is currently reported. Preserve accepted queue,
+playlist, lyrics, offline playback, browsing and continuity behavior. Read the
+[historical checkpoint](0.6.0-alpha-checkpoint.md) for exact evidence limits.
 
-Target internal iOS/iPadOS and Mac TestFlight. Exact candidate, signed distribution and actual tester availability remain distinct; coordinated upload/publication authorization is separate. No main promotion or public submission is implied.
+## 0.7 execution order
 
-## Ongoing UI and stability improvements
+1. Verify live alpha, issue contracts and retained source/evidence before serial
+   integration. Preserve scoped accepted repairs, and reconcile current tracking
+   without treating a previous build or test count as release acceptance.
+2. Complete sign-out and Keychain verification #30; bounded async and UI checks
+   #201/#204; critical gate coverage #220; and native download validation #214
+   with the owner-accepted in-flight storage limitation documented.
+3. Complete the existing playback, reporting, continuity, performance, artwork,
+   accessibility and Mac acceptance contracts #15/#47/#155/#213/#215/#216 and
+   #14/#22/#24/#137/#168. Include iPhone Duo adaptive support under #22.
+4. Complete discovery #46 against its acceptance criteria. Preserve the accepted
+   #157 provider-limit disposition, widget #227 and system-media evaluation #228.
+   Keep CarPlay's deferred physical verification under #209 in 0.8.0. Exclude
+   deferred animation #231 from 0.7, preserving its unfinished work separately.
+5. Prepare the exact 0.7 candidate for internal TestFlight on iOS/iPadOS and Mac;
+   complete #63/#149/#169, the milestone disposition gate, applicable tests and
+   separately authorized signing, hosted, promotion and distribution steps.
 
-Every build improves touched flows, accessible interaction, async outcomes and regressions. Major bugs/enhancements remain actionable issues in milestone/Project buckets. Broad accessibility, performance and maintainability projects retain their own tracking; incremental quality does not wait for a polish release.
+#112/#115 local-library work remains deferred to 0.8.0; #25 playback-URL privacy
+remains unfinished and deferred to 0.9.0. General keyboard navigation remains
+post-v1 under #226 except for a specific mandatory release repair. Production pin
+sync is accepted; ordinary iCloud delivery lag alone does not reopen #198/#218.
 
-## Later direction
+## Later milestones and distribution
 
-- **0.5.0:** CarPlay readiness, shallow native browse/Now Playing and casting evaluation.
-- **0.6.0:** multiple accounts, richer metadata, quality choices, local catalog composition and Navidrome/OpenSubsonic. Basic playlists move to 0.4; server playlist reordering remains deferred.
-- **0.7.0:** measured large-library performance, broad accessibility/adaptive layout, search tolerance and maintainability alongside ongoing quality work.
-- **0.8.0–1.0.0:** operational policy, remaining session/security hardening, stabilization and public launch. Privacy issues already moved to 0.4 remain there.
+Keep existing 0.8 session/operational scope, 0.9 stabilization #27, 1.0 release
+operations/policy #28/#29 and Post-1.0 provider/account backlog in their live buckets.
+No new provider, multi-account expansion or public launch is implied by 0.7 setup.
 
-## Historical releases
-
-- [0.3.0](0.3-release-notes.md): native rebuilt alpha checkpoint; evidence remains scoped to its artifact.
-- [0.2.5](0.2.5-release-notes.md): published stabilization checkpoint; later hosted failure remains preserved in #99.
-- [0.2.0](archive/0.2/README.md) and [0.1.0](archive/0.1/README.md): preserved earlier lineages, not current implementation instructions.
+Main contains the older accepted 0.5 candidate through PR #217; beta/main are not
+automatically advanced with alpha. Exact-source hosted checks, archive/export,
+Apple processing and per-platform availability stay distinct. Historical artifact
+provenance/acceptance #63/#149/#169 remains open under its own scope; do not repeat
+accepted 0.6 basics solely to satisfy an old checkbox. The Swift CodeQL exception
+in PR #217 was candidate-specific and is not a standing waiver.
