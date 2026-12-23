@@ -3,12 +3,28 @@
 ## Current authority and starting point
 
 Current owner instructions, live issue contracts and their latest relevant comments
-govern the work. Development is now **0.7.0**, tracked in
-[milestone 7](https://github.com/schillt/velacanto/milestone/7). Read the
+govern the work. Active development is **0.8.0**, tracked in
+[milestone 8](https://github.com/schillt/velacanto/milestone/8). The **0.7.0**
+engineering round is closed. Read the
 [current handoff](docs/0.7.0-agent-handoff.md), the nested native guide and
 [playback protection](docs/playback-protection.md) before changing shared behavior.
 Older release plans, build records and worker reservations are historical evidence,
 not active assignments. Do not resume an old worker or release checklist by default.
+
+The [0.8 source checkpoint](https://github.com/schillt/velacanto/commit/6bfc7b8291c2edd9fc56b6ab872694290dd7925a)
+covers local build 569. All ten issues in milestone 8 were accepted and closed
+at that checkpoint. #243 was opened afterward for direct album and artist
+downloads. Check current membership before acting. The owner
+requested a Mac and iPhone UI review before TestFlight and has held distribution.
+Keep #24, #209 and #236 follow-ups in 0.9, including offline listening and
+seeking after a device restart. Leave local library entry points hidden until
+after 1.0. Keep demo/server work #9 at 1.0 and animated artwork #231 after 1.0.
+Preserve the working implementations when a physical check is deferred.
+
+The owner requests a continuously updated local timestamped reporting dashboard.
+The workspace sibling `release-dashboard/` contains its update helper and README;
+update it at meaningful work/check/blocker/review transitions alongside GitHub.
+It is local reporting, not acceptance or publication. Keep private evidence out.
 
 The maintained app is `NativeFoundation/VelacantoFoundation.xcodeproj`, scheme
 `VelacantoFoundation`, using Xcode 27. Product spelling is **VelaCanto**. Preserve
@@ -76,6 +92,57 @@ a completed issue only after its required acceptance and actual owner approval;
 record any separate owner-directed disposition explicitly. Preserve safety, issue
 ownership and exact-source release requirements.
 
+## Lessons from 0.8 reviews
+
+- Give the owner the installed build, affected platform, shortest reproduction
+  and expected result. Ask only for evidence still missing. Carry approvals
+  forward at their stated scope. Keep a one-off report with its conditions
+  and investigate further if it recurs or the code points to a defect.
+- For a visual pass, compare the same state and content at normal and narrow
+  widths. Check navigation, empty and loaded states, typography, contrast,
+  focus, hit targets and text truncation. Preserve platform conventions.
+  Keep captures private and record the build for each platform.
+- For scrolling, check slow drags and flicks in both directions, the return
+  to the top and page boundaries. Keep row geometry and identity stable.
+  Separate pagination and artwork prefetch from full-page refresh. Defer
+  disruptive updates during a gesture and preserve the visible anchor.
+- Measure a cold start separately from a warm skip. Compare a new queue with
+  an existing queue, Play with Shuffle, and Up Next open with it closed.
+  Separate request, player readiness and first progress timings. Give
+  playback priority over prefetch and optional work. A hidden spinner or
+  moving playhead alone cannot establish faster or audible playback.
+- For downloads, record source format, chosen destination, delivery format
+  and effective storage. Check first tap, retry, removal, Download Again,
+  relaunch and offline seeking separately. Verify retained siblings. Settings
+  can lag or label audio as video. Cross-check the app and system package
+  before retrying. Keep fixes independent of track, album and account IDs.
+
+## Low-priority implementation follow-ups
+
+These are accepted compromises in the 569 snapshot. Revisit when changing
+the owning path or when new evidence warrants it. Preserve the regression
+cases and document the replacement before retiring a workaround.
+
+- [AirPlay slider](NativeFoundation/Sources/FoundationSystemVolumeView.swift)
+  — `holdFrame` masks a stale thumb with a snapshot. `refresh` remounts
+  the native control after 250 ms and allows 320 ms to settle, with an
+  850 ms expiry. This can still flash. Prefer a supported route or control
+  lifecycle signal when it proves reliable. Verify grouped speakers before
+  and during playback, repeated pause/resume, touch and route changes.
+  Never write a volume to correct the display.
+- [Download artwork](NativeFoundation/Sources/FoundationDownloads.swift)
+  — `originalStorageRequest` checks for an already scheduled cover up to
+  12 times at 50 ms intervals. Replace polling with a bounded, cancellable
+  completion signal for that cover if the artwork pipeline changes. Keep
+  audio independent of missing art and avoid duplicate fetches. Test fast,
+  late, absent and cancelled artwork with the native storage entry.
+- [Mac list restoration](NativeFoundation/Sources/FoundationLibraryIndexView.swift)
+  — `FoundationMacIndexScrollProbe.attemptCorrection` compensates for a
+  lazy List changing height during restoration with up to two extra passes.
+  Prefer a stable native anchor when available. Prove near and distant
+  positions across source changes, resize and fresh user scrolling before
+  removing the bounded correction. Never run it on ordinary scrolling.
+
 ## Owner-directed keyboard scope through v1
 
 The owner explicitly defers general keyboard navigation/focus enhancements post-v1
@@ -97,8 +164,9 @@ Treat correctness, data preservation and understandable ownership as release
 requirements. The owner accepted the scoped local #219 reauthentication repair
 and #203 account-lifetime work with their recorded evidence and limitations.
 Preserve those changes and do not restart or reopen accepted work without new
-evidence. Remaining #30 Keychain, token-rejection and deployed-server checks
-remain open. Keep bounded test reliability #201 urgent. The owner deferred
+evidence. Scoped #30 Keychain, token-rejection and sign-out checks are accepted closed;
+stopped server administration and #25 privacy are not claimed remediated. Preserve
+accepted #201 bounded test reliability. The owner deferred
 unfinished playback-URL privacy #25 to 0.9.0 on 2026-11-12; preserve its
 operational redaction and retention guidance. Measure performance and improve
 accessibility on affected flows, with new features sequenced behind correctness.
@@ -203,8 +271,11 @@ including the status and limits of acceptance. Read back updates and use the act
 available status options. Status and tracking updates are authorized; they do not
 authorize source publication, release promotion, distribution or device resets.
 
-Run focused tests for changed behavior, then the applicable integrated iOS/macOS
-build and package checks. Reuse scoped acceptance unless a changed path or new
+For v0.8, batch edits by issue. Validate the completed behavior with focused
+simulator checks or native Mac checks as appropriate, then use owner testing
+and approval to accept the issue. Do not rerun validation for each edit.
+Record the result on the issue and close it when its scope is met and accepted.
+Group integrated build and package checks at candidate handoff and release. Reuse scoped acceptance unless a changed path or new
 regression warrants another check. Preserve assertions and deadlines; no arbitrary
 sleeps, skipped failures or privacy weakening to make tests pass. Poll the same
 live process handle; a timeout is not completion. Report actual platform/count/scope;
@@ -224,6 +295,23 @@ Do not alter or remove simulators belonging to other projects. Remove temporary 
 trust installed by a VelaCanto fixture after that fixture finishes; if removal cannot
 be verified, report it. Do not modify host trust to work around simulator setup.
 
+## Physical review destination — owner direction, 2026-11-30
+
+The owner directs current physical local review to the available **iPhone 17 Pro**,
+superseding the prior 13 mini destination for this 0.8 round. Verify its unique
+live identity, package/profile compatibility and retained app data before updates.
+The dedicated Duo-only simulator rule remains in force. This direction authorizes
+local review; publication, TestFlight, server administration and resets stay separate.
+
+## Additional physical test device — owner direction, 2026-12-01
+
+The owner also offers the now-available **iPhone 13 mini** for autonomous physical
+checks. Use the iPhone 17 Pro for owner AirPlay review. Verify the
+13 mini's unique live identity and signing compatibility; preserve its installed
+app and data, using isolated synthetic test identities where appropriate. The
+single dedicated Duo simulator and coordinator-controlled native lane still apply.
+Existing explicit physical-pressure authorization guards remain in force.
+
 ## Regular local owner review
 
 The owner directs regular local Mac and iPhone review builds during development,
@@ -236,8 +324,11 @@ risks. A build, install or elapsed time is not owner acceptance.
 
 The coordinator schedules all build, simulator and physical-device activity through
 the single native lane. Preserve real account, Keychain, downloads, queue and other
-app data; do not reset devices, delete data, overwrite an app under active review or
-interrupt the owner's use. Verify destination and existing app identity before an
+app data. The owner permits routine in-place review updates on the Mac and
+dedicated iPhone 17 Pro without repeated prompts. Use the Mac for checks
+without reserving time windows. If the owner interrupts, pause and coordinate
+resumption. Respect explicit holds. Device resets, deleting user data and
+repeating one-use tests require their own authority. Verify destination and existing app identity before an
 update, and do not claim a data-preserving update without evidence. If the intended
 device or safe update path is unavailable, report the gap and use available safe
 checks; do not present a different platform as equivalent. Keep the reviewed snapshot
@@ -286,7 +377,7 @@ remove its milestone without a destination, or mark it complete to improve a
 percentage. If a released issue needs reopening, assign the current or future
 milestone before reopening it. Keep completed issues in their historical release.
 
-The owner directs 0.7.0 to reconcile all earlier milestone work: finish it here or
+Reconcile work from earlier milestones. Finish it in scope or
 explicitly assign its remaining work to an appropriate future milestone. Before
 release closeout, read back every reassignment and verify every prior release
 has zero actual open items, then close any released milestone still left open.
@@ -303,6 +394,20 @@ authorizes reviewed documentation/instruction and tracking updates to `alpha`.
 It does not grant standing publication of future implementation, beta/main
 promotion, tags, Cloud builds, TestFlight or App Store submission. Continue locally
 until the owner authorizes the relevant next external action.
+
+For an authorized alpha checkpoint, compare against the live remote head.
+Reconstruct the candidate on a clean copy of that tree and check all input
+hashes, new files and executable modes. Exclude generated Cloud manifests,
+artifacts and private evidence. Use a single-parent fast-forward with an
+expected head. Read back the parent, tree and branch tips. Preserve divergent
+local history and uncommitted work. A checkpoint does not authorize delivery.
+
+Read the effective build number from each signed product. The project default
+can differ from a local stamp. Verify Cloud settings separately. Check the
+actual Swift scanner result and toolchain compatibility before promotion.
+Record any inaccessible Project separately from the paginated issue audit.
+Never infer approval, a scanner waiver or a passed board check from a green
+build or zero open issues.
 
 Before release freeze/promotion, inspect the actual delivery entry point, selected
 branch/SHA, configuration, entitlement selection and required CI/scanner toolchain.
