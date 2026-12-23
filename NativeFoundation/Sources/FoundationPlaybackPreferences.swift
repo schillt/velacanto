@@ -64,6 +64,7 @@ final class FoundationPlaybackPreferences: ObservableObject {
     @Published private(set) var streamingWiFiQuality: FoundationStreamingQuality
     @Published private(set) var streamingCellularQuality: FoundationStreamingQuality
     @Published private(set) var downloadQuality: FoundationDownloadQuality
+    private(set) var downloadOptionsRevision: UInt = 0
     @Published private(set) var systemManagedDownloads: Bool
     @Published private(set) var allowsCellularStreaming: Bool
     @Published private(set) var allowsCellularDownloads: Bool
@@ -87,7 +88,7 @@ final class FoundationPlaybackPreferences: ObservableObject {
             defaults.string(forKey: Self.downloadQualityKey)
             .flatMap(FoundationDownloadQuality.init(rawValue:)) ?? .original
         downloadQuality = quality
-        systemManagedDownloads = Self.readSystemManagedDownloads(defaults, quality: quality)
+        systemManagedDownloads = Self.readSystemManagedDownloads(defaults)
         allowsCellularStreaming = defaults.bool(forKey: Self.streamingCellularKey)
         allowsCellularDownloads = defaults.bool(forKey: Self.downloadsCellularKey)
         showDuplicateAlbumTracks = defaults.bool(forKey: Self.duplicateAlbumTracksKey)
@@ -103,17 +104,10 @@ final class FoundationPlaybackPreferences: ObservableObject {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
-    /// Match the explicit in-app choice across Settings.bundle edits and cold launch.
-    /// Original is never converted or silently routed under an enabled native option.
-    private static func readSystemManagedDownloads(
-        _ defaults: UserDefaults, quality: FoundationDownloadQuality
-    ) -> Bool {
-        let enabled = defaults.bool(forKey: systemManagedDownloadsKey)
-        if enabled && quality == .original {
-            defaults.set(false, forKey: systemManagedDownloadsKey)
-            return false
-        }
-        return enabled
+    /// Preserve external Settings intent until an explicit choice resolves a conflict.
+    /// Admission rejects Original + native; reading preferences never reroutes it.
+    private static func readSystemManagedDownloads(_ defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: systemManagedDownloadsKey)
     }
 
     private static func migrateStreamingProfiles(_ defaults: UserDefaults) {
@@ -132,6 +126,15 @@ final class FoundationPlaybackPreferences: ObservableObject {
     ) -> FoundationStreamingQuality {
         FoundationStreamingQuality(rawValue: defaults.string(forKey: key) ?? "") ?? fallback
     }
+
+    #if os(macOS)
+        /// Mac always requests Original. Capture only that value when building the library
+        /// so a remote selection need not return to the main actor to read it.
+        func macStreamingQualityProvider() -> @Sendable () async -> FoundationStreamingQuality {
+            let quality = resolvedStreamingQuality(for: FoundationStreamingPath())
+            return { quality }
+        }
+    #endif
 
     func resolvedStreamingQuality(for path: FoundationStreamingPath) -> FoundationStreamingQuality {
         #if os(macOS)
@@ -168,8 +171,12 @@ final class FoundationPlaybackPreferences: ObservableObject {
         let quality =
             defaults.string(forKey: Self.downloadQualityKey)
             .flatMap(FoundationDownloadQuality.init(rawValue:)) ?? .original
-        let managed = Self.readSystemManagedDownloads(defaults, quality: quality)
-        // Publish in an order that never exposes Original + ON to synchronous observers.
+        let managed = Self.readSystemManagedDownloads(defaults)
+        if quality != downloadQuality || managed != systemManagedDownloads {
+            downloadOptionsRevision &+= 1
+        }
+        // Preserve pair ordering for supported choices. An external unsupported pair
+        // remains visible and is blocked by the download admission owner.
         if quality == .original {
             if managed != systemManagedDownloads { systemManagedDownloads = managed }
             if quality != downloadQuality { downloadQuality = quality }
@@ -192,12 +199,34 @@ final class FoundationPlaybackPreferences: ObservableObject {
         refresh()
     }
 
+    /// Commit an explicit, supported pair together. A rejected draft writes nothing;
+    /// external Settings conflicts remain blocked until an explicit choice.
+    @discardableResult
+    func applyDownloadOptions(
+        _ options: FoundationDownloadOptions, systemManagementAvailable: Bool,
+        allowManagedOriginal: Bool = false
+    ) -> Bool {
+        guard
+            options.canSavePreference(
+                systemManagementAvailable: systemManagementAvailable,
+                allowManagedOriginal: allowManagedOriginal)
+        else {
+            return false
+        }
+        defaults.set(options.systemManaged, forKey: Self.systemManagedDownloadsKey)
+        defaults.set(options.quality.rawValue, forKey: Self.downloadQualityKey)
+        refresh()
+        return true
+    }
+
     func setSystemManagedDownloads(_ value: Bool) {
         defaults.set(value && downloadQuality != .original, forKey: Self.systemManagedDownloadsKey)
         refresh()
     }
 
     func setDownloadQuality(_ value: FoundationDownloadQuality) {
+        // Choosing Original explicitly in the existing quality controls opts into files.
+        if value == .original { defaults.set(false, forKey: Self.systemManagedDownloadsKey) }
         defaults.set(value.rawValue, forKey: Self.downloadQualityKey)
         refresh()
     }

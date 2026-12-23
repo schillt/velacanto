@@ -17,6 +17,26 @@
             ProcessInfo.processInfo.arguments.contains("-fixtureLongPlayback") ? 3600 : 30
         }
 
+        nonisolated static var heldLyricsEnabled: Bool {
+            let arguments = ProcessInfo.processInfo.arguments
+            return arguments.contains("-foundationDownloadsUITesting")
+                && arguments.contains("-fixtureProductionShell")
+                && arguments.contains("-fixtureLyricsPresentation")
+                && arguments.contains("-fixtureLongPlayback")
+                && arguments.contains("-fixtureQueuePresentation")
+                && arguments.contains("-fixtureHoldLyrics")
+                && !arguments.contains("-fixtureMissingLyrics")
+                && Bundle.main.bundleIdentifier == "com.chameleonenterprise.velacanto.uitesting"
+                && UUID(
+                    uuidString: ProcessInfo.processInfo.environment["FOUNDATION_UI_RUN_ID"] ?? "")
+                    != nil
+        }
+
+        nonisolated static var retryLyricsEnabled: Bool {
+            heldLyricsEnabled && ProcessInfo.processInfo.arguments.contains("-fixtureRetryLyrics")
+                && !ProcessInfo.processInfo.arguments.contains("-fixtureScrollLyrics")
+        }
+
         nonisolated static var storageRoot: URL {
             let runID = ProcessInfo.processInfo.environment["FOUNDATION_UI_RUN_ID"]!
             return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[
@@ -31,6 +51,7 @@
         var onSignedOut: (() -> Void)?
         @State private var cleaningAccount = false
         @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
+        @State private var playlistRefreshStatus = "Waiting"
         @State private var showingFixtureControls = false
 
         private var usesAccessibilitySizedText: Bool {
@@ -64,6 +85,19 @@
                 content
             }
             .task {
+                // A SwiftUI-only override can stop at the full-screen presentation boundary.
+                // Keep this synthetic trait local to the one disposable test scene.
+                if Self.heldLyricsEnabled, usesAccessibilitySizedText,
+                    Self.retryLyricsEnabled
+                        || ProcessInfo.processInfo.arguments.contains("-fixtureScrollLyrics")
+                {
+                    let scenes = UIApplication.shared.connectedScenes.compactMap {
+                        $0 as? UIWindowScene
+                    }
+                    if scenes.count == 1, let scene = scenes.first {
+                        scene.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
+                    }
+                }
                 await fixture.primaryGenres.restoreBoundCache()
                 if ProcessInfo.processInfo.arguments.contains("-fixtureAutomaticGenres") {
                     await fixture.primaryGenres.prepareAutomaticallyIfNeeded(
@@ -126,7 +160,11 @@
         }
 
         @ViewBuilder private var content: some View {
-            if productionShell {
+            if productionShell, Self.enabled,
+                let composed = fixture.composed
+            {
+                FoundationComposedSongsUITestRoot(player: fixture.player, fixture: composed)
+            } else if productionShell {
                 FoundationLibraryView(
                     library: fixture.catalogLibrary, accountLibrary: fixture.library,
                     player: fixture.player, primaryGenres: fixture.primaryGenres,
@@ -193,11 +231,34 @@
                     .accessibilityIdentifier("fixture-change-remote-favorite")
                     .accessibilityValue(remoteFavoriteFixtureChanged ? "changed" : "unchanged")
                 }
-                Button("Read catalog counts") {
-                    Task { catalogCounts = await fixture.library.catalogCounts() }
+                if let composed = fixture.composed {
+                    Button("Read composition requests") {
+                        Task { composedCounts = await composed.catalog.counts() }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("fixture-composed-counts")
+                    .accessibilityValue(composedCounts)
+                } else if ProcessInfo.processInfo.arguments.contains(
+                    "-fixtureRetainedPlaylistSearch")
+                {
+                    Button("Release") {
+                        Task { await fixture.library.releasePlaylistRefresh() }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier("fixture-release-playlist-refresh")
+                    .accessibilityValue(playlistRefreshStatus)
+                    .disabled(playlistRefreshStatus != "Held 0")
+                    .task {
+                        let updates = fixture.library.playlistRefreshUpdates.stream
+                        for await status in updates { playlistRefreshStatus = status }
+                    }
+                } else {
+                    Button("Read catalog counts") {
+                        Task { catalogCounts = await fixture.library.catalogCounts() }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityValue(catalogCounts)
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .accessibilityValue(catalogCounts)
                 VStack(spacing: 0) {
                     if ProcessInfo.processInfo.arguments.contains("-fixturePlaylistReorder") {
                         FoundationDownloadUIQueueSnapshot(player: fixture.player)
@@ -224,6 +285,10 @@
                             }
                         }.padding()
                     }
+                    .onDisappear {
+                        primaryGenreCounts = ""
+                        artworkDetails = ""
+                    }
                     .navigationTitle("Fixture controls")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -235,7 +300,9 @@
         }
 
         @State private var artworkCounts = ""
+        @State private var artworkDetails = ""
         @State private var catalogCounts = ""
+        @State private var composedCounts = "not-read"
         @State private var remoteFavoriteFixtureChanged = false
         @State private var primaryGenreCounts = ""
         @State private var remoteFixtureRevision = 0
@@ -308,14 +375,17 @@
                 if ProcessInfo.processInfo.arguments.contains("-fixtureArtworkCache") {
                     Button("Read artwork counts") {
                         Task {
-                            for _ in 0..<20 {
+                            for sample in 1...20 {
                                 guard !Task.isCancelled else { return }
-                                artworkCounts = await fixture.library.artworkCounts()
+                                let counts = await fixture.library.artworkCounts()
+                                artworkCounts = counts.label
+                                if sample == 20 { artworkDetails = counts.details }
                                 try? await Task.sleep(for: .milliseconds(100))
                             }
                         }
                     }
                     Text(artworkCounts).accessibilityIdentifier("fixture-artwork-counts")
+                        .accessibilityValue(Text(artworkDetails))
                 }
                 FoundationDownloadUIControls(
                     downloads: fixture.downloads, connectivity: fixture.connectivity,
@@ -503,26 +573,29 @@
                                 signedIn = true
                             }
                         }
-                        .safeAreaInset(edge: .bottom) {
-                            if delayedAuthentication {
-                                VStack {
-                                    Button {
-                                        completionButtonInvocations += 1
-                                        delayedResponse.complete()
-                                    } label: {
-                                        Text("Complete delayed authentication")
-                                            .frame(minHeight: 44)
-                                    }
-                                    .accessibilityValue(
-                                        "invocations \(completionButtonInvocations)"
-                                    )
-                                    .disabled(!delayedResponse.isWaiting)
-                                    if delayedResponse.wasDelivered {
-                                        Text("Delayed authentication response delivered")
-                                    }
+                        // Keep native keyboard navigation at full height until a request is held.
+                        // Retain the separate control through completion and result delivery.
+                        if delayedAuthentication,
+                            delayedResponse.isWaiting || completionButtonInvocations > 0
+                        {
+                            VStack {
+                                Button {
+                                    completionButtonInvocations += 1
+                                    delayedResponse.complete()
+                                } label: {
+                                    Text("Complete delayed authentication")
+                                        .frame(minHeight: 44)
                                 }
-                                .padding(.horizontal)
+                                .accessibilityValue(
+                                    "invocations \(completionButtonInvocations)"
+                                )
+                                .disabled(!delayedResponse.isWaiting)
+                                if delayedResponse.wasDelivered {
+                                    Text("Delayed authentication response delivered")
+                                }
                             }
+                            .padding(.horizontal)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -589,6 +662,40 @@
     }
 
     /// Synthetic continuity evidence: route navigation must retain the exact queue occurrence.
+    struct FoundationHeldLyricsFixtureControl: View {
+        let library: any FoundationLibrary
+        @State private var released = false
+        @State private var attempts = 0
+
+        var body: some View {
+            if FoundationDownloadsTestHarness.heldLyricsEnabled,
+                let owner = library as? FoundationDownloadUILibrary
+            {
+                if released && FoundationDownloadsTestHarness.retryLyricsEnabled {
+                    // Keep the fixture control off the production failure and recovery surfaces.
+                    Text("Requests \(attempts)")
+                        .font(.system(size: 1)).frame(width: 1, height: 1).clipped()
+                        .opacity(0.05).allowsHitTesting(false)
+                        .accessibilityIdentifier("fixture-lyrics-attempts")
+                        .task {
+                            for await count in owner.lyricsAttempts.stream { attempts = count }
+                        }
+                } else {
+                    Button("Release held lyrics") {
+                        Task { released = await owner.releaseHeldLyrics() }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(released)
+                    .accessibilityIdentifier("fixture-release-held-lyrics")
+                    .accessibilityValue(released ? "released" : "not released")
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 64)
+                }
+            }
+        }
+    }
+
     struct FoundationDownloadUIPlaybackIdentity: View {
         @ObservedObject var player: FoundationPlayer
         @EnvironmentObject private var actions: FoundationLibraryActions
@@ -631,9 +738,10 @@
     }
 
     struct FoundationDownloadUIQueueSnapshot: View {
+        @Environment(\.dynamicTypeSize) private var modalTypeSize
         @ObservedObject var player: FoundationPlayer
-        var body: some View {
-            let snapshot: [String: Any] = [
+        private var snapshotJSON: String {
+            var snapshot: [String: Any] = [
                 "queue": player.queue.map { $0.id.uuidString },
                 "history": player.history.map { $0.id.uuidString },
                 "upcoming": player.upcoming.map { $0.id.uuidString },
@@ -641,8 +749,32 @@
                 "shuffle": player.shuffleEnabled,
                 "repeat": player.repeatMode.rawValue,
             ]
+            if FoundationDownloadsTestHarness.enabled,
+                ProcessInfo.processInfo.arguments.contains("-fixtureQueuePresentation")
+            {
+                snapshot["items"] = player.queue.map { $0.item.id }
+                snapshot["memberships"] = player.queue.map { $0.item.playlistEntryID ?? "none" }
+                snapshot["selectedMembership"] =
+                    player.queue.first { $0.id == player.selectedEntryID }?.item.playlistEntryID
+                    ?? "none"
+            }
+            if FoundationDownloadsTestHarness.heldLyricsEnabled {
+                if FoundationDownloadsTestHarness.retryLyricsEnabled
+                    || ProcessInfo.processInfo.arguments.contains("-fixtureScrollLyrics")
+                {
+                    snapshot["modalTypeSize"] =
+                        modalTypeSize == .accessibility3
+                        ? "accessibility3" : String(describing: modalTypeSize)
+                }
+                snapshot["elapsed"] = player.elapsed
+                snapshot["intent"] = player.wantsPlayback
+                snapshot["state"] = player.state.rawValue
+            }
             let data = try? JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys])
-            Text(verbatim: data.flatMap { String(data: $0, encoding: .utf8) } ?? "invalid")
+            return data.flatMap { String(data: $0, encoding: .utf8) } ?? "invalid"
+        }
+        var body: some View {
+            Text(verbatim: snapshotJSON)
                 .accessibilityIdentifier("fixture-player-queue-snapshot")
         }
     }
@@ -651,6 +783,7 @@
     private final class FoundationDownloadUIFixture: ObservableObject {
         @Published private(set) var canonicalReady = false
         @Published private(set) var membershipReady = false
+        let composed: FoundationComposedSongsUIFixture?
         let downloads: FoundationDownloads
         let player: FoundationPlayer
         let library: FoundationDownloadUILibrary
@@ -668,6 +801,12 @@
             duration: nil)
 
         init() {
+            let arguments = ProcessInfo.processInfo.arguments
+            composed =
+                FoundationDownloadsTestHarness.enabled
+                    && arguments.contains("-fixtureProductionShell")
+                    && arguments.contains("-fixtureComposedCatalog")
+                ? FoundationComposedSongsUIFixture() : nil
             let preferences = FoundationPlaybackPreferences(
                 defaults: UserDefaults(
                     suiteName: "FoundationDownloadUIFixture."
@@ -682,7 +821,13 @@
             let library = FoundationDownloadUILibrary()
             self.library = library
             self.catalogLibrary = library
-            self.primaryGenres = FoundationPrimaryGenresModel(library: library)
+            if arguments.contains("-fixtureFixedGenreFreshnessClock") {
+                let instant = ContinuousClock.now
+                self.primaryGenres = FoundationPrimaryGenresModel(
+                    library: library, freshnessNow: { instant })
+            } else {
+                self.primaryGenres = FoundationPrimaryGenresModel(library: library)
+            }
             let transfer = FoundationDownloadUITransfer(
                 failOnce: ProcessInfo.processInfo.arguments.contains("-fixtureFailOnce"))
             let downloads = FoundationDownloads(
@@ -815,6 +960,15 @@
                         kind: .album, duration: 90, primaryImageTag: "synthetic"),
                     tracks: page.items, complete: true)
             }
+            if arguments.contains("-fixtureRetainedPlaylistSearch") {
+                // Arm only after the ordinary download has completed. The actual detail must
+                // recover these three saved tracks before the replacement first page returns.
+                guard downloads.hasCompleteCollectionSnapshot(for: playlist),
+                    downloads.knownCollectionTracks(for: playlist).map(\.id)
+                        == ["tone", "missing-tone", "tone"]
+                else { return }
+                await library.armPlaylistRefresh()
+            }
             canonicalReady = true
         }
 
@@ -863,6 +1017,8 @@
             actions.invalidate()
             connectivity.invalidate()
             downloads.invalidate()
+            let library = library
+            Task { await library.cancelHeldLyricsForCleanup() }
         }
     }
 
@@ -911,11 +1067,90 @@
             ]
         }
 
+        private var heldLyrics:
+            (
+                id: UUID, continuation: CheckedContinuation<Void, Error>,
+                deadline: Task<Void, Never>
+            )?
+        private var didHoldFirstLyrics = false
+        private var lyricsRequestCount = 0
+        nonisolated let lyricsAttempts = AsyncStream<Int>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+
+        func releaseHeldLyrics() -> Bool {
+            guard let pending = heldLyrics else { return false }
+            heldLyrics = nil
+            pending.deadline.cancel()
+            pending.continuation.resume()
+            return true
+        }
+
+        func cancelHeldLyricsForCleanup() {
+            guard let pending = heldLyrics else { return }
+            finishHeldLyrics(pending.id, failure: .cancelled)
+        }
+
+        private func finishHeldLyrics(_ id: UUID, failure: FoundationLibraryError) {
+            guard let pending = heldLyrics, pending.id == id else { return }
+            heldLyrics = nil
+            pending.deadline.cancel()
+            pending.continuation.resume(throwing: failure)
+        }
+
+        private func waitForLyricsRelease() async throws {
+            guard FoundationDownloadsTestHarness.heldLyricsEnabled, !didHoldFirstLyrics else {
+                return
+            }
+            didHoldFirstLyrics = true
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<Void, any Error>) in
+                    guard !Task.isCancelled else {
+                        continuation.resume(throwing: FoundationLibraryError.cancelled)
+                        return
+                    }
+                    // A missed fixture control fails after two minutes; it never fabricates content.
+                    let deadline = Task.detached { [weak self] () -> Void in
+                        do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                        await self?.finishHeldLyrics(id, failure: .unavailable)
+                    }
+                    heldLyrics = (id, continuation, deadline)
+                }
+            } onCancel: {
+                Task { await self.finishHeldLyrics(id, failure: .cancelled) }
+            }
+        }
+
         func lyrics(for item: FoundationItem) async throws -> FoundationLyrics? {
             guard ProcessInfo.processInfo.arguments.contains("-fixtureLyricsPresentation") else {
                 return nil
             }
             if ProcessInfo.processInfo.arguments.contains("-fixtureMissingLyrics") { return nil }
+            if FoundationDownloadsTestHarness.retryLyricsEnabled {
+                lyricsRequestCount += 1
+                let attempt = lyricsRequestCount
+                lyricsAttempts.continuation.yield(attempt)
+                try await waitForLyricsRelease()
+                try Task.checkCancellation()
+                if attempt == 1 { throw FoundationLibraryError.network }
+                return .init(lines: [
+                    .init(id: 0, text: "Fixture lyric " + item.id, start: 0)
+                ])
+            }
+            try await waitForLyricsRelease()
+            try Task.checkCancellation()
+            if FoundationDownloadsTestHarness.heldLyricsEnabled,
+                ProcessInfo.processInfo.arguments.contains("-fixtureScrollLyrics")
+            {
+                // Long gaps keep the current row stable during manual and automatic follow.
+                let rows = (0..<48).map { index in
+                    FoundationLyrics.Line(
+                        id: index, text: "Verse \(index + 1)",
+                        start: index == 0 ? 0 : Double(240 + 60 * index))
+                }
+                return FoundationLyrics(lines: rows)
+            }
             return .init(lines: [
                 .init(id: 0, text: "Fixture lyric " + item.id, start: 0),
                 .init(id: 1, text: "Fixture next line " + item.id, start: 5),
@@ -1210,8 +1445,20 @@
                 nextStartIndex: end < matches.count ? end : nil)
         }
 
-        func artworkCounts() -> String {
-            "Album \(fetches["album", default: 0]), Artist \(fetches["artist", default: 0]), Playlist \(fetches["playlist", default: 0]), Genre \(fetches["genre", default: 0])"
+        // Only the artwork-cache UI fixture records the synthetic cache keys.
+        // Keep raw counts independent so a repeated or unattributed load fails.
+        private var artworkEvents: [String] = []
+
+        private func recordArtwork(_ event: String, item: FoundationItem, pixels: Int) {
+            guard usesCache, artworkEvents.count < 128 else { return }
+            let key = FoundationArtworkCache.key(item, pixels: pixels)
+            artworkEvents.append("\(event) \(item.kind) \(key.identity) \(pixels)")
+        }
+
+        func artworkCounts() -> (label: String, details: String) {
+            let label =
+                "Album \(fetches["album", default: 0]), Artist \(fetches["artist", default: 0]), Playlist \(fetches["playlist", default: 0]), Genre \(fetches["genre", default: 0])"
+            return (label, (["sample"] + artworkEvents).joined(separator: "\n"))
         }
         nonisolated func immediateArtworkResult(for item: FoundationItem, size: Int)
             -> FoundationCurrentArtwork.Result?
@@ -1222,9 +1469,10 @@
             -> FoundationCurrentArtwork.Result?
         {
             if usesCache {
+                recordArtwork("request", item: item, pixels: size)
                 return try await cache.result(for: item, pixels: size, allowsNetwork: allowsNetwork)
-                { item, _ in
-                    try await self.artwork(for: item)
+                { item, pixels in
+                    try await self.fixtureArtwork(for: item, pixels: pixels)
                 }
             }
             guard allowsNetwork else { return nil }
@@ -1591,10 +1839,53 @@
                             "-fixtureFavoritesCatalog"))
                 ], nextStartIndex: nil)
         }
+        nonisolated let playlistRefreshUpdates = AsyncStream<String>.makeStream()
+        private let playlistRelease = AsyncStream<Void>.makeStream()
+        private var playlistRefreshArmed = false
+        private var refreshOffsets: [Int] = []
+
+        func armPlaylistRefresh() { playlistRefreshArmed = true }
+
+        func releasePlaylistRefresh() {
+            guard refreshOffsets == [0] else { return }
+            playlistRelease.continuation.yield(())
+            playlistRelease.continuation.finish()
+        }
+
+        private func refreshedPlaylistPage(_ offset: Int) async throws -> FoundationPage {
+            refreshOffsets.append(offset)
+            switch refreshOffsets {
+            case [0]:
+                playlistRefreshUpdates.continuation.yield("Held 0")
+                var releases = playlistRelease.stream.makeAsyncIterator()
+                guard await releases.next() != nil else { throw CancellationError() }
+                try Task.checkCancellation()
+                let first = (0..<100).map { index in
+                    FoundationItem(
+                        id: "updated-\(index)", title: "Updated track \(index)",
+                        subtitle: "Synthetic", kind: .track, duration: 30)
+                }
+                playlistRefreshUpdates.continuation.yield("Returned 0")
+                return .init(items: first, nextStartIndex: first.count)
+            case [0, 100]:
+                let match = FoundationItem(
+                    id: "late-beacon", title: "Missing Beacon", subtitle: "Synthetic",
+                    kind: .track, duration: 30)
+                playlistRefreshUpdates.continuation.yield("Returned 0, 100")
+                return .init(items: [missing, match], nextStartIndex: nil)
+            default:
+                playlistRefreshUpdates.continuation.yield("Unexpected offsets: \(refreshOffsets)")
+                throw FoundationLibraryError.invalidResponse
+            }
+        }
+
         private var heldInitialPlaylistRead = false
         func playlistTracks(playlistID: String, startIndex: Int) async throws -> FoundationPage {
             if let outcome = try playbackCollectionOutcome(key: "playlist") { return outcome }
             catalogRequests["playlist-tracks", default: 0] += 1
+            if playlistRefreshArmed, playlistID == "playlist" {
+                return try await refreshedPlaylistPage(startIndex)
+            }
             if ProcessInfo.processInfo.arguments.contains("-fixtureHoldFirstPlaylistTracks"),
                 !heldInitialPlaylistRead
             {
@@ -1843,8 +2134,13 @@
             try await genres(startIndex: 0)
         }
         func artwork(for item: FoundationItem) async throws -> Data? {
+            try await fixtureArtwork(for: item, pixels: 0)
+        }
+
+        private func fixtureArtwork(for item: FoundationItem, pixels: Int) async throws -> Data? {
             if ProcessInfo.processInfo.arguments.contains("-fixtureMissingArtwork") { return nil }
             fetches[String(describing: item.kind), default: 0] += 1
+            recordArtwork("load", item: item, pixels: pixels)
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
             let renderer = UIGraphicsImageRenderer(
@@ -2343,6 +2639,197 @@
                     receive(captured)
                 }
             }
+        }
+    }
+
+    /// Exercises the actual concrete composition boundary without a native folder grant.
+    /// Existing run admission/cleanup owns every file; no normal fixture is replaced.
+    private struct FoundationComposedSongsUITestRoot: View {
+        let player: FoundationPlayer
+        @ObservedObject var fixture: FoundationComposedSongsUIFixture
+
+        var body: some View {
+            Group {
+                if fixture.ready {
+                    FoundationLibraryView(
+                        library: fixture.library, accountLibrary: fixture.library,
+                        player: player, primaryGenres: fixture.genres, signOut: {}
+                    )
+                    .environmentObject(fixture.actions)
+                    .environmentObject(fixture.genres)
+                    .environment(\.foundationLocalLibrary, fixture.local)
+                } else {
+                    Text(fixture.status).accessibilityIdentifier("fixture-composed-preparation")
+                }
+            }
+            .task { await fixture.prepare() }
+        }
+    }
+
+    @MainActor
+    private final class FoundationComposedSongsUIFixture: ObservableObject {
+        let catalog: FoundationComposedSongsUICatalog
+        let library: FoundationJellyfinLibrary
+        let actions: FoundationLibraryActions
+        let genres: FoundationPrimaryGenresModel
+        let local: FoundationLocalLibraryModel
+        private let source: FoundationLocalSource
+        private let folder: URL
+        @Published private(set) var ready = false
+        @Published private(set) var status = "Preparing owned synthetic catalog…"
+        private var started = false
+
+        init() {
+            let catalog = FoundationComposedSongsUICatalog()
+            self.catalog = catalog
+            let library = FoundationJellyfinLibrary(
+                session: .init(
+                    serverURL: URL(string: "https://composed-fixture.invalid")!,
+                    accessToken: "synthetic-only",
+                    userID: String(repeating: "1", count: 32), deviceID: "synthetic-only"),
+                load: { try await catalog.load($0) })
+            self.library = library
+            actions = FoundationLibraryActions(
+                sourceScope: library.catalogAccountIdentity, read: { _ in nil },
+                write: { _, _ in },
+                mutateFavorite: { _, _ in
+                    throw FoundationLibraryError.unavailable
+                })
+            genres = FoundationPrimaryGenresModel(library: library)
+            let root = FoundationDownloadsTestHarness.storageRoot
+                .appendingPathComponent("composed", isDirectory: true)
+            let folder = root.appendingPathComponent("synthetic-files", isDirectory: true)
+            self.folder = folder
+            let source = FoundationLocalSource(
+                storage: root.appendingPathComponent("private-index", isDirectory: true),
+                makeBookmark: { selected in
+                    guard selected.standardizedFileURL == folder.standardizedFileURL else {
+                        throw FoundationLibraryError.unavailable
+                    }
+                    return Data([1])
+                },
+                scan: { bookmark, id, index in
+                    guard bookmark == Data([1]) else { throw FoundationLibraryError.unavailable }
+                    return try await index.refresh(sourceID: id, authorizedRoot: folder)
+                })
+            self.source = source
+            local = FoundationLocalLibraryModel(source: source)
+        }
+
+        func prepare() async {
+            guard !started else { return }
+            started = true
+            do {
+                try FileManager.default.createDirectory(
+                    at: folder, withIntermediateDirectories: true)
+                for number in 1...2 {
+                    // Metadata-only fixture bytes are never submitted to the player.
+                    try Data([0]).write(
+                        to: folder.appendingPathComponent("Local metadata \(number).wav"),
+                        options: [.atomic, .completeFileProtection])
+                }
+                _ = try await source.select(folder)
+                _ = try await source.refresh()
+                await local.restore().value
+                guard local.catalog?.records.count == 2 else {
+                    throw FoundationLibraryError.unavailable
+                }
+                ready = true
+            } catch {
+                status = "Synthetic composition preparation failed."
+            }
+        }
+    }
+
+    /// Finite generated DTOs exercise the existing Jellyfin adapter. Every request
+    /// stays in this injected actor, including rejected/unsupported operations.
+    private actor FoundationComposedSongsUICatalog {
+        private var reads = 0
+        private var rejected = 0
+        private var samples = 0
+
+        func counts() -> String {
+            samples += 1
+            return "sample=\(samples);reads=\(reads);rejected=\(rejected)"
+        }
+
+        func load(_ request: URLRequest) throws -> (Data, URLResponse) {
+            reads += 1
+            guard reads <= 500, let url = request.url,
+                url.scheme == "https", url.host == "composed-fixture.invalid",
+                url.user == nil, url.password == nil, url.port == nil,
+                url.absoluteString.utf8.count <= 8192,
+                (request.httpMethod ?? "GET") == "GET"
+            else { return try reject() }
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            var query: [String: String] = [:]
+            for item in components?.queryItems ?? [] {
+                let key = item.name.lowercased()
+                guard query[key] == nil else { return try reject() }
+                query[key] = item.value ?? ""
+            }
+            let user = String(repeating: "1", count: 32)
+            let path = url.path
+            let value: Any
+            if path == "/Items" || path == "/Users/\(user)/Items" {
+                let start = Int(query["startindex"] ?? "0") ?? -1
+                let limit = Int(query["limit"] ?? "100") ?? -1
+                guard (0...10_000).contains(start), (1...100).contains(limit) else {
+                    return try reject()
+                }
+                let kind = query["includeitemtypes"]?.lowercased()
+                var items: [[String: Any]] = []
+                if kind == "audio" {
+                    items = (0..<180).map { number in
+                        let letter = number < 60 ? "A" : (number < 120 ? "F" : "Z")
+                        let title = String(format: "%@ Composed song %03d", letter, number)
+                        return [
+                            "Id": String(format: "%032x", number + 1000), "Type": "Audio",
+                            "Name": title, "SortName": title,
+                            "RunTimeTicks": 1_800_000_000,
+                            "UserData": [
+                                "Key": "synthetic-composed-\(number)", "IsFavorite": false,
+                            ],
+                        ]
+                    }
+                    if let term = query["searchterm"], !term.isEmpty {
+                        items = items.filter {
+                            ($0["Name"] as? String)?.localizedCaseInsensitiveContains(term) == true
+                        }
+                    }
+                    if let boundary = query["namestartswithorgreater"] {
+                        items = items.filter {
+                            (($0["SortName"] as? String)?.lowercased() ?? "")
+                                >= boundary.lowercased()
+                        }
+                    }
+                    if query["isfavorite"] == "true" { items = [] }
+                }
+                value = [
+                    "Items": Array(items.dropFirst(start).prefix(limit)),
+                    "StartIndex": start, "TotalRecordCount": items.count,
+                ]
+            } else if path == "/Users/\(user)/Items/Latest" || path == "/Sessions" {
+                value = []
+            } else if path == "/Genres" || path == "/Artists/AlbumArtists"
+                || path == "/Users/\(user)/Views"
+            {
+                value = ["Items": [], "StartIndex": 0, "TotalRecordCount": 0]
+            } else {
+                return try reject()
+            }
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+            guard data.count <= 256 * 1024 else { return try reject() }
+            guard
+                let response = HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            else { return try reject() }
+            return (data, response)
+        }
+
+        private func reject() throws -> (Data, URLResponse) {
+            rejected += 1
+            throw FoundationLibraryError.unavailable
         }
     }
 

@@ -45,6 +45,7 @@ struct FoundationUITestScenario {
     var homeScrollBoundary: Bool = false
     var homeNativeViewportDiagnostic: Bool = false
     var heldHomeGenres: Bool = false
+    var retainedPlaylistSearch: Bool = false
     var playlistReorder: Bool = false
     var playlistReorderFailOnce: Bool = false
     var primaryGenres: Bool = false
@@ -54,12 +55,17 @@ struct FoundationUITestScenario {
     var remoteListening: Bool = false
     var queueArtworkTransition: Bool = false
     var lyricsPresentation: Bool = false
+    var heldLyrics: Bool = false
+    var retryLyrics: Bool = false
+    var scrollLyrics: Bool = false
     var missingLyrics: Bool = false
     var remoteFavoriteRefresh: Bool = false
     var automaticGenres: Bool = false
+    var fixedGenreFreshnessClock: Bool = false
     var progressivePlaylistSearch: Bool = false
     var boundedSearchCoverage: Bool = false
     var trackedPlaylistRoute: Bool = false
+    var composedCatalog: Bool = false
 
     static let downloads = Self()
     static let searchCoverage = Self(
@@ -85,19 +91,41 @@ struct FoundationUITestScenario {
         try require(
             signInFailure == nil || account, "Authentication failures require the sign-in root")
         try require(
-            [boundedSearchCoverage, progressivePlaylistSearch, alphabetCatalog, pagedCatalog].filter
-            { $0 }.count <= 1,
+            [
+                boundedSearchCoverage, progressivePlaylistSearch, alphabetCatalog, pagedCatalog,
+                retainedPlaylistSearch,
+                composedCatalog,
+            ].filter { $0 }.count <= 1,
             "Choose one catalog/search provider scenario")
+        try require(
+            !composedCatalog || (productionShell && compactFixtureControls && !account),
+            "Composition requires the owned compact signed-in fixture shell")
         try require(!catalogPageFailOnce || pagedCatalog, "Catalog failure requires paged catalog")
         try require(
             !alphabetFailOnce && !alphabetCapabilityFailOnce && !delayedAlphabetCapability
                 && !heldAlphabetPage && !heldAlphabetRange || alphabetCatalog,
             "Alphabet failure/holds require alphabet catalog")
         try require(
+            !retainedPlaylistSearch
+                || (productionShell && compactFixtureControls && canonicalDownloadState == "full"
+                    && !account && !heldFirstPlaylistTracks && !playlistReorder
+                    && !queuePresentation && collectionOutcome == nil),
+            "Retained search requires the standard full playlist in the compact library shell")
+        try require(
             !playlistReorderFailOnce || playlistReorder,
             "Playlist move failure requires playlist reordering")
         try require(
             !missingLyrics || lyricsPresentation, "Missing lyrics requires the lyrics scenario")
+        try require(
+            !heldLyrics
+                || (lyricsPresentation && longPlayback && productionShell && queuePresentation
+                    && !missingLyrics),
+            "Held lyrics requires the signed-in long-playback lyrics scenario")
+        try require(
+            !retryLyrics
+                || (heldLyrics && !scrollLyrics && largeText && canonicalDownloadState == "full"),
+            "Lyrics retry requires the held large-text fixture and full local playback")
+        try require(!scrollLyrics || heldLyrics, "Scrolling lyrics requires the held fixture")
         try require(
             !queueArtworkTransition || queuePresentation,
             "Queue artwork requires queue presentation")
@@ -135,6 +163,7 @@ struct FoundationUITestScenario {
         var arguments: [String] = []
         var environment: [String: String] = [:]
         arguments = ["-foundationDownloadsUITesting", "-foundationTesting"]
+        if composedCatalog { arguments.append("-fixtureComposedCatalog") }
         if progressivePlaylistSearch {
             arguments.append("-fixtureProgressivePlaylistSearch")
         }
@@ -145,12 +174,16 @@ struct FoundationUITestScenario {
             arguments.append("-fixtureTrackedPlaylistRoute")
         }
         if lyricsPresentation { arguments.append("-fixtureLyricsPresentation") }
+        if heldLyrics { arguments.append("-fixtureHoldLyrics") }
+        if retryLyrics { arguments.append("-fixtureRetryLyrics") }
+        if scrollLyrics { arguments.append("-fixtureScrollLyrics") }
         if remoteFavoriteRefresh { arguments.append("-fixtureRemoteFavoriteRefresh") }
         if missingLyrics { arguments.append("-fixtureMissingLyrics") }
         if sharedChromeEvidence { arguments.append("-fixtureSharedChromeEvidence") }
         if remoteListening { arguments.append("-fixtureRemoteListening") }
         if primaryGenres { arguments.append("-fixturePrimaryGenres") }
         if automaticGenres { arguments.append("-fixtureAutomaticGenres") }
+        if fixedGenreFreshnessClock { arguments.append("-fixtureFixedGenreFreshnessClock") }
         if heldPrimaryGenreMetadata {
             arguments.append("-fixtureHoldPrimaryGenreMetadata")
         }
@@ -158,6 +191,7 @@ struct FoundationUITestScenario {
         if overview { arguments.append("-fixtureOverview") }
         if relatedRecommendations { arguments.append("-fixtureRelatedRecommendations") }
         if homeScrollBoundary { arguments.append("-fixtureHomeScrollBoundary") }
+        if retainedPlaylistSearch { arguments.append("-fixtureRetainedPlaylistSearch") }
         if playlistReorder { arguments.append("-fixturePlaylistReorder") }
         if playlistReorderFailOnce { arguments.append("-fixturePlaylistReorderFailOnce") }
         if homeNativeViewportDiagnostic { arguments.append("-diagnosticHomeRebound") }

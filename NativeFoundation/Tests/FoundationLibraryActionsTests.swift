@@ -7,27 +7,6 @@ final class FoundationLibraryActionsTests: XCTestCase {
     private let album = FoundationItem(
         id: "synthetic", title: "Synthetic", subtitle: "", kind: .album, duration: nil)
 
-    func testLibraryRefreshIsClientIntentAndRetiredAccountCannotEmitIt() async {
-        let mutations = RefreshMutationCounter()
-        let actions = FoundationLibraryActions(
-            sourceScope: "refresh-fixture", read: { _ in nil }, write: { _, _ in },
-            mutateFavorite: { _, _ in await mutations.record() })
-        actions.requestLibraryRefresh()
-        XCTAssertEqual(actions.libraryRefreshRevision, 1)
-        let beforeRetirement = await mutations.count
-        XCTAssertEqual(beforeRetirement, 0)
-        actions.invalidate()
-        actions.requestLibraryRefresh()
-        XCTAssertEqual(actions.libraryRefreshRevision, 1)
-        let afterRetirement = await mutations.count
-        XCTAssertEqual(afterRetirement, 0, "Client refresh cannot invoke a server mutation")
-    }
-
-    private actor RefreshMutationCounter {
-        private(set) var count = 0
-        func record() { count += 1 }
-    }
-
     func testPlaybackCommitGateRunsImmediatelyBeforeReplacingQueue() async throws {
         for shouldAllow in [false, true] {
             let gate = CollectionGate()
@@ -166,6 +145,70 @@ final class FoundationLibraryActionsTests: XCTestCase {
         XCTAssertTrue(player.queue.isEmpty)
         XCTAssertNil(player.selectedEntryID)
         player.stop()
+    }
+
+    func testPlaylistHeaderReadsCappedPagesAndPreservesOccurrences() async throws {
+        let playlist = FoundationItem(
+            id: collectionItem.id, title: "Playlist", subtitle: "", kind: .playlist, duration: nil)
+        for mode in ["play", "shuffle", "ordinary", "enqueue"] {
+            let header = mode == "play" || mode == "shuffle"
+            #if os(macOS)
+                let limit = header ? 200 : 100
+            #else
+                let limit = 100
+            #endif
+            let first = limit == 200 ? 101 : 2
+            let responses = CollectionResponses()
+            let library = makeCollectionLibrary { request in
+                let call = await responses.next()
+                guard call <= 2 else { throw FoundationLibraryError.invalidResponse }
+                let start = call == 1 ? 0 : first
+                let end = call == 1 ? first : first + 1
+                let query = try XCTUnwrap(
+                    URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems)
+                XCTAssertTrue(query.contains(URLQueryItem(name: "limit", value: String(limit))))
+                XCTAssertTrue(
+                    query.contains(URLQueryItem(name: "startIndex", value: String(start))))
+                XCTAssertEqual(FoundationRequestIntent.isPlayback, mode != "enqueue")
+                XCTAssertEqual(request.networkServiceType, .default)
+                let rows = (start..<end).map { index in
+                    """
+                    {"Id":"00000000000000000000000000000002","Type":"Audio",
+                    "PlaylistItemId":"entry-\(index)"}
+                    """
+                }.joined(separator: ",")
+                let body = """
+                    {"Items":[\(rows)],"StartIndex":\(start),"TotalRecordCount":\(first + 1)}
+                    """
+                return (
+                    Data(body.utf8),
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+            let actions = makeCollectionActions()
+            defer { player.stop() }
+            if mode == "enqueue" {
+                actions.enqueue(playlist, position: .last, library: library, player: player)
+            } else {
+                actions.play(
+                    playlist, shuffled: mode == "shuffle", library: library, player: player,
+                    playlistHeader: header)
+            }
+            let task = try XCTUnwrap(actions.queueTask)
+            try await requireCollectionCompletion(
+                task, gate: CollectionGate(), actions: actions, player: player)
+            let calls = await responses.count()
+            XCTAssertEqual(calls, 2)
+            let entries = player.queue.compactMap { $0.item.playlistEntryID }
+            let expected = (0...first).map { "entry-\($0)" }
+            if mode == "shuffle" {
+                XCTAssertEqual(entries.sorted(), expected.sorted())
+            } else {
+                XCTAssertEqual(entries, expected)
+            }
+        }
     }
 
     func testOnlyExplicitPlayCarriesProtectedIntentAcrossCollectionPages() async throws {

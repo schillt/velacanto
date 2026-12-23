@@ -68,7 +68,7 @@ struct FoundationSearchView<Profile: View>: View {
     @State private var openedItem: FoundationItem?
     @State private var openedCategory: FoundationSearchCategorySelection?
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     @Binding var query: String
     let isActive: Bool
     let activation: Int
@@ -87,7 +87,11 @@ struct FoundationSearchView<Profile: View>: View {
                 FoundationSearchOverview(
                     query: term, library: library, player: player, isActive: isActive,
                     submission: submission, openedItem: $openedItem,
-                    openCategory: { openedCategory = $0 }
+                    openCategory: { selection in
+                        guard selection.initialSongFilter != .local || selection.seedQuery == term
+                        else { return }
+                        openedCategory = selection
+                    }
                 )
                 .id(
                     OverviewIdentity(
@@ -114,7 +118,7 @@ struct FoundationSearchView<Profile: View>: View {
                 } else if category.kind == .track {
                     FoundationComposedSongsView(
                         query: .search(text: term, kind: .track), library: library, player: player,
-                        isActive: isActive, initialFilter: .all,
+                        isActive: isActive, initialFilter: category.initialSongFilter,
                         openLocalLibrary: openLocalLibrary,
                         isCurrent: { context in
                             context.query == .search(text: term, kind: .track)
@@ -297,6 +301,7 @@ private struct FoundationSearchCategorySelection {
     var seedMetadataScope: String? = nil
     var supplementalIDs: Set<String> = []
     var fallbackCursor: FoundationSearchResolver.FallbackCursor? = nil
+    var initialSongFilter: FoundationComposedCatalogModel.Filter = .all
     var allowsSeed = true
     var coverageMessage: String? = nil
 
@@ -316,13 +321,14 @@ private struct FoundationSearchCategorySelection {
 }
 
 private struct FoundationSearchOverview: View {
+    @Environment(\.foundationLocalLibrary) private var localLibrary
     @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var actions: FoundationLibraryActions
     @EnvironmentObject private var connectivity: FoundationConnectivity
     let query: String
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     let submission: FoundationSearchSubmission?
     @StateObject private var artists = FoundationBrowseModel()
@@ -348,6 +354,13 @@ private struct FoundationSearchOverview: View {
     @State private var fallbackCoverage: FoundationSearchFallbackCoverage?
     @Binding var openedItem: FoundationItem?
     let openCategory: (FoundationSearchCategorySelection) -> Void
+
+    private var localSourceID: UUID? {
+        guard let source = localLibrary?.catalog?.sourceID, library is FoundationJellyfinLibrary,
+            (try? FoundationCatalogQuery.search(text: query, kind: .track).normalized()) != nil
+        else { return nil }
+        return source
+    }
 
     private var hasUnwalkedFallback: Bool {
         fallbackCoverage?.hasUnwalkedPages(
@@ -379,9 +392,13 @@ private struct FoundationSearchOverview: View {
             }, query: query)
     }
 
-    private var discovery: [FoundationItem] {
+    private var discovery: [FoundationItem] { discovery(excluding: displaySections) }
+
+    private func discovery(excluding presentedSections: [FoundationSearchResolver.DisplaySection])
+        -> [FoundationItem]
+    {
         let shown = Set(
-            displaySections.flatMap { $0.items.prefix(5) }.map { $0.kind.rawValue + ":" + $0.id })
+            presentedSections.flatMap { $0.items.prefix(5) }.map { $0.kind.rawValue + ":" + $0.id })
         return projected(rawDiscovery).filter { !shown.contains($0.kind.rawValue + ":" + $0.id) }
     }
 
@@ -396,6 +413,10 @@ private struct FoundationSearchOverview: View {
     }
 
     var body: some View {
+        // Ephemeral values for this render only. Action callbacks still resolve the
+        // current model/policy and never consume this presentation snapshot.
+        let presentedSections = displaySections
+        let presentedDiscovery = discovery(excluding: presentedSections)
         ScrollView {
             // The bounded overview must instantiate the playlist lookup even when
             // earlier result sections place it below the initial viewport.
@@ -413,7 +434,21 @@ private struct FoundationSearchOverview: View {
                     Text("Searching downloaded music and saved collections.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(displaySections, id: \.role) { section in
+                if let localLibrary, let sourceID = localSourceID {
+                    let localRevision = localLibrary.presentationRevision
+                    let scope = library.metadataScopeID
+                    Button("Search Local Files", systemImage: "folder") {
+                        guard isActive, isVisible, sourceID == localSourceID,
+                            localRevision == localLibrary.presentationRevision,
+                            scope == library.metadataScopeID
+                        else { return }
+                        openResults(
+                            "Songs", kind: .track, model: songs,
+                            rawItems: rawCategoryItems(.track), initialSongFilter: .local)
+                    }
+                    .frame(minHeight: 44)
+                }
+                ForEach(presentedSections, id: \.role) { section in
                     if let kind = section.kind,
                         let source = sections.first(where: { $0.kind == kind })
                     {
@@ -434,7 +469,7 @@ private struct FoundationSearchOverview: View {
                             hasOriginalPage: source.model.nextStartIndex != nil,
                             hasFallbackPage: rawDirect.first(where: { $0.kind == source.kind })?
                                 .fallbackCursor != nil,
-                            hasVisibleSection: displaySections.contains(where: {
+                            hasVisibleSection: presentedSections.contains(where: {
                                 $0.kind == source.kind
                             }))
                     }, id: \.kind
@@ -474,18 +509,23 @@ private struct FoundationSearchOverview: View {
                 if isResolving || sections.contains(where: { $0.model.isLoading }) {
                     FoundationLoadingPlaceholder()
                 }
-                if !isResolving, displaySections.isEmpty,
+                if !isResolving, presentedSections.isEmpty,
                     sections.allSatisfy({
                         $0.model.loaded && $0.model.items.isEmpty && $0.model.errorMessage == nil
                     })
                 {
-                    Text(
-                        hasUnwalkedFallback
-                            ? "No matches in the pages checked." : "No results found."
-                    )
-                    .foregroundStyle(.secondary)
+                    if hasUnwalkedFallback {
+                        Text("No matches in the pages checked.").foregroundStyle(.secondary)
+                    } else if localSourceID != nil {
+                        Text(
+                            connectivity.localOnly
+                                ? "No matches in downloaded music." : "No Jellyfin results found."
+                        ).foregroundStyle(.secondary)
+                    } else {
+                        Text("No results found.").foregroundStyle(.secondary)
+                    }
                 }
-                if !discovery.isEmpty { discoveryCarousel }
+                if !presentedDiscovery.isEmpty { discoveryCarousel(items: presentedDiscovery) }
             }.padding(.horizontal).padding(.bottom)
                 .foundationBottomChromeEndPadding()
         }
@@ -494,10 +534,6 @@ private struct FoundationSearchOverview: View {
         #if os(iOS)
             .refreshable { requestVisibleRefresh() }
         #endif
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && isVisible && !connectivity.localOnly
-        ) { requestVisibleRefresh() }
         .environment(\.foundationCollectionOperationOwner, collectionOperationOwner)
         .foundationCollectionOutcomePresentation(owner: collectionOperationOwner)
         .onAppear { isVisible = true }
@@ -570,12 +606,19 @@ private struct FoundationSearchOverview: View {
         defer { if resolutionID == identity { isResolving = false } }
         let resolver: FoundationSearchResolver
         if localOnly {
+            let overview = FoundationDownloads.OfflineOverview(
+                downloads: downloads,
+                isCurrent: {
+                    isActive && isVisible && connectivity.localOnly
+                        && library.metadataScopeID == metadataScope && revision == requestedRevision
+                        && resolutionID == identity
+                },
+                visibilityRevision: { actions.trackVisibilityRevision })
             resolver = FoundationSearchResolver(localSearch: { query, kind, limit in
                 if kind == .genre {
                     return await primaryGenres.page(query: query, limit: limit, localOnly: true)
                 }
-                return await downloads.localSearch(
-                    query: query, kind: kind, startIndex: 0, limit: limit)
+                return try await overview.search(query: query, kind: kind, limit: limit)
             })
         } else {
             let snapshot = primaryGenres.record
@@ -671,13 +714,13 @@ private struct FoundationSearchOverview: View {
         }
     }
 
-    private var discoveryCarousel: some View {
+    private func discoveryCarousel(items: [FoundationItem]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("You May Also Like").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(
-                        FoundationLibraryIndexSelection.positionedItems(discovery, actions: actions)
+                        FoundationLibraryIndexSelection.positionedItems(items, actions: actions)
                     ) { row in
                         let item = row.item
                         FoundationCollectionCard(
@@ -819,6 +862,31 @@ private struct FoundationSearchOverview: View {
         player.setQueue(selection.items, selectedIndex: selection.index)
     }
 
+    private func openResults(
+        _ title: String, kind: FoundationItem.Kind, model: FoundationBrowseModel,
+        rawItems: [FoundationItem], initialSongFilter: FoundationComposedCatalogModel.Filter = .all
+    ) {
+        let direct = rawDirect.first { $0.kind == kind }
+        let partial = FoundationSearchResolver.categoryHasPartialFailure(
+            direct: rawDirect, kind: kind, hasOtherFailures: hasPartialFailure)
+        openCategory(
+            .init(
+                title: title, kind: kind,
+                page: .init(items: rawItems, nextStartIndex: model.nextStartIndex),
+                localOnly: connectivity.localOnly,
+                seedQuery: query, seedMetadataScope: resolvedMetadataScope,
+                supplementalIDs: Set(rawItems.map(\.id)).subtracting(
+                    direct?.originalIDs ?? []),
+                fallbackCursor: direct?.fallbackCursor,
+                initialSongFilter: initialSongFilter,
+                allowsSeed: FoundationSearchResolver.canSeedCategory(
+                    directSucceeded: direct.map { $0.error == nil } ?? false,
+                    itemCount: rawItems.count, hasNextPage: model.nextStartIndex != nil),
+                coverageMessage: FoundationSearchResolver.categoryCoverageMessage(
+                    hasPartialFailure: partial, itemCount: rawItems.count,
+                    hasUnwalkedFallback: direct?.fallbackCursor != nil)))
+    }
+
     private func resultSection(
         _ title: String, kind: FoundationItem.Kind,
         role: FoundationSearchResolver.DisplaySection.Role, model: FoundationBrowseModel,
@@ -830,24 +898,7 @@ private struct FoundationSearchOverview: View {
                 || items.count > 5
             {
                 Button {
-                    let direct = rawDirect.first { $0.kind == kind }
-                    let partial = FoundationSearchResolver.categoryHasPartialFailure(
-                        direct: rawDirect, kind: kind, hasOtherFailures: hasPartialFailure)
-                    openCategory(
-                        .init(
-                            title: title, kind: kind,
-                            page: .init(items: rawItems, nextStartIndex: model.nextStartIndex),
-                            localOnly: connectivity.localOnly,
-                            seedQuery: query, seedMetadataScope: resolvedMetadataScope,
-                            supplementalIDs: Set(rawItems.map(\.id)).subtracting(
-                                direct?.originalIDs ?? []),
-                            fallbackCursor: direct?.fallbackCursor,
-                            allowsSeed: FoundationSearchResolver.canSeedCategory(
-                                directSucceeded: direct.map { $0.error == nil } ?? false,
-                                itemCount: rawItems.count, hasNextPage: model.nextStartIndex != nil),
-                            coverageMessage: FoundationSearchResolver.categoryCoverageMessage(
-                                hasPartialFailure: partial, itemCount: rawItems.count,
-                                hasUnwalkedFallback: direct?.fallbackCursor != nil)))
+                    openResults(title, kind: kind, model: model, rawItems: rawItems)
                 } label: {
                     HStack(spacing: 6) {
                         Text(title).font(.title2.bold())
@@ -863,6 +914,23 @@ private struct FoundationSearchOverview: View {
     }
 }
 
+extension FoundationDownloads {
+    func localCategoryResults(
+        query: String, kind: FoundationItem.Kind, seed: [FoundationItem]
+    ) -> [FoundationItem] {
+        let current = localCatalogItems(kind: kind)
+        let seedIdentities = Set(seed.map(\.id))
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let direct =
+            term.isEmpty
+            ? []
+            : FoundationOfflineCatalogProjection.searchItems(
+                matching: term, in: current)
+        let matches = direct + current.filter { seedIdentities.contains($0.id) }
+        return FoundationSearchResolver.ranked(matches, query: query)
+    }
+}
+
 private struct FoundationSearchCategory: View {
     @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @EnvironmentObject private var downloads: FoundationDownloads
@@ -871,7 +939,7 @@ private struct FoundationSearchCategory: View {
     let query: String
     let kind: FoundationItem.Kind
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     let initialPage: FoundationPage
     let initialLocalOnly: Bool
@@ -1024,12 +1092,9 @@ private struct FoundationSearchCategory: View {
             results.installSnapshot([])
             return
         }
-        let current = downloads.localCatalogItems(kind: kind)
-        let seedIdentities = Set(initialLocalOnly ? initialPage.items.map(\.id) : [])
-        let matches =
-            downloads.localSearchItems(query: query, kind: kind)
-            + current.filter { seedIdentities.contains($0.id) }
-        results.installSnapshot(FoundationSearchResolver.ranked(matches, query: query))
+        results.installSnapshot(
+            downloads.localCategoryResults(
+                query: query, kind: kind, seed: initialLocalOnly ? initialPage.items : []))
     }
 }
 
@@ -1040,7 +1105,7 @@ private struct FoundationPlaylistLookupView: View {
     let context: FoundationMusicSearchContext
     @ObservedObject var model: FoundationPlaylistLookupModel
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     var inline = false
     var openAll: (() -> Void)? = nil

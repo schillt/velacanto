@@ -3,6 +3,378 @@ import XCTest
 
 // Methods retain FoundationDownloadsUITests selectors across source organization.
 extension FoundationDownloadsUITests {
+    @objc func testLocalFolderSongSearchIsReachableWithoutRemoteHits() {
+        continueAfterFailure = false
+        let app = launch(
+            .init(productionShell: true, compactFixtureControls: true, composedCatalog: true))
+        expandComposedNativeBarIfNeeded(in: app)
+        selectTab("Search", in: app)
+        let field = app.textFields["Search music"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("Local metadata 1")
+        tapNativeChrome(app.buttons["Dismiss search keyboard"], in: app)
+        let localSearch = app.buttons["Search Local Files"]
+        XCTAssertTrue(localSearch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["No Jellyfin results found."].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["No results found."].exists)
+        XCTAssertFalse(app.buttons["See all songs"].exists)
+        capture("Local search available without Jellyfin matches", in: app)
+        tapNativeChrome(localSearch, in: app)
+
+        let sources = app.segmentedControls["Catalog sources"]
+        XCTAssertTrue(sources.waitForExistence(timeout: 5))
+        XCTAssertTrue(sources.buttons["Local"].isSelected)
+        let local = composedLocalRow(1, in: app)
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        XCTAssertFalse(composedLocalRow(2, in: app).exists)
+        XCTAssertFalse(app.buttons["Actions for Local metadata 1"].exists)
+        capture("Only the matching local file appears", in: app)
+        tapVisibleCenter(local, in: app)
+        XCTAssertTrue(app.navigationBars["Details"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Play"].exists)
+        tapNativeChrome(app.buttons["Done"], in: app)
+        XCTAssertTrue(local.waitForExistence(timeout: 5))
+        tapNativeChrome(sources.buttons["All"], in: app)
+        XCTAssertTrue(sources.buttons["All"].isSelected)
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        XCTAssertFalse(composedLocalRow(2, in: app).exists)
+    }
+
+    @objc func testComposedSongsSourceSwitchRetainsLetterAndVisibleOffset() {
+        continueAfterFailure = false
+        let app = launch(
+            .init(productionShell: true, compactFixtureControls: true, composedCatalog: true))
+        expandComposedNativeBarIfNeeded(in: app)
+        selectTab("Library", in: app)
+        tapVisible(app.buttons["library-category-songs"], in: app)
+        let sources = app.segmentedControls["Catalog sources"]
+        XCTAssertTrue(sources.waitForExistence(timeout: 10))
+        let table = app.tables["library-index-track"]
+        XCTAssertTrue(table.waitForExistence(timeout: 10))
+        XCTAssertTrue(sources.buttons["Jellyfin"].isSelected)
+        XCTAssertFalse(sources.buttons["All"].isSelected)
+        XCTAssertFalse(sources.buttons["Local"].isSelected)
+        XCTAssertFalse(app.descendants(matching: .any)["composed-catalog-list"].exists)
+        // All can reuse the committed native prefix only after the initial load completes.
+        XCTAssertTrue(app.buttons["Actions for A Composed song 000"].waitForExistence(timeout: 10))
+        tapNativeAlphabet("F", in: app)
+        XCTAssertTrue(app.buttons["Actions for F Composed song 060"].waitForExistence(timeout: 10))
+        table.swipeUp()
+        table.swipeUp()
+        let viewport = uncoveredViewport(table, in: app)
+        let rows = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Actions for F Composed song "))
+        guard
+            let anchor = rows.allElementsBoundByIndex.first(where: {
+                $0.isHittable && viewport.contains($0.frame)
+            })
+        else {
+            capture("Composition failed to establish a visible F scroll anchor", in: app)
+            XCTFail("Need a real visible F row before switching sources")
+            return
+        }
+        let label = anchor.label
+        let offset = anchor.frame.minY - table.frame.minY
+        captureDiagnosticText(
+            "Composition original native offset",
+            "window=\(mainWindow(in: app).frame);table=\(table.frame);row=\(label);offset=\(offset)"
+        )
+        capture("Composition native F position before source switch", in: app)
+
+        let baseline = readComposedCounts(in: app)
+        tapNativeChrome(sources.buttons["All"], in: app)
+        assertComposedOwner(in: app)
+        XCTAssertTrue(app.buttons["Manage Local Library"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Actions for A Composed song 000"].waitForExistence(timeout: 10))
+        XCTAssertEqual(
+            readComposedCounts(in: app), baseline,
+            "All must reuse the loaded Jellyfin Songs prefix")
+        tapNativeChrome(sources.buttons["Local"], in: app)
+        assertComposedOwner(in: app)
+        XCTAssertTrue(composedLocalRow(1, in: app).waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Actions for A Composed song 000"].exists)
+        XCTAssertFalse(app.buttons["Actions for Local metadata 1"].exists)
+        XCTAssertEqual(
+            readComposedCounts(in: app), baseline,
+            "Switching to Local must not request remote rows")
+        capture("Composition Local is read-only metadata with native index removed", in: app)
+
+        tapNativeChrome(sources.buttons["Jellyfin"], in: app)
+        XCTAssertTrue(table.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.descendants(matching: .any)["composed-catalog-list"].exists)
+        let restored = app.buttons[label]
+        XCTAssertTrue(restored.waitForExistence(timeout: 5))
+        XCTAssertTrue(restored.isHittable, "Source switching must restore the actual visible row")
+        let restoredOffset = restored.frame.minY - table.frame.minY
+        captureDiagnosticText(
+            "Composition restored native offset",
+            "window=\(mainWindow(in: app).frame);table=\(table.frame);row=\(label);offset=\(restoredOffset)"
+        )
+        XCTAssertEqual(
+            restoredOffset, offset, accuracy: 2,
+            "Jellyfin→All→Local→Jellyfin must retain the visible row and its pixel offset")
+        XCTAssertEqual(
+            readComposedCounts(in: app), baseline,
+            "Returning to the F range must not reload it")
+        capture("Composition returned to native F scroll position", in: app)
+    }
+
+    @objc func testComposedSongsSourceSwitchRetainsQueryAndLocalDetailsAreMetadataOnly() {
+        continueAfterFailure = false
+        let app = launch(
+            .init(productionShell: true, compactFixtureControls: true, composedCatalog: true))
+        expandComposedNativeBarIfNeeded(in: app)
+        selectTab("Library", in: app)
+        tapVisible(app.buttons["library-category-songs"], in: app)
+        let sources = app.segmentedControls["Catalog sources"]
+        XCTAssertTrue(sources.waitForExistence(timeout: 10))
+        let table = app.tables["library-index-track"]
+        XCTAssertTrue(table.waitForExistence(timeout: 10))
+        let field = app.searchFields["Search songs"]
+        for _ in 0..<4 {
+            if field.exists && field.isHittable { break }
+            table.swipeDown()
+        }
+        XCTAssertTrue(field.exists && field.isHittable)
+        tapNativeChrome(field, in: app)
+        field.typeText("Composed song 12")
+        XCTAssertTrue(app.buttons["Actions for Z Composed song 120"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Actions for A Composed song 000"].exists)
+
+        let queryCounts = readComposedCounts(in: app)
+        tapNativeChrome(sources.buttons["Local"], in: app)
+        assertComposedOwner(in: app)
+        let local = composedLocalRow(1, in: app)
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        let before = readComposedCounts(in: app)
+        XCTAssertEqual(before, queryCounts, "Local must suspend the native search")
+        tapVisibleCenter(local, in: app)
+        XCTAssertTrue(app.navigationBars["Details"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Play"].exists)
+        XCTAssertFalse(app.buttons["Actions for Local metadata 1"].exists)
+        capture("Composition local detail exposes metadata without playback", in: app)
+        tapNativeChrome(app.buttons["Done"], in: app)
+        XCTAssertTrue(local.waitForExistence(timeout: 5))
+        XCTAssertEqual(
+            readComposedCounts(in: app), before,
+            "Local browsing/details must not resume hidden Jellyfin requests")
+
+        tapNativeChrome(sources.buttons["Jellyfin"], in: app)
+        XCTAssertTrue(
+            app.collectionViews["library-index-track"].waitForExistence(timeout: 5),
+            "A nonempty native query uses the existing search collection view")
+        XCTAssertFalse(table.exists)
+        XCTAssertFalse(app.descendants(matching: .any)["composed-catalog-list"].exists)
+        XCTAssertEqual(field.value as? String, "Composed song 12")
+        XCTAssertTrue(app.buttons["Actions for Z Composed song 120"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Actions for A Composed song 000"].exists)
+        XCTAssertEqual(
+            readComposedCounts(in: app), queryCounts,
+            "Returning to a loaded query must not repeat the search")
+        capture("Composition restores the native Jellyfin search query", in: app)
+    }
+
+    private func expandComposedNativeBarIfNeeded(in app: XCUIApplication) {
+        let window = mainWindow(in: app).frame
+        let library = app.buttons.matching(NSPredicate(format: "label == %@", "Library"))
+            .allElementsBoundByIndex.filter {
+                $0.isHittable && window.contains($0.frame)
+                    && ($0.images["music.pages.fill"].exists || $0.images["music.pages"].exists)
+            }
+        if library.count == 1 { return }
+        // Native minimized bars expose the selected tab as their expansion control.
+        // Exercise that control once, then retain the shared exact Library assertion.
+        let home = app.buttons.matching(NSPredicate(format: "label == %@", "Home"))
+            .allElementsBoundByIndex.filter {
+                $0.isSelected && $0.isHittable && window.contains($0.frame)
+            }
+        guard home.count == 1, let selected = home.first else {
+            captureDiagnosticText("Composition native bar cannot expand", app.debugDescription)
+            XCTFail("Composition requires one visible selected native Home expansion control")
+            return
+        }
+        captureDiagnosticText(
+            "Composition native selected tab before expansion",
+            "window=\(window);selectedHome=\(selected.frame);hittableLibraryCount=\(library.count)")
+        tapNativeChrome(selected, in: app)
+    }
+
+    private func assertComposedOwner(in app: XCUIApplication) {
+        XCTAssertTrue(
+            app.descendants(matching: .any)["composed-catalog-list"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.tables["library-index-track"].exists)
+        XCTAssertFalse(
+            app.searchFields.allElementsBoundByIndex.contains(where: { $0.isHittable }),
+            "Inactive native search must not remain a second visible search owner")
+        XCTAssertFalse(app.descendants(matching: .any)["library-alphabet-rail"].exists)
+    }
+
+    private func composedLocalRow(_ number: Int, in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@", "Local metadata \(number)")
+        )
+        .firstMatch
+    }
+
+    private func readComposedCounts(in app: XCUIApplication) -> String {
+        let counts = app.buttons["fixture-composed-counts"]
+        let previous = counts.value as? String ?? ""
+        tapNativeChrome(counts, in: app)
+        let ready = XCTNSPredicateExpectation(
+            predicate: NSPredicate(
+                format: "value CONTAINS %@ AND value != %@", ";reads=", previous), object: counts)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
+        captureDiagnosticText("Composition request snapshot", counts.value as? String ?? "")
+        return (counts.value as? String ?? "").split(separator: ";").dropFirst()
+            .joined(separator: ";")
+    }
+
+    @objc func testPlaylistsNativePullDownSearchMatchesClearsAndSurvivesRotation() {
+        continueAfterFailure = false
+        let previousOrientation = XCUIDevice.shared.orientation
+        XCUIDevice.shared.orientation = .portrait
+        defer {
+            switch previousOrientation {
+            case .portrait, .portraitUpsideDown, .landscapeLeft, .landscapeRight:
+                XCUIDevice.shared.orientation = previousOrientation
+            default: XCUIDevice.shared.orientation = .portrait
+            }
+        }
+        let app = launch(
+            .init(
+                productionShell: true, canonicalDownloadState: "full",
+                compactFixtureControls: true))
+        selectTab("Library", in: app)
+        tapVisibleCenter(app.buttons["library-category-playlists"], in: app)
+        XCTAssertTrue(app.navigationBars["Playlists"].waitForExistence(timeout: 5))
+        let playlist = app.buttons["View Fixture Playlist"]
+        XCTAssertTrue(playlist.waitForExistence(timeout: 10))
+        let field = app.searchFields.firstMatch
+        let scroll = app.scrollViews["library-index-playlist"]
+
+        func revealNativeSearch(_ evidence: String) -> Bool {
+            guard scroll.waitForExistence(timeout: 5) else {
+                XCTFail("Playlists must expose its real native scroll view")
+                return false
+            }
+            let viewport = uncoveredViewport(scroll, in: app)
+            guard viewport.height > 80 else {
+                XCTFail("Playlists has no usable viewport for a pull-down gesture")
+                return false
+            }
+            let window = mainWindow(in: app)
+            let origin = window.coordinate(withNormalizedOffset: .zero)
+            let start = origin.withOffset(
+                CGVector(
+                    dx: viewport.midX - window.frame.minX,
+                    dy: viewport.minY + 20 - window.frame.minY))
+            let end = origin.withOffset(
+                CGVector(
+                    dx: viewport.midX - window.frame.minX,
+                    dy: min(viewport.maxY - 20, viewport.minY + 220) - window.frame.minY))
+            start.press(
+                forDuration: 0.1, thenDragTo: end, withVelocity: .slow,
+                thenHoldForDuration: 0.2)
+            guard field.waitForExistence(timeout: 5), field.isHittable,
+                field.frame.width > 0, field.frame.height > 0,
+                window.frame.contains(field.frame)
+            else {
+                capture(evidence + " missing usable native field", in: app)
+                XCTFail(
+                    "Pull-down must expose an accessible Search playlists field inside the app window"
+                )
+                return false
+            }
+            XCTAssertEqual(field.placeholderValue, "Search playlists")
+            capture(evidence, in: app)
+            return true
+        }
+
+        guard
+            revealNativeSearch(
+                "Playlists native search after pull-down at requested portrait orientation")
+        else { return }
+        let portraitSize = mainWindow(in: app).frame.size
+        tapNativeChrome(field, in: app)
+        field.typeText("Playlist")
+        XCTAssertTrue(playlist.waitForExistence(timeout: 10))
+        XCTAssertTrue(
+            playlist.isHittable, "Matching playlists must be usable while search is active")
+        XCTAssertEqual(field.value as? String, "Playlist")
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Playlist".count))
+        field.typeText("NoSuchPlaylistMatch")
+        let empty = app.staticTexts["No results found."]
+        XCTAssertTrue(empty.waitForExistence(timeout: 10))
+        XCTAssertFalse(playlist.exists, "A superseded matching query cannot leave a stale playlist")
+        field.typeText(
+            String(repeating: XCUIKeyboardKey.delete.rawValue, count: "NoSuchPlaylistMatch".count))
+        XCTAssertTrue(
+            playlist.waitForExistence(timeout: 10), "Clearing search restores the ordinary index")
+        XCTAssertFalse(empty.exists)
+        capture("Playlists query cleared to the ordinary native index", in: app)
+
+        // Native search Close dismisses search; the separate adaptive BackButton
+        // performs navigation. Neither operation changes keyboard settings.
+        let closeSearch = app.navigationBars["Playlists"].buttons["Close"]
+        tapNativeChrome(closeSearch, in: app)
+        let searchClosed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: closeSearch)
+        XCTAssertEqual(XCTWaiter.wait(for: [searchClosed], timeout: 5), .completed)
+        XCTAssertTrue(app.navigationBars["Playlists"].exists)
+        func nativeBackControls() -> [XCUIElement] {
+            app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.filter {
+                $0.exists && $0.isEnabled && $0.isHittable && $0.frame.width > 0
+                    && $0.frame.height > 0 && mainWindow(in: app).frame.contains($0.frame)
+            }
+        }
+        let backAvailable = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in nativeBackControls().count == 1 }, object: app)
+        guard XCTWaiter.wait(for: [backAvailable], timeout: 5) == .completed else {
+            capture("Playlists native BackButton unavailable after closing search", in: app)
+            XCTFail("Playlists must expose one usable native BackButton after search closes")
+            return
+        }
+        let backs = nativeBackControls()
+        guard backs.count == 1, let back = backs.first else {
+            XCTFail("Playlists native back control changed before navigation")
+            return
+        }
+        tapNativeChrome(back, in: app)
+        let playlistsCategory = app.buttons["library-category-playlists"]
+        XCTAssertTrue(
+            playlistsCategory.waitForExistence(timeout: 5),
+            "Back must return to Library before opening Playlists again")
+        tapVisibleCenter(playlistsCategory, in: app)
+        XCTAssertTrue(playlist.waitForExistence(timeout: 10))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                let frame = self.mainWindow(in: app).frame
+                return abs(frame.width - portraitSize.height) < 1
+                    && abs(frame.height - portraitSize.width) < 1
+                    && (abs(frame.width - portraitSize.width) > 1
+                        || abs(frame.height - portraitSize.height) > 1)
+            }, object: app)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
+        let geometry = XCTAttachment(
+            string:
+                "Requested landscape rotation; initial portrait window size: \(portraitSize); actual app window: \(mainWindow(in: app).frame)"
+        )
+        geometry.name = "Playlists actual rotation geometry"
+        geometry.lifetime = .keepAlways
+        add(geometry)
+        guard revealNativeSearch("Playlists native search after actual landscape rotation") else {
+            return
+        }
+        tapNativeChrome(field, in: app)
+        field.typeText("Fixture")
+        XCTAssertTrue(playlist.waitForExistence(timeout: 10))
+        XCTAssertTrue(playlist.isHittable, "Landscape search must leave matching playlists usable")
+        XCTAssertEqual(field.value as? String, "Fixture")
+        capture("Landscape native playlist matching results", in: app)
+    }
+
     @objc func testAlbumDuplicatePreferenceRestoresRowsNumbersAndPlaybackQueue() {
         continueAfterFailure = false
         let app = launch(
@@ -485,8 +857,13 @@ extension FoundationDownloadsUITests {
         }
     }
 
-    /// These two smoke flows use the observed application-level native back control.
+    func returnFromDownloadedPlaylist(_ app: XCUIApplication) async {
+        await backInDownloadSmoke(to: .playlists, in: app)
+        await backInDownloadSmoke(to: .downloads, in: app)
+        await backInDownloadSmoke(to: .root, in: app)
+    }
 
+    /// Use the observed application-level native back control.
     private func backInDownloadSmoke(
         to destination: DownloadSmokeDestination, in app: XCUIApplication
     ) async {
@@ -947,6 +1324,97 @@ extension FoundationDownloadsUITests {
         }
     }
 
+    @objc func testUnsupportedOriginalSystemStorageRequiresExplicitChoiceBeforeDownload() async {
+        continueAfterFailure = false
+        let app = launch(.downloads)
+        let save = app.buttons["downloads-options-save"]
+        let cancel = app.buttons["downloads-options-cancel"]
+        let warning = app.staticTexts["downloads-options-unsupported"]
+        let original = app.buttons["downloads-options-original-files"]
+        let native = app.buttons["downloads-options-native-aac192"]
+        let quality = app.descendants(matching: .any)["downloads-options-quality"].firstMatch
+        let storage = app.descendants(matching: .any)["downloads-options-storage"].firstMatch
+        let system = ["iPhone Storage", "iPad Storage"]
+
+        func openOptions() {
+            tapVisible(app.buttons["downloads-new-options"], in: app)
+            XCTAssertTrue(save.waitForExistence(timeout: 5))
+            XCTAssertTrue(cancel.exists)
+            XCTAssertTrue(quality.waitForExistence(timeout: 5))
+            XCTAssertTrue(storage.waitForExistence(timeout: 5))
+        }
+
+        func assertDraft(_ control: XCUIElement, contains choices: [String]) {
+            let text = control.label + " " + (control.value as? String ?? "")
+            XCTAssertTrue(choices.contains { text.contains($0) }, "Unexpected picker: \(text)")
+        }
+
+        func choose(_ labels: [String], from picker: XCUIElement) {
+            tapNativeChrome(picker, in: app)
+            let action = app.buttons.matching(
+                NSPredicate(format: "label IN %@", labels as NSArray)
+            ).firstMatch
+            XCTAssertTrue(action.waitForExistence(timeout: 5))
+            tapNativeChrome(action, in: app)
+            XCTAssertTrue(warning.waitForExistence(timeout: 5))
+            XCTAssertTrue(warning.label.contains("Original-quality downloads are not supported"))
+            XCTAssertFalse(save.isEnabled)
+            assertDraft(quality, contains: ["Original"])
+            assertDraft(storage, contains: system)
+        }
+
+        func resolve(_ action: XCUIElement) {
+            tapVisible(action, in: app)
+            XCTAssertTrue(warning.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(save.isEnabled)
+        }
+
+        func closeOptions(_ button: XCUIElement) {
+            tapNativeChrome(button, in: app)
+            XCTAssertTrue(save.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(app.navigationBars["Downloaded Music"].waitForExistence(timeout: 5))
+        }
+
+        func reopenAfterSave() async {
+            closeOptions(save)
+            await backInDownloadSmoke(to: .root, in: app)
+            openDownloads(app)
+            XCTAssertTrue(app.staticTexts["No Downloads"].waitForExistence(timeout: 5))
+            app.terminate()
+            app.launch()
+            XCTAssertTrue(app.buttons["Queue fixture playlist"].waitForExistence(timeout: 10))
+            openManagement(app)
+            XCTAssertTrue(app.staticTexts["No downloaded songs."].waitForExistence(timeout: 5))
+            openOptions()
+            XCTAssertTrue(save.isEnabled)
+            XCTAssertFalse(warning.exists)
+        }
+
+        openManagement(app)
+        openOptions()
+        assertDraft(quality, contains: ["Original"])
+        assertDraft(storage, contains: ["In VelaCanto"])
+        choose(system, from: storage)
+        capture("Unsupported Original and system storage", in: app)
+        resolve(native)
+        closeOptions(cancel)
+        openOptions()
+        assertDraft(quality, contains: ["Original"])
+        assertDraft(storage, contains: ["In VelaCanto"])
+
+        choose(system, from: storage)
+        resolve(native)
+        await reopenAfterSave()
+        assertDraft(quality, contains: ["AAC · Standard · 192 kbps"])
+        assertDraft(storage, contains: system)
+        choose(["Original"], from: quality)
+        resolve(original)
+        await reopenAfterSave()
+        assertDraft(quality, contains: ["Original"])
+        assertDraft(storage, contains: ["In VelaCanto"])
+        closeOptions(cancel)
+    }
+
     @objc func testWaitingCancellationFailureRetryAndRemoval() async {
         continueAfterFailure = false
         let app = launch(.downloadFailures)
@@ -1034,9 +1502,7 @@ extension FoundationDownloadsUITests {
         XCTAssertTrue(occurrences.element(boundBy: 1).isEnabled)
         capture("Downloaded playlist preserves duplicate occurrences", in: app)
         app.buttons["Play"].tap()
-        await backInDownloadSmoke(to: .playlists, in: app)
-        await backInDownloadSmoke(to: .downloads, in: app)
-        await backInDownloadSmoke(to: .root, in: app)
+        await returnFromDownloadedPlaylist(app)
         let state = app.staticTexts["fixture-playback-state"]
         let playing = expectation(
             for: NSPredicate(format: "label == %@", "Fixture playback: playing"),
@@ -1053,16 +1519,17 @@ extension FoundationDownloadsUITests {
         app.terminate()
     }
 
-    @objc func testSongRemovalWarnsForPlaylistAndStaysExcludedAfterRelaunch() {
+    @objc func testSongRemovalWarnsForPlaylistAndStaysExcludedAfterRelaunch() async {
         continueAfterFailure = false
-        let app = launch(.downloads)
+        let app = launch(.init(trackedPlaylistRoute: true))
         app.buttons["Queue fixture playlist"].tap()
         openDownloads(app)
         enableCellular(app)
         waitForSavedDownload(app)
-        returnToFixtureRoot(app)
+        await backInDownloadSmoke(to: .root, in: app)
         openManagement(app)
-        app.buttons["Edit"].tap()
+        tapNativeChrome(app.buttons["Edit"], in: app)
+        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
         capture("Downloaded Music Edit", in: app)
         let song = app.buttons.matching(
             NSPredicate(format: "label BEGINSWITH %@", "Fixture Tone,")
@@ -1072,25 +1539,47 @@ extension FoundationDownloadsUITests {
         reveal(app.buttons["Remove Selected"], in: app)
         XCTAssertTrue(app.buttons["Remove Selected"].isEnabled)
         tapVisible(app.buttons["Remove Selected"], in: app)
-        let warning = app.staticTexts.matching(
+        let alert = app.alerts["Remove selected downloads?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        let warning = alert.staticTexts.matching(
             NSPredicate(
                 format: "label CONTAINS %@", "Downloaded playlists may be incomplete.")
         )
         .firstMatch
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
         capture("Song removal warns about retained playlist", in: app)
-        confirmRemoval("Cancel", in: app)
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        reveal(song, in: app)
         XCTAssertTrue(song.exists)
+        XCTAssertEqual(song.value as? String, "Selected")
         tapVisible(app.buttons["Remove Selected"], in: app)
         XCTAssertTrue(warning.waitForExistence(timeout: 5))
-        confirmRemoval("Remove", in: app)
+        alert.buttons["Remove"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["No downloaded songs."].waitForExistence(timeout: 5))
         capture("Downloaded Music empty songs after removal", in: app)
         app.terminate()
         app.launch()
         openDownloads(app)
-        openFixturePlaylist(app)
-        app.switches["Simulate unavailable network"].switches.firstMatch.tap()
+        // With no ready songs the cover grid is empty, even for a retained playlist.
+        tapVisible(app.buttons["downloads-category-playlist"], in: app)
+        XCTAssertTrue(app.navigationBars["Playlists"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["No playlists found."].waitForExistence(timeout: 5))
+        await backInDownloadSmoke(to: .downloads, in: app)
+        await backInDownloadSmoke(to: .root, in: app)
+
+        // Open only the restored owner, offline before detail can fetch membership.
+        let tracked = app.buttons["Open tracked fixture playlist"]
+        XCTAssertTrue(tracked.waitForExistence(timeout: 5))
+        let offline = app.switches["Simulate unavailable network"]
+        XCTAssertEqual(offline.value as? String, "0")
+        offline.switches.firstMatch.tap()
+        let disconnected = expectation(
+            for: NSPredicate(format: "value == %@", "1"), evaluatedWith: offline)
+        await fulfillment(of: [disconnected], timeout: 5)
+        tapVisible(tracked, in: app)
+        XCTAssertTrue(app.buttons["Play"].waitForExistence(timeout: 5))
         for index in 0..<2 {
             let occurrence = app.buttons["collection-track-\(index)"]
             XCTAssertTrue(occurrence.waitForExistence(timeout: 5))
@@ -1099,12 +1588,16 @@ extension FoundationDownloadsUITests {
                 for: NSPredicate(
                     format: "enabled == false AND value CONTAINS %@", "unavailable offline"),
                 evaluatedWith: occurrence)
-            wait(for: [unavailable], timeout: 5)
+            await fulfillment(of: [unavailable], timeout: 5)
         }
         XCTAssertFalse(app.buttons["Play"].isEnabled)
         capture("Removed song stays unavailable in saved playlist after relaunch", in: app)
-        app.buttons["More actions"].tap()
-        XCTAssertTrue(app.buttons["Remove Downloads"].waitForExistence(timeout: 5))
+        tapNativeChrome(app.buttons["More actions"], in: app)
+        // The collection toolbar also exposes Remove Downloads outside the menu.
+        let remove = app.cells.buttons["Remove Downloads"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        XCTAssertTrue(remove.isEnabled)
+        XCTAssertFalse(app.cells.buttons["Download"].exists)
         XCTAssertFalse(app.buttons["Download Again"].exists)
     }
 }

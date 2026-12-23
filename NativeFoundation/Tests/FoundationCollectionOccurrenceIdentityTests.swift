@@ -6,6 +6,36 @@ import XCTest
 
 @MainActor
 final class FoundationCollectionOccurrenceIdentityTests: XCTestCase {
+    func testPlaylistAppearanceRefreshRearmsAlreadyCompletedSearchOnce() async {
+        let model = collectionModel(.playlist)
+        model.installSnapshot([track("snapshot")])
+        let previous = model.playlistAppearanceRefreshID
+        await model.loadPlaylistForSearch(
+            ifActive: alwaysActive, allowsNetwork: alwaysActive
+        ) { _ in
+            XCTFail("No unrequested refresh for an already complete snapshot")
+            return .init(items: [], nextStartIndex: nil)
+        }
+        XCTAssertEqual(previous, model.playlistAppearanceRefreshID)
+        await model.refreshCollection { offset in
+            XCTAssertNotEqual(previous, model.playlistAppearanceRefreshID)
+            XCTAssertEqual(offset, 0)
+            return .init(items: [self.track("first")], nextStartIndex: 1)
+        }
+        let restored = model.playlistAppearanceRefreshID
+        var offsets: [Int] = []
+        await model.loadPlaylistForSearch(
+            ifActive: alwaysActive, allowsNetwork: alwaysActive
+        ) { offset in
+            offsets.append(offset)
+            return .init(items: [self.track("needle")], nextStartIndex: nil)
+        }
+        XCTAssertEqual(offsets, [1])
+        XCTAssertEqual(model.rawItems.map(\.id), ["first", "needle"])
+        XCTAssertFalse(model.hasMorePages)
+        XCTAssertEqual(restored, model.playlistAppearanceRefreshID)
+    }
+
     func testReliablePlaylistMembershipReorderAndRemovalKeepExactOccurrence() throws {
         let model = collectionModel(.playlist)
         let actions = makeActions()
@@ -241,6 +271,298 @@ final class FoundationCollectionOccurrenceIdentityTests: XCTestCase {
         XCTAssertEqual(payloadEvents, 0)
         XCTAssertTrue(model.collectionOccurrences.isEmpty)
     }
+
+    func testPlaylistSearchPreservesOrdinalsDuplicateMembershipAndOrdinaryQueueMapping() throws {
+        let model = collectionModel(.playlist)
+        let actions = makeActions()
+        let first = track("same", membership: "m0")
+        let middle = track("other", membership: "m1")
+        let second = track("same", membership: "m2")
+        model.installSnapshot([first, middle, second])
+        let search = FoundationPlaylistTrackSearch()
+        let context = FoundationPlaylistTrackSearch.Context(
+            metadataScope: "account-a", playlistID: "list")
+        search.bind(
+            context: context, occurrences: model.visibleCollectionOccurrences(using: actions))
+        let ordinary = search.rows
+        search.query = "same"
+        XCTAssertEqual(search.rows.map(\.sourceIndex), [0, 2])
+        XCTAssertEqual(search.rows.map(\.id), [ordinary[0].id, ordinary[2].id])
+        let selected = try XCTUnwrap(
+            model.collectionTrackQueue(selecting: search.rows[1].id, using: actions))
+        XCTAssertEqual(selected.items.map(\.playlistEntryID), ["m0", "m1", "m2"])
+        XCTAssertEqual(selected.index, 2)
+        search.query = "No matching title"
+        XCTAssertTrue(search.rows.isEmpty)
+        search.query = ""
+        XCTAssertEqual(search.rows, ordinary)
+        search.query = "same"
+        search.bind(context: .init(metadataScope: "account-b", playlistID: "list"), occurrences: [])
+        XCTAssertTrue(search.query.isEmpty)
+        XCTAssertTrue(search.rows.isEmpty)
+        search.bind(
+            context: .init(metadataScope: "account-a", playlistID: "other-list"),
+            occurrences: model.collectionOccurrences)
+        XCTAssertTrue(search.query.isEmpty)
+        XCTAssertEqual(search.rows.count, 3)
+        let publication = model.$collectionOccurrences.dropFirst().sink { emitted in
+            search.bind(
+                context: context,
+                occurrences: model.visibleCollectionOccurrences(projecting: emitted, using: actions)
+            )
+        }
+        model.installSnapshot([track("published", membership: "new")])
+        XCTAssertEqual(search.rows.map { $0.occurrence.item.id }, ["published"])
+        withExtendedLifetime(publication) {}
+    }
+
+    func testPlaylistSearchMatchesVisibleTrackMetadataWithoutReplacingTokens() {
+        let model = collectionModel(.playlist)
+        var item = track("a", membership: "m0")
+        item.title = "First title"
+        item.album = .init(id: "album", title: "Distinct Album")
+        item.artist = .init(id: "artist", title: "Distinct Artist")
+        model.installSnapshot([item])
+        let search = FoundationPlaylistTrackSearch()
+        search.bind(
+            context: .init(metadataScope: "account", playlistID: "list"),
+            occurrences: model.collectionOccurrences)
+        for query in ["first", "Distinct Album", "Distinct Artist"] {
+            search.query = query
+            XCTAssertEqual(search.rows.first?.id, model.collectionOccurrences[0].id)
+        }
+        search.query = "not present"
+        item.title = "not present now"
+        model.installSnapshot([item])
+        search.bind(
+            context: .init(metadataScope: "account", playlistID: "list"),
+            occurrences: model.collectionOccurrences)
+        XCTAssertEqual(search.rows.first?.occurrence.item.title, item.title)
+    }
+
+    func testPlaylistSearchCompletesOnlyCurrentOwnerAndRejectsNonadvancingPage() async {
+        let model = collectionModel(.playlist)
+        var offsets: [Int] = []
+        await model.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+        ) {
+            offset in
+            offsets.append(offset)
+            return .init(
+                items: [self.track("item-\(offset)", membership: "m\(offset)")],
+                nextStartIndex: offset == 0 ? 1 : nil)
+        }
+        XCTAssertEqual(offsets, [0, 1])
+        XCTAssertEqual(model.collectionOccurrences.count, 2)
+        XCTAssertFalse(model.hasMorePages)
+        await model.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+        ) {
+            _ in
+            XCTFail("A different query cannot refetch completed membership")
+            return .init(items: [], nextStartIndex: nil)
+        }
+        let invalid = collectionModel(.playlist)
+        var attempts = 0
+        await invalid.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+        ) {
+            _ in
+            attempts += 1
+            return .init(items: [self.track("a")], nextStartIndex: 0)
+        }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertNotNil(invalid.errorMessage)
+        XCTAssertTrue(invalid.rawItems.isEmpty)
+    }
+
+    func testPlaylistSearchHasFiniteMembershipLimitAndOfflineDoesNotFetch() async {
+        let model = collectionModel(.playlist)
+        var calls = 0
+        await model.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.noNetwork
+        ) { _ in
+            XCTFail("Offline search cannot issue a provider request")
+            return .init(items: [], nextStartIndex: nil)
+        }
+        await model.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+        ) {
+            offset in
+            calls += 1
+            return .init(
+                items: Array(repeating: self.track("same"), count: 100),
+                nextStartIndex: offset + 100)
+        }
+        XCTAssertEqual(calls, 100)
+        XCTAssertEqual(model.rawItems.count, 10_000)
+        XCTAssertTrue(model.hasMorePages)
+        XCTAssertNotNil(model.playlistSearchCoverageMessage)
+        let sparse = collectionModel(.playlist)
+        var sparseCalls = 0
+        await sparse.loadPlaylistForSearch(
+            ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+        ) { offset in
+            sparseCalls += 1
+            return .init(items: [self.track("sparse-\(offset)")], nextStartIndex: offset + 1)
+        }
+        XCTAssertEqual(sparseCalls, 100, "The demanded initial page counts toward the page ceiling")
+        XCTAssertEqual(sparse.rawItems.count, 100)
+        XCTAssertTrue(sparse.hasMorePages)
+        XCTAssertNotNil(sparse.playlistSearchCoverageMessage)
+    }
+
+    func testCancelledSearchWaiterDoesNotCancelAnotherConsumersInitialPage() async {
+        let model = collectionModel(.playlist)
+        let entered = XCTestExpectation(description: "other consumer owns initial page")
+        var release: (() -> Void)?
+        var providerCancelled = false
+        let original = Task {
+            await model.load(.initial) { _ in
+                await withCheckedContinuation { continuation in
+                    release = { continuation.resume() }
+                    entered.fulfill()
+                }
+                providerCancelled = Task.isCancelled
+                return .init(items: [self.track("retained")], nextStartIndex: nil)
+            }
+        }
+        guard await XCTWaiter.fulfillment(of: [entered], timeout: 5) == .completed else {
+            original.cancel()
+            release?()
+            XCTFail("Initial owner failed to enter")
+            return
+        }
+        let search = Task {
+            await model.loadPlaylistForSearch(
+                ifActive: self.alwaysActive, allowsNetwork: self.alwaysActive
+            ) {
+                _ in
+                XCTFail("Search must join the current owner")
+                return .init(items: [], nextStartIndex: nil)
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while model.pendingInitialLoadDemandCount == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(model.pendingInitialLoadDemandCount, 1)
+        search.cancel()
+        let cancelled = XCTestExpectation(description: "search waiter cancelled independently")
+        let observer = Task {
+            await search.value
+            cancelled.fulfill()
+        }
+        let cancellationResult = await XCTWaiter.fulfillment(of: [cancelled], timeout: 5)
+        guard cancellationResult == .completed else {
+            release?()
+            await original.value
+            observer.cancel()
+            XCTFail("Cancelling a search waiter did not return within five seconds")
+            return
+        }
+        XCTAssertTrue(model.isLoading)
+        release?()
+        await original.value
+        XCTAssertFalse(providerCancelled)
+        XCTAssertEqual(model.rawItems.map(\.id), ["retained"])
+    }
+
+    func testPlaylistSearchJoinsRetainedRefreshAndCompletesLaterMatch() async {
+        await checkRetainedRefresh(.complete)
+    }
+
+    func testPlaylistSearchRetainedRefreshRespectsCancellationFailureAndOwnerReset() async {
+        for outcome in [RefreshOutcome.cancelSearch, .replaceOwner, .offline, .fail, .cancelOwner] {
+            await checkRetainedRefresh(outcome)
+        }
+    }
+
+    private enum RefreshOutcome {
+        case complete, cancelSearch, replaceOwner, offline, fail, cancelOwner
+    }
+
+    private func checkRetainedRefresh(_ outcome: RefreshOutcome) async {
+        let model = collectionModel(.playlist)
+        model.installSnapshot([track("snapshot")])
+        let entered = XCTestExpectation(description: "ordinary refresh held")
+        var release: (() -> Void)?
+        var offsets: [Int] = []
+        let refresh = Task {
+            await model.load(.refresh) { offset in
+                XCTAssertEqual(offset, 0)
+                await withCheckedContinuation { continuation in
+                    release = { continuation.resume() }
+                    entered.fulfill()
+                }
+                if outcome == .fail { throw FoundationLibraryError.invalidResponse }
+                return .init(items: [self.track("first")], nextStartIndex: 1)
+            }
+        }
+        guard await XCTWaiter.fulfillment(of: [entered], timeout: 5) == .completed else {
+            refresh.cancel()
+            release?()
+            XCTFail("Refresh did not start")
+            return
+        }
+        var online = true
+        var returned = false
+        let search = Task {
+            defer { returned = true }
+            await model.loadPlaylistForSearch(
+                ifActive: self.alwaysActive, allowsNetwork: { online }
+            ) { offset in
+                offsets.append(offset)
+                if offset == 0 {
+                    return .init(items: [self.track("replacement")], nextStartIndex: 1)
+                }
+                return .init(items: [self.track("needle")], nextStartIndex: nil)
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !returned, model.pendingInitialLoadDemandCount == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertFalse(returned, "A retained snapshot cannot settle a live refresh")
+        XCTAssertTrue(offsets.isEmpty)
+        switch outcome {
+        case .cancelSearch: search.cancel()
+        case .replaceOwner:
+            model.configureCollectionOccurrences(
+                sourceScope: "replacement-account", collection: collection(.playlist))
+            model.installSnapshot([track("other")])
+        case .offline: online = false
+        case .cancelOwner: refresh.cancel()
+        case .complete, .fail: break
+        }
+        release?()
+        await refresh.value
+        await search.value
+        XCTAssertEqual(model.pendingInitialLoadDemandCount, 0)
+        switch outcome {
+        case .complete, .cancelOwner:
+            XCTAssertEqual(offsets, outcome == .complete ? [1] : [0, 1])
+            let first = outcome == .complete ? "first" : "replacement"
+            XCTAssertEqual(model.rawItems.map(\.id), [first, "needle"])
+            XCTAssertFalse(model.hasMorePages)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertNil(model.playlistSearchCoverageMessage)
+        case .replaceOwner:
+            XCTAssertTrue(offsets.isEmpty)
+            XCTAssertEqual(model.rawItems.map(\.id), ["other"])
+        case .cancelSearch, .offline:
+            XCTAssertTrue(offsets.isEmpty)
+            XCTAssertEqual(model.rawItems.map(\.id), ["first"])
+            XCTAssertTrue(model.hasMorePages)
+        case .fail:
+            XCTAssertTrue(offsets.isEmpty)
+            XCTAssertEqual(model.rawItems.map(\.id), ["snapshot"])
+            XCTAssertNotNil(model.errorMessage)
+        }
+    }
+
+    private var alwaysActive: @MainActor () -> Bool { { true } }
+    private var noNetwork: @MainActor () -> Bool { { false } }
 
     private func collection(_ kind: FoundationItem.Kind) -> FoundationItem {
         FoundationItem(

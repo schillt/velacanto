@@ -151,6 +151,43 @@ struct FoundationHandoffPresentation: ViewModifier {
     /// Native streams must be requested inside the application continuation event.
     @MainActor
     final class FoundationHandoffApplicationDelegate: NSObject, NSApplicationDelegate {
+        private var termination: Task<Void, Never>?
+
+        func applicationShouldTerminate(_ application: NSApplication)
+            -> NSApplication.TerminateReply
+        {
+            guard termination == nil else { return .terminateLater }
+            let model = FoundationAppRuntime.model
+            termination = Task { [weak self] in
+                var result = await model.flushPlaybackSession(forTermination: true)
+                // Include newer intents admitted while the captured write barrier ran.
+                // This drains actual writes; it never retries a failed write automatically.
+                while result == .saved, model.needsPlaybackTerminationFlush {
+                    result = await model.flushPlaybackSession(forTermination: true)
+                }
+                let shouldQuit: Bool
+                switch result {
+                case .saved:
+                    shouldQuit = true
+                case .failed:
+                    let alert = NSAlert()
+                    alert.messageText = "Your listening session could not be saved."
+                    alert.informativeText =
+                        "Quitting now may restore an earlier queue or playback position."
+                    alert.alertStyle = .warning
+                    let cancel = alert.addButton(withTitle: "Cancel")
+                    cancel.keyEquivalent = "\u{1b}"
+                    alert.addButton(withTitle: "Quit Anyway").keyEquivalent = ""
+                    alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+                    shouldQuit = alert.runModal() == .alertSecondButtonReturn
+                }
+                if shouldQuit { model.finishPlaybackTermination() }
+                self?.termination = nil
+                application.reply(toApplicationShouldTerminate: shouldQuit)
+            }
+            return .terminateLater
+        }
+
         func application(
             _ application: NSApplication, continue userActivity: NSUserActivity,
             restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void

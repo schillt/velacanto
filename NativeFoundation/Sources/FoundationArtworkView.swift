@@ -79,19 +79,23 @@ struct FoundationCatalogArtwork: View {
     }
 
     var body: some View {
+        let visibleImage = displayImage
         #if DEBUG
             // Capture the immutable render epoch before the asynchronous task can be replaced.
             let observation = taskObservation
             let observedActive = isActive
             let _ = observation.map { observation in
-                observation.rendered?(observation.phase, displayImage)
+                observation.rendered?(observation.phase, visibleImage)
             }
         #endif
         ZStack {
-            RoundedRectangle(cornerRadius: artworkCornerRadius).fill(
-                .quaternary)
+            RoundedRectangle(cornerRadius: artworkCornerRadius)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.06)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
             ZStack {
-                if let displayImage {
+                if let displayImage = visibleImage {
                     displayImage.resizable().scaledToFill()
                         .scaleEffect(item.kind == .genre ? 2 : 1, anchor: .topLeading)
                         #if DEBUG
@@ -99,10 +103,12 @@ struct FoundationCatalogArtwork: View {
                                 FoundationArtworkLeafObservation(
                                     observation: observation, image: displayImage))
                         #endif
-                } else {
-                    Image(systemName: item.kind == .artist ? "music.mic" : "music.note")
-                        .foregroundStyle(.secondary)
                 }
+                // Without a real cached image, the accent surface remains decorative.
+                // Known titles and context stay in their existing independent text views.
+            }
+            if isActive, isLoadingUpgrade, visibleImage == nil {
+                FoundationArtworkPendingSurface()
             }
         }
         .frame(width: size, height: displayHeight ?? size)
@@ -364,6 +370,40 @@ struct FoundationCatalogArtwork: View {
     }
 
 }
+/// Animation state stays in this optional leaf, never in the catalog or image-loading owners.
+private struct FoundationArtworkPendingSurface: View {
+    @Environment(\.foundationReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isMounted = false
+    @State private var scrollVisible: Bool?
+
+    var body: some View {
+        ZStack {
+            Color.primary.opacity(0.04)
+            if !reduceMotion, scenePhase == .active, isMounted, scrollVisible != false {
+                GeometryReader { geometry in
+                    LinearGradient(
+                        colors: [.clear, .primary.opacity(0.14), .clear],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                    .frame(width: geometry.size.width * 0.55)
+                    .phaseAnimator([false, true]) { content, bright in
+                        content.offset(
+                            x: bright ? geometry.size.width : -geometry.size.width * 0.55)
+                    } animation: { bright in
+                        bright ? .linear(duration: 1.4) : nil
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear { isMounted = true }
+        .onDisappear { isMounted = false }
+        .onScrollVisibilityChange(threshold: 0.01) { scrollVisible = $0 }
+    }
+}
+
 /// Project a supplied album reference for track covers without a metadata lookup.
 extension FoundationItem {
     /// Stable across rendition upgrades and missing revision metadata; no provider lookup.

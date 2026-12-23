@@ -29,38 +29,34 @@ extension FoundationDownloadsUITests {
         capture("New tracks in Date Added ascending order", in: app)
     }
 
-    @objc func testSharedArtworkHomeToLibraryTrackAndOfflineNavigation() {
-        let app = launch(.init(productionShell: true, artworkCache: true))
-        func counts(_ expected: String) {
-            app.buttons["Read artwork counts"].tap()
-            let label = app.staticTexts["fixture-artwork-counts"]
-            let predicate = NSPredicate(format: "label CONTAINS %@", expected)
-            XCTAssertEqual(
-                XCTWaiter.wait(
-                    for: [XCTNSPredicateExpectation(predicate: predicate, object: label)],
-                    timeout: 5), .completed)
-        }
-        XCTAssertTrue(app.buttons["Home"].firstMatch.waitForExistence(timeout: 5))
-        app.buttons["Home"].firstMatch.tap()
-        XCTAssertTrue(
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Fixture Album"))
-                .firstMatch.waitForExistence(timeout: 10))
-        counts("Album 1")
+    @objc func testSharedArtworkHomeToLibraryTrackAndOfflineNavigation() throws {
+        continueAfterFailure = false
+        let app = launch(
+            .init(productionShell: true, artworkCache: true, compactFixtureControls: true))
+        selectTab("Home", in: app)
+        let album = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Fixture Album")
+        ).firstMatch
+        reveal(album, in: app)
+        XCTAssertTrue(album.isHittable)
+        let home = try artworkSample("Shared artwork Home tiers", in: app)
         capture("Shared artwork Home album", in: app)
-        app.buttons["Library"].firstMatch.tap()
-        tapVisible(
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Songs")).firstMatch,
-            in: app)
+        selectTab("Library", in: app)
+        tapVisibleCenter(app.buttons["library-category-songs"], in: app)
         XCTAssertTrue(app.navigationBars["Songs"].waitForExistence(timeout: 5))
         XCTAssertTrue(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Fixture Tone"))
                 .firstMatch.waitForExistence(timeout: 5))
-        counts("Album 1")
-        capture("Shared artwork Library track no second album fetch", in: app)
-        app.switches["Simulate unavailable network"].switches.firstMatch.tap()
-        app.buttons["Home"].firstMatch.tap()
-        app.buttons["Library"].firstMatch.tap()
-        counts("Album 1")
+        let songs = try artworkSample("Library track tiers", in: app, albums: home.albumTiers)
+        XCTAssertEqual(songs.loads, home.loads)
+        XCTAssertGreaterThan(
+            songs.requestsFor("album", pixels: 160), home.requestsFor("album", pixels: 160))
+        capture("Shared artwork Library track no additional album fetch", in: app)
+        toggleAlphabetNetwork(app, offline: true)
+        selectTab("Home", in: app)
+        selectTab("Library", in: app)
+        let offline = try artworkSample("Offline artwork tiers", in: app, albums: home.albumTiers)
+        XCTAssertEqual(offline.loads, home.loads)
         capture("Shared artwork retained across offline navigation", in: app)
     }
 

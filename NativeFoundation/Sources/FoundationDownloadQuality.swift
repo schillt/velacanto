@@ -24,6 +24,36 @@ nonisolated enum FoundationDownloadQuality: String, CaseIterable, Codable, Senda
     }
 }
 
+/// A preference for future downloads. A managed Original still requires a
+/// verified single-song request. There is no automatic conversion to AAC.
+nonisolated struct FoundationDownloadOptions: Equatable, Sendable {
+    var quality: FoundationDownloadQuality
+    var systemManaged: Bool
+
+    /// Preference visibility only. The worker independently binds the request,
+    /// current owner, source and foreground state before native allocation.
+    static var supportsManagedOriginal: Bool {
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+            !ProcessInfo.processInfo.isiOSAppOnMac
+                && Bundle.main.bundleIdentifier == "com.chameleonenterprise.velacanto"
+        #else
+            false
+        #endif
+    }
+
+    var requestsManagedOriginal: Bool { systemManaged && quality == .original }
+
+    func canSavePreference(systemManagementAvailable: Bool, allowManagedOriginal: Bool) -> Bool {
+        isSupported(systemManagementAvailable: systemManagementAvailable)
+            || (allowManagedOriginal && systemManagementAvailable && requestsManagedOriginal)
+    }
+
+    /// Direct transfer admission excludes requests requiring Original assessment.
+    func isSupported(systemManagementAvailable: Bool) -> Bool {
+        !systemManaged || (systemManagementAvailable && quality.aacBitrate != nil)
+    }
+}
+
 /// Provider-neutral transfer choice. Only the adapter resolves server-specific policy.
 nonisolated enum FoundationDownloadPreparation: Sendable {
     case original(FoundationDownloadSource)
@@ -164,7 +194,7 @@ nonisolated struct FoundationDownloadConversionPlan: Sendable {
             && finalPacketEnd.isFinite && abs(finalPacketEnd - duration) <= tolerance
     }
 
-    private static func safeIdentifier(_ value: String) -> Bool {
+    static func safeIdentifier(_ value: String) -> Bool {
         !value.isEmpty && value.count <= 256
             && value.utf8.allSatisfy {
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)

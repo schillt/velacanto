@@ -282,7 +282,9 @@ struct FoundationFeatureIntroductionView: View {
                         ForEach(FoundationDownloadQuality.allCases, id: \.self) { quality in
                             Text(
                                 quality == .original
-                                    ? "Original · In VelaCanto" : "AAC · " + quality.title
+                                    ? (FoundationDownloadOptions.supportsManagedOriginal
+                                        ? "Original" : "Original · In VelaCanto")
+                                    : "AAC · " + quality.title
                             )
                             .tag(quality)
                         }
@@ -295,7 +297,8 @@ struct FoundationFeatureIntroductionView: View {
                             set: { Self.setEnabled($0, preferences: preferences) })
                     )
                     .disabled(
-                        preferences.downloadQuality == .original
+                        !FoundationDownloadOptions.supportsManagedOriginal
+                            && preferences.downloadQuality == .original
                             && !preferences.systemManagedDownloads
                     )
                     .accessibilityIdentifier("introduction-system-storage-toggle")
@@ -303,16 +306,18 @@ struct FoundationFeatureIntroductionView: View {
                     Text("Your downloads, your choice")
                 } footer: {
                     Text(
-                        "Choose an AAC quality before turning this on. Original downloads stay in"
-                            + " VelaCanto; choosing Original turns this option off."
+                        FoundationDownloadOptions.supportsManagedOriginal
+                            ? "With Original, keep VelaCanto open to save supported individual songs in system Storage. MP3 and AAC decode to 16-bit stereo with peaks limited to full scale before lossless packaging. Turn this off to keep the original files unchanged in VelaCanto."
+                            : "Choose an AAC quality before turning this on. Choosing Original turns this option off and keeps new downloads in VelaCanto."
                     )
                 }
                 Section {
                     Text(
-                        "Find new AAC downloads in Settings → General → \(storageName) → VelaCanto."
+                        "Check Settings → General → \(storageName) → VelaCanto for managed downloads."
                     )
                     Text(
-                        "Existing downloads stay in VelaCanto. You can still play and remove music from its menu in the app."
+                        "Existing downloads and retries keep their original choices."
+                            + " You can still play music or choose Remove Downloads from the item’s menu in VelaCanto."
                     )
                 }
             }
@@ -320,15 +325,21 @@ struct FoundationFeatureIntroductionView: View {
         }
 
         static func setEnabled(_ enabled: Bool, preferences: FoundationPlaybackPreferences) {
-            guard !enabled || preferences.downloadQuality.aacBitrate != nil else { return }
-            preferences.setSystemManagedDownloads(enabled)
+            preferences.applyDownloadOptions(
+                .init(quality: preferences.downloadQuality, systemManaged: enabled),
+                systemManagementAvailable: true,
+                allowManagedOriginal: FoundationDownloadOptions.supportsManagedOriginal)
         }
 
         static func chooseQuality(
             _ quality: FoundationDownloadQuality, preferences: FoundationPlaybackPreferences
         ) {
-            preferences.setDownloadQuality(quality)
-            if quality == .original { preferences.setSystemManagedDownloads(false) }
+            let allowManagedOriginal = FoundationDownloadOptions.supportsManagedOriginal
+            let managed =
+                preferences.systemManagedDownloads && (allowManagedOriginal || quality != .original)
+            preferences.applyDownloadOptions(
+                .init(quality: quality, systemManaged: managed),
+                systemManagementAvailable: true, allowManagedOriginal: allowManagedOriginal)
         }
     }
 #endif
@@ -740,12 +751,13 @@ private struct FoundationUserGuideTopic: Identifiable {
                 "Choose download quality in Settings, and enable Offline Mode in Profile & Settings.",
                 "Find downloaded music in Library and manage its space in Profile & Settings"
                     + " → Storage → Downloaded Music.",
-                "On iPhone or iPad, open Playback Settings, choose AAC quality and enable"
-                    + " Manage New Downloads in iPhone or iPad Storage. Original downloads remain in"
-                    + " VelaCanto.",
-                "Find managed AAC downloads in Settings → General → iPhone or iPad Storage → VelaCanto.",
-                "The system may label managed downloads as videos. Removing a download does"
-                    + " not remove music from your server.",
+                "On iPhone or iPad, open Downloaded Music → New Download Options to choose quality and storage."
+                    + " Choose Original and In VelaCanto to keep the source files unchanged.",
+                "Existing downloads and retries keep their original choices.",
+                "Check Settings → General → iPhone or iPad Storage → VelaCanto for managed downloads.",
+                "The system may label managed downloads as videos."
+                    + " To remove a local copy, choose Remove Downloads from the item’s menu in VelaCanto."
+                    + " The music stays on your server.",
             ]),
         .init(
             id: "continue", title: "Continue Listening",
@@ -787,7 +799,7 @@ private struct FoundationUserGuideTopic: Identifiable {
                 "Open a genre in Home or Library. Albums are shown first.",
                 "Use Albums, Tracks or Artists to change the view.",
                 "Open Sort and filter to change alphabetical order or show downloaded music.",
-                "Library refresh and genre rebuilding are available in Settings, not the browsing screen.",
+                "Genres checks for library changes as you browse. If preparation fails, open Genres and choose Try Again.",
             ]),
     ]
 }

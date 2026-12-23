@@ -314,7 +314,7 @@ struct FoundationLibraryView: View {
             FoundationSettingsView(
                 name: profileName, image: profileImage, signOut: signOut, library: accountLibrary,
                 librarySelection: librarySelection, pinSync: actions.pinSync,
-                primaryGenres: primaryGenres, refreshLibrary: actions.requestLibraryRefresh)
+                primaryGenres: primaryGenres)
         }
         .sheet(
             isPresented: Binding(
@@ -331,7 +331,7 @@ struct FoundationLibraryView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(
-                "Rebuild genres in Library Settings, then reopen this pin. Your pin is kept."
+                "This pin is unavailable in the selected library. Your pin is kept."
             )
         }
         .environmentObject(primaryGenres)
@@ -727,9 +727,18 @@ struct FoundationLibraryView: View {
     }
 
     private var composedSongs: some View {
-        FoundationLibraryIndexView(
-            kind: .track, model: songs, library: library, player: player,
-            isActive: catalogIsActive(.library), showsContent: true)
+        FoundationComposedSongsView(
+            query: .songs, library: library, player: player,
+            isActive: catalogIsActive(.library), initialFilter: .jellyfin, nativeSongs: songs,
+            openLocalLibrary: { showingLocalLibrary = true },
+            isCurrent: { context in
+                composedCatalogIsCurrent(context) && catalogIsActive(.library)
+            },
+            nativeIndex: { active, presented in
+                FoundationLibraryIndexView(
+                    kind: .track, model: songs, library: library, player: player,
+                    isActive: active, showsContent: presented)
+            })
     }
 
     private func composedCatalogIsCurrent(_ context: FoundationComposedCatalogModel.Context) -> Bool
@@ -1159,10 +1168,6 @@ struct FoundationLibraryView: View {
         #if os(iOS)
             .refreshable { refreshLibraryOverview() }
         #endif
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: catalogIsActive(.library) && libraryOverviewVisible && !connectivity.localOnly
-        ) { refreshLibraryOverview() }
         .buttonStyle(.plain)
         .foundationHeader("Library", profile: profileButton(isActive: catalogIsActive(.library)))
         #if os(iOS)
@@ -1263,14 +1268,18 @@ struct FoundationLibraryView: View {
 
     private func pinnedDestination(_ item: FoundationItem) -> FoundationItem? {
         guard item.kind == .genre else { return item }
-        guard
-            let current = primaryGenres.resolvePinnedGenre(
-                item, libraryScope: library.primaryGenreIndexScope)
+        guard let scope = library.primaryGenreIndexScope,
+            item.catalogSource == nil || item.catalogSource == scope.source
         else {
             unavailableGenrePin = true
             return nil
         }
-        return current
+        // A pin records provider identity. Resolve it against this library's current census
+        // in the destination, including the case where that census has yet to be prepared.
+        var pin = item
+        pin.primaryGenreCensusID = nil
+        pin.catalogSource = scope.source
+        return pin
     }
 
     private func pinnedTile(_ item: FoundationItem) -> some View {
@@ -1585,7 +1594,54 @@ struct FoundationLibraryView: View {
 }
 
 /// Each favorite type owns its cursor so a large album collection cannot hide favorite songs.
+#if os(macOS)
+    /// The page owns the visit. A lazy child leaving the viewport only cancels
+    /// that child's work, never the visit or another preview's loaded state.
+    @MainActor
+    final class FoundationMacLibraryVisit {
+        let motion = FoundationHomeMotion()
+        private var id = UUID()
+        private struct Revision: Equatable {
+            let favorites: UInt
+            let retry: Int
+        }
+        private var favoriteRevisions: [FoundationItem.Kind: Revision] = [:]
+
+        func leave() {
+            id = UUID()
+            favoriteRevisions.removeAll()
+            motion.setMoving(false)
+        }
+
+        func load(
+            _ model: FoundationBrowseModel, allowsNetwork: Bool,
+            favoriteKind: FoundationItem.Kind? = nil, favoriteRevision: UInt = 0,
+            retryRevision: Int = 0,
+            using loader: (Int) async throws -> FoundationPage
+        ) async {
+            let owner = id
+            if model.loaded, allowsNetwork { await motion.waitForIdle() }
+            guard !Task.isCancelled, owner == id else { return }
+            let change = Revision(favorites: favoriteRevision, retry: retryRevision)
+            if allowsNetwork, let favoriteKind,
+                favoriteRevisions[favoriteKind] != change
+            {
+                favoriteRevisions[favoriteKind] = change
+                if model.loaded { model.request(.refresh) }
+            }
+            await model.loadHomePage(visit: owner, allowsNetwork: allowsNetwork, using: loader)
+        }
+    }
+
+    extension EnvironmentValues {
+        @Entry var macLibraryVisit: FoundationMacLibraryVisit? = nil
+    }
+#endif
+
 struct FoundationFavoritesView: View {
+    #if os(macOS)
+        @State private var visit = FoundationMacLibraryVisit()
+    #endif
     @EnvironmentObject private var actions: FoundationLibraryActions
     @EnvironmentObject private var connectivity: FoundationConnectivity
     @Environment(\.scenePhase) private var scenePhase
@@ -1604,20 +1660,30 @@ struct FoundationFavoritesView: View {
                     kind in
                     FoundationFavoriteShelf(
                         kind: kind, library: library, player: player, isActive: isActive,
-                        refreshRevision: refreshRevision)
+                        refreshRevision: refreshRevision
+                    )
+                    #if os(macOS)
+                        .id(library.catalogScopeID + ":" + kind.rawValue)
+                    #endif
                 }
             }.padding(.vertical, 12)
                 .foundationBottomChromeEndPadding()
         }
         .foundationBottomChromeScrollClearance()
+        #if os(macOS)
+            .environment(\.macLibraryVisit, visit)
+            .onScrollPhaseChange { _, phase in visit.motion.setMoving(phase != .idle) }
+            .onChange(of: isActive && isVisible && scenePhase == .active && !connectivity.localOnly)
+            {
+                _, active in
+                if !active { visit.leave() }
+            }
+            .onDisappear { visit.leave() }
+        #endif
         .onAppear { isVisible = true }
         #if os(iOS)
             .refreshable { requestRefresh() }
         #endif
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && isVisible && scenePhase == .active && !connectivity.localOnly
-        ) { requestRefresh() }
         .foundationCatalogHeader("Favorites")
         .accessibilityIdentifier("favorites-catalog")
         .animation(
@@ -1638,6 +1704,9 @@ struct FoundationFavoritesView: View {
 }
 
 private struct FoundationFavoriteShelf: View {
+    #if os(macOS)
+        @Environment(\.macLibraryVisit) private var visit
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.foundationReduceMotion) private var reduceMotion
     @State private var refreshOnActivation = true
@@ -1674,7 +1743,8 @@ private struct FoundationFavoriteShelf: View {
     private var showsShelf: Bool {
         !displayedItems.isEmpty
             || (!connectivity.localOnly
-                && (!model.loaded || model.isLoading || model.errorMessage != nil))
+                && (model.needsContentPlaceholder(reservingInitialSpace: true)
+                    || model.errorMessage != nil))
     }
 
     private var favoritesActivation: Bool {
@@ -1747,7 +1817,7 @@ private struct FoundationFavoriteShelf: View {
                         }
                     }.foundationHorizontalScrollIndicators()
                         .foundationMacShelfUnderlap(horizontalInset: 0, contentInset: 0)
-                } else if model.isLoading || !model.loaded {
+                } else if model.needsContentPlaceholder(reservingInitialSpace: true) {
                     // An unloaded lazy shelf needs a visible loading shell to start its owner.
                     FoundationLoadingPlaceholder(layout: kind == .track ? .rows : .albumGrid)
                         .padding(.horizontal, 16)
@@ -1773,49 +1843,74 @@ private struct FoundationFavoriteShelf: View {
         .foundationCollectionDestination(
             item: $openedItem, library: library, player: player, isActive: isActive
         )
-        .onAppear {
-            isVisible = true
-            model.configureCatalogPagination()
-            if needsRefresh {
-                needsRefresh = false
+        #if os(macOS)
+            .onAppear {
+                model.configureCatalogPagination()
+                isVisible = true
+            }
+            .onDisappear { isVisible = false }
+            .task(
+                id: favoritesActivation
+                    ? "\(library.catalogScopeID)-\(actions.favoriteRevision)-\(revision)-\(refreshRevision)-\(connectivity.successfulRetryRevision)"
+                    : nil
+            ) {
+                guard favoritesActivation, let visit, !Task.isCancelled else { return }
+                if consumedRefreshRevision != refreshRevision {
+                    consumedRefreshRevision = refreshRevision
+                    model.request(.refresh)
+                }
+                model.configureFavoriteObservations(actions, knownFavorites: true)
+                await visit.load(
+                    model, allowsNetwork: true, favoriteKind: kind,
+                    favoriteRevision: actions.favoriteRevision,
+                    retryRevision: connectivity.successfulRetryRevision
+                ) { try await library.favorites(kind: kind, startIndex: $0) }
+            }
+        #else
+            .onAppear {
+                isVisible = true
+                model.configureCatalogPagination()
+                if needsRefresh {
+                    needsRefresh = false
+                    model.request(.refresh)
+                    revision += 1
+                }
+            }
+            .onDisappear {
+                isVisible = false
+                refreshOnActivation = true
+            }
+            .onChange(of: favoritesActivation) { _, active in
+                if !active { refreshOnActivation = true }
+            }
+            .onChange(of: actions.favoriteRevision) { _, _ in
+                // The full destination shares this model and owns its visible refresh.
+                guard isVisible else {
+                    needsRefresh = true
+                    return
+                }
                 model.request(.refresh)
                 revision += 1
             }
-        }
-        .onDisappear {
-            isVisible = false
-            refreshOnActivation = true
-        }
-        .onChange(of: favoritesActivation) { _, active in
-            if !active { refreshOnActivation = true }
-        }
-        .onChange(of: actions.favoriteRevision) { _, _ in
-            // The full destination shares this model and owns its visible refresh.
-            guard isVisible else {
-                needsRefresh = true
-                return
+            .task(
+                id:
+                    "\(isActive && isVisible && scenePhase == .active)-\(connectivity.localOnly)-\(revision)-\(refreshRevision)"
+            ) {
+                guard isActive, isVisible, scenePhase == .active, !connectivity.localOnly else {
+                    return
+                }
+                if favoritesActivation, refreshOnActivation {
+                    refreshOnActivation = false
+                    if model.loaded { model.request(.refresh) }
+                }
+                if consumedRefreshRevision != refreshRevision {
+                    consumedRefreshRevision = refreshRevision
+                    model.request(.refresh)
+                }
+                model.configureFavoriteObservations(actions, knownFavorites: true)
+                await model.loadPending { try await library.favorites(kind: kind, startIndex: $0) }
             }
-            model.request(.refresh)
-            revision += 1
-        }
-        .task(
-            id:
-                "\(isActive && isVisible && scenePhase == .active)-\(connectivity.localOnly)-\(revision)-\(refreshRevision)"
-        ) {
-            guard isActive, isVisible, scenePhase == .active, !connectivity.localOnly else {
-                return
-            }
-            if favoritesActivation, refreshOnActivation {
-                refreshOnActivation = false
-                if model.loaded { model.request(.refresh) }
-            }
-            if consumedRefreshRevision != refreshRevision {
-                consumedRefreshRevision = refreshRevision
-                model.request(.refresh)
-            }
-            model.configureFavoriteObservations(actions, knownFavorites: true)
-            await model.loadPending { try await library.favorites(kind: kind, startIndex: $0) }
-        }
+        #endif
     }
 
     private func playFavorite(_ item: FoundationItem) {
@@ -1857,6 +1952,22 @@ struct FoundationCatalogPageDemand {
             !isLoading, !hasError
         else { return }
         epoch = UUID()
+    }
+}
+
+extension Binding where Value == FoundationCatalogPageDemand {
+    /// Rejected phases must not write through a state or section binding.
+    @MainActor func requestPageOnScroll(
+        to phase: ScrollPhase, active: Bool, allowsNetwork: Bool,
+        isLoading: Bool, hasError: Bool
+    ) {
+        guard phase == .interacting else { return }
+        var demand = wrappedValue
+        let previous = demand.epoch
+        demand.scrollPhaseChanged(
+            to: phase, footerVisible: demand.footerVisible, active: active,
+            allowsNetwork: allowsNetwork, isLoading: isLoading, hasError: hasError)
+        if previous != demand.epoch { wrappedValue = demand }
     }
 }
 
@@ -1924,6 +2035,7 @@ struct FoundationCatalogView: View {
     var itemProjection: (([FoundationItem]) -> [FoundationItem])? = nil
     var subtitleForItem: ((FoundationItem) -> String?)? = nil
     var collectionGrid = false
+    var validatesOnActivation = false
     var emptyMessage: String? = nil
     var headerItem: FoundationItem?
     var coverageMessage: String? = nil
@@ -1967,7 +2079,9 @@ struct FoundationCatalogView: View {
                             ).padding()
                         }
                         Group {
-                            if displayedItems.isEmpty, model.isLoading, !connectivity.localOnly {
+                            if displayedItems.isEmpty, model.needsContentPlaceholder(),
+                                !connectivity.localOnly
+                            {
                                 FoundationLoadingPlaceholder(layout: .albumGrid).padding()
                                     .transition(.opacity)
                             } else {
@@ -2024,8 +2138,8 @@ struct FoundationCatalogView: View {
         }
         .onScrollPhaseChange { _, phase in
             guard model.hasMorePages else { return }
-            pageDemand.scrollPhaseChanged(
-                to: phase, footerVisible: pageDemand.footerVisible,
+            $pageDemand.requestPageOnScroll(
+                to: phase,
                 active: isActive && isVisible && scenePhase == .active,
                 allowsNetwork: !connectivity.localOnly, isLoading: model.isLoading,
                 hasError: model.errorMessage != nil)
@@ -2033,10 +2147,6 @@ struct FoundationCatalogView: View {
         #if os(iOS)
             .modifier(FoundationCollectionPullRefresh(action: requestVisibleRefresh))
         #endif
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && isVisible && scenePhase == .active && !connectivity.localOnly
-        ) { requestVisibleRefresh() }
         .onChange(of: connectivity.localOnly) { _, offline in
             if offline { model.request(.initial) }
         }
@@ -2139,6 +2249,14 @@ struct FoundationCatalogView: View {
             {
                 model.request(.refresh)
             }
+            #if os(macOS)
+                if validatesOnActivation || headerItem?.kind == .artist {
+                    await model.loadPending(
+                        allowsNetwork: !connectivity.localOnly, waitForInitialLoad: true,
+                        using: loader)
+                    return
+                }
+            #endif
             #if DEBUG
                 await FoundationTrace.withPage(origin: traceOrigin, page: .catalog) {
                     await model.refreshVisible(
@@ -2231,7 +2349,7 @@ struct FoundationCatalogView: View {
         }
         if !connectivity.localOnly, model.isLoading,
             headerItem?.kind != .artist,
-            !showsCollectionGrid || !displayedItems.isEmpty
+            (!showsCollectionGrid && model.needsContentPlaceholder()) || !displayedItems.isEmpty
         {
             FoundationLoadingPlaceholder(layout: showsCollectionGrid ? .albumGrid : .rows)
         }
@@ -2506,6 +2624,7 @@ struct FoundationLibraryItemRow: View {
                 ) {
                     HStack(spacing: 12) {
                         if !connectivity.localOnly || !downloads.browseTracks(for: item).isEmpty {
+                            let artworkItem = self.artworkItem
                             FoundationCatalogArtwork(
                                 item: artworkItem, library: library, isActive: isActive
                             )
@@ -2560,7 +2679,6 @@ struct FoundationLibraryItemRow: View {
 }
 
 struct FoundationItemDestination: View {
-    @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
     @Environment(\.foundationHandoff) private var handoff
     @State private var handoffOwner = UUID()
     @EnvironmentObject private var actions: FoundationLibraryActions
@@ -2581,20 +2699,9 @@ struct FoundationItemDestination: View {
                 FoundationArtistView(
                     artist: item, library: library, player: player, isActive: isActive)
             case .genre:
-                if item.primaryGenreCensusID != nil {
-                    FoundationPrimaryGenreDestination(
-                        genre: item, library: library, player: player, isActive: isActive)
-                } else if let current = primaryGenres.resolvePinnedGenre(
-                    item, libraryScope: library.primaryGenreIndexScope)
-                {
-                    FoundationPrimaryGenreDestination(
-                        genre: current, library: library, player: player, isActive: isActive)
-                } else {
-                    ContentUnavailableView(
-                        "Primary genre index unavailable", systemImage: "music.note.list",
-                        description: Text("Build or refresh primary genres for this music library.")
-                    )
-                }
+                FoundationPrimaryGenreDestination(
+                    genre: item, library: library, player: player, isActive: isActive
+                ).id(item.genreIdentity)
             case .album, .playlist:
                 FoundationCollectionView(
                     item: item, library: library, player: player, isActive: isActive)
@@ -2759,6 +2866,46 @@ private struct FoundationCollectionView: View {
     }
 }
 
+#if os(macOS)
+    struct FoundationPlaylistReadAhead: ViewModifier {
+        let tracks: FoundationBrowseModel
+        let enabled: Bool
+        let loader: (Int) async throws -> FoundationPage
+        @State private var ticket: UUID?
+
+        func body(content: Content) -> some View {
+            let requested = enabled ? ticket : nil
+            return
+                content
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    let extent =
+                        geometry.contentSize.height + geometry.contentInsets.top
+                        + geometry.contentInsets.bottom - geometry.containerSize.height
+                    let offset = geometry.contentOffset.y + geometry.contentInsets.top
+                    // About 40–50 tracks. Short filtered lists require real travel.
+                    return extent > 1 && offset >= max(extent * 0.5, extent - 2_200)
+                } action: { previous, nearEnd in
+                    guard enabled, !previous, nearEnd,
+                        let next = tracks.playlistReadAheadTicket
+                    else { return }
+                    ticket = next
+                }
+                // One task per crossing, never keyed on the changing page cursor.
+                // Scrolling away from a trigger row must not cancel the append.
+                .task(id: requested) {
+                    guard let requested, requested == tracks.playlistReadAheadTicket,
+                        !Task.isCancelled
+                    else { return }
+                    await tracks.loadNextPage(using: loader)
+                }
+                .onChange(of: enabled) { _, active in
+                    if !active { ticket = nil }
+                }
+                .onDisappear { ticket = nil }
+        }
+    }
+#endif
+
 struct FoundationTrackList: View {
     #if DEBUG
         @Environment(\.foundationTraceOrigin) private var traceOrigin
@@ -2769,6 +2916,7 @@ struct FoundationTrackList: View {
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var playlistChanges: FoundationPlaylistChanges
     @StateObject private var playlistRemoval = FoundationPlaylistOperation()
+    @StateObject private var playlistSearch = FoundationPlaylistTrackSearch()
     @EnvironmentObject private var preferences: FoundationPlaybackPreferences
     @EnvironmentObject private var actions: FoundationLibraryActions
     let title: String
@@ -2799,8 +2947,61 @@ struct FoundationTrackList: View {
 
     private var visibleTracks: [FoundationItem] { visibleOccurrences.map(\.item) }
 
+    private var playlistSearchContext: FoundationPlaylistTrackSearch.Context {
+        .init(metadataScope: library.metadataScopeID, playlistID: collection?.id ?? "")
+    }
+    private var searchingPlaylist: Bool {
+        collection?.kind == .playlist && playlistSearch.context == playlistSearchContext
+            && !playlistSearch.term.isEmpty
+    }
+    private var playlistSearchBinding: Binding<String> {
+        Binding(
+            get: { playlistSearch.context == playlistSearchContext ? playlistSearch.query : "" },
+            set: { value in
+                updatePlaylistSearch()
+                playlistSearch.query = value
+            })
+    }
+    private var playlistSearchComplete: Bool {
+        tracks.loaded && !tracks.hasMorePages && tracks.errorMessage == nil
+            && tracks.playlistSearchCoverageMessage == nil && !tracks.isLoading
+            && (!connectivity.localOnly
+                || collection.map { downloads.hasCompleteCollectionSnapshot(for: $0) } == true)
+    }
+    private var searchBlocksRows: Bool {
+        searchingPlaylist && !connectivity.localOnly && !playlistSearchComplete
+    }
+    private func updatePlaylistSearch(
+        emitted: [FoundationBrowseModel.CollectionOccurrence]? = nil
+    ) {
+        guard collection?.kind == .playlist else { return }
+        let occurrences =
+            emitted.map {
+                tracks.visibleCollectionOccurrences(
+                    projecting: $0, using: actions,
+                    isAvailable: { !connectivity.localOnly || downloads.isReady($0) })
+            } ?? visibleOccurrences
+        playlistSearch.bind(context: playlistSearchContext, occurrences: occurrences)
+    }
+    @ViewBuilder private var searchableTrackSurface: some View {
+        if collection?.kind == .playlist {
+            #if os(iOS)
+                trackSurface.searchable(
+                    text: playlistSearchBinding,
+                    placement: .navigationBarDrawer(displayMode: .automatic),
+                    prompt: "Search playlist tracks")
+            #else
+                trackSurface.searchable(
+                    text: playlistSearchBinding,
+                    placement: .toolbar, prompt: "Search playlist tracks")
+            #endif
+        } else {
+            trackSurface
+        }
+    }
+
     var body: some View {
-        trackSurface
+        searchableTrackSurface
             #if os(macOS)
                 .background {
                     if collection?.kind == .album {
@@ -2828,8 +3029,8 @@ struct FoundationTrackList: View {
                 }
             #endif
             .onScrollPhaseChange { _, phase in
-                pageDemand.scrollPhaseChanged(
-                    to: phase, footerVisible: pageDemand.footerVisible,
+                $pageDemand.requestPageOnScroll(
+                    to: phase,
                     active: isActive && isVisible && scenePhase == .active,
                     allowsNetwork: !connectivity.localOnly,
                     isLoading: tracks.isLoading, hasError: tracks.errorMessage != nil)
@@ -2837,10 +3038,6 @@ struct FoundationTrackList: View {
             #if os(iOS)
                 .modifier(FoundationCollectionPullRefresh(action: requestVisibleRefresh))
             #endif
-            .foundationLibraryRefresh(
-                revision: actions.libraryRefreshRevision,
-                active: isActive && isVisible && !connectivity.localOnly
-            ) { requestVisibleRefresh() }
             .foundationDetailPresentation(
                 title: title, immersive: collection != nil, tint: detailTint,
                 scrollTitle: collection?.kind == .album
@@ -2885,6 +3082,25 @@ struct FoundationTrackList: View {
                 actions.observeTrackCopies(
                     tracks.rawItems, albumID: collection?.kind == .album ? collection?.id : nil)
                 isVisible = true
+                updatePlaylistSearch()
+            }
+            .onReceive(tracks.$collectionOccurrences) { updatePlaylistSearch(emitted: $0) }
+            .onChange(of: playlistSearchContext) { _, _ in updatePlaylistSearch() }
+            .onChange(of: actions.trackVisibilityRevision) { _, _ in updatePlaylistSearch() }
+            .onChange(of: downloads.verifiedReadyRevision) { _, _ in updatePlaylistSearch() }
+            .task(
+                id:
+                    "playlist-search-\(tracks.playlistAppearanceRefreshID)-\(isActive && isVisible && scenePhase == .active)-\(searchingPlaylist)-\(connectivity.localOnly)-\(library.metadataScopeID)-\(collection?.id ?? "")-\(revision)-\(playlistRevision)-\(refreshRevision)"
+            ) {
+                guard searchingPlaylist, isActive, isVisible, !connectivity.localOnly else {
+                    return
+                }
+                await tracks.loadPlaylistForSearch(
+                    ifActive: { isActive && isVisible && scenePhase == .active },
+                    allowsNetwork: { !connectivity.localOnly }, using: loader)
+                if !Task.isCancelled, playlistSearchComplete, let collection {
+                    downloads.rememberCollection(collection, tracks: tracks.items, complete: true)
+                }
             }
             .onDisappear {
                 actions.cancelQueueAdditionOwned(by: collectionOperationOwner)
@@ -2896,6 +3112,7 @@ struct FoundationTrackList: View {
                     items, albumID: collection?.kind == .album ? collection?.id : nil)
             }
             .onChange(of: connectivity.localOnly) { _, offline in
+                updatePlaylistSearch()
                 if offline {
                     if playlistRemoval.isPending { playlistRemoval.cancel() }
                     tracks.request(.initial)
@@ -3049,9 +3266,19 @@ struct FoundationTrackList: View {
                     }.padding(.horizontal, 8)
                 }.scrollClipDisabled()
             } else {
-                List { trackContent }
+                let list = List { trackContent }
                     .listStyle(.plain)
                     .contentMargins(collection == nil ? 8 : 0, for: .scrollContent)
+                if collection?.kind == .playlist {
+                    list.modifier(
+                        FoundationPlaylistReadAhead(
+                            tracks: tracks,
+                            enabled: isActive && isVisible && scenePhase == .active
+                                && !connectivity.localOnly && !searchingPlaylist,
+                            loader: loader))
+                } else {
+                    list
+                }
             }
         #else
             List {
@@ -3063,7 +3290,7 @@ struct FoundationTrackList: View {
     }
 
     @ViewBuilder private var trackContent: some View {
-        let rows = visibleOccurrences
+        let rows = collection?.kind == .playlist ? [] : visibleOccurrences
         if let collection {
             collectionHeader(collection)
                 .listRowInsets(EdgeInsets())
@@ -3110,13 +3337,55 @@ struct FoundationTrackList: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparatorTint(.white.opacity(0.12))
             }
+        } else if collection?.kind == .playlist {
+            if searchingPlaylist {
+                ForEach(playlistSearch.rows) { row in
+                    trackRow(row.occurrence, index: row.sourceIndex)
+                }
+            } else {
+                ForEach(Array(visibleOccurrences.enumerated()), id: \.element.id) {
+                    index, occurrence in
+                    trackRow(occurrence, index: index)
+                }
+            }
         } else {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, occurrence in
                 trackRow(occurrence, index: index)
             }
         }
         Group {
-            if !connectivity.localOnly, tracks.loaded, tracks.items.isEmpty {
+            if searchingPlaylist {
+                if connectivity.localOnly, let collection,
+                    !downloads.hasCompleteCollectionSnapshot(for: collection)
+                {
+                    Text(
+                        "Search covers only previously known playlist tracks. Connect to search the entire playlist."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                if let coverage = tracks.playlistSearchCoverageMessage {
+                    Text(coverage).font(.caption).foregroundStyle(.secondary)
+                } else if !connectivity.localOnly, !playlistSearchComplete,
+                    tracks.errorMessage != nil
+                {
+                    Text(
+                        "Search is incomplete. Retry loading this playlist to search all its tracks."
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                if playlistSearch.rows.isEmpty {
+                    if playlistSearchComplete {
+                        Text(tracks.items.isEmpty ? "No tracks found." : "No matching tracks.")
+                    } else if connectivity.localOnly {
+                        Text("No matching known tracks.")
+                    } else if tracks.errorMessage == nil,
+                        tracks.playlistSearchCoverageMessage == nil
+                    {
+                        ProgressView("Searching the complete playlist…")
+                    }
+                }
+            }
+            if !searchingPlaylist, !connectivity.localOnly, tracks.loaded, tracks.items.isEmpty {
                 Text("No tracks found.")
             }
             if let error = tracks.errorMessage, !tracks.hasConnectionIssue, !connectivity.localOnly
@@ -3124,18 +3393,14 @@ struct FoundationTrackList: View {
                 Text(error).foregroundStyle(.red)
                 Button("Retry") { reload(tracks.retryRequest) }.disabled(connectivity.localOnly)
             }
-            if !connectivity.localOnly, tracks.isLoading { FoundationLoadingPlaceholder() }
-            if tracks.hasMorePages, !connectivity.localOnly {
-                FoundationPaginationFooter(
-                    demand: $pageDemand, isLoading: tracks.isLoading,
-                    isEnabled: isActive && isVisible && scenePhase == .active,
-                    hasError: tracks.errorMessage != nil
-                ) {
-                    await tracks.loadNextVisiblePage(
-                        ifActive: { isActive && isVisible && scenePhase == .active },
-                        allowsNetwork: { !connectivity.localOnly }, using: loader)
-                }
-                .id(tracks.catalogIdentityContext)
+            Self.pagination(
+                tracks: tracks, demand: $pageDemand, localOnly: connectivity.localOnly,
+                searchingPlaylist: searchingPlaylist,
+                enabled: isActive && isVisible && scenePhase == .active
+            ) {
+                await tracks.loadNextVisiblePage(
+                    ifActive: { isActive && isVisible && scenePhase == .active },
+                    allowsNetwork: { !connectivity.localOnly }, using: loader)
             }
         }
         .listRowBackground(Color.clear)
@@ -3167,11 +3432,31 @@ struct FoundationTrackList: View {
         }
     }
 
+    @ViewBuilder static func pagination(
+        tracks: FoundationBrowseModel, demand: Binding<FoundationCatalogPageDemand>,
+        localOnly: Bool, searchingPlaylist: Bool, enabled: Bool,
+        load: @escaping @MainActor () async -> Void
+    ) -> some View {
+        // A new skeleton before a visible footer can move it offscreen and
+        // cancel the very task that requested the next page.
+        let paging = tracks.hasMorePages && !localOnly && !searchingPlaylist
+        if !localOnly, tracks.isLoading, !paging { FoundationLoadingPlaceholder() }
+        if paging {
+            FoundationPaginationFooter(
+                demand: demand, isLoading: tracks.isLoading,
+                isEnabled: enabled, hasError: tracks.errorMessage != nil, load: load
+            )
+            #if os(macOS)
+                .frame(minHeight: 56)
+            #endif
+            .id(tracks.catalogIdentityContext)
+        }
+    }
+
     private func trackRow(_ occurrence: FoundationBrowseModel.CollectionOccurrence, index: Int)
         -> some View
     {
         let item = occurrence.item
-        let artworkItem = item.catalogArtworkItem
         let albumTitle =
             item.album?.title ?? (collection?.kind == .album ? collection?.title : nil)
             ?? ""
@@ -3184,6 +3469,7 @@ struct FoundationTrackList: View {
                 } label: {
                     HStack {
                         if collection == nil {
+                            let artworkItem = item.catalogArtworkItem
                             FoundationCatalogArtwork(
                                 item: artworkItem, library: library,
                                 isActive: isActive && isVisible
@@ -3217,7 +3503,13 @@ struct FoundationTrackList: View {
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                    .disabled(connectivity.localOnly && !downloads.isReady(item))
+                    .disabled(
+                        searchBlocksRows || (connectivity.localOnly && !downloads.isReady(item))
+                    )
+                    .accessibilityHint(
+                        searchBlocksRows
+                            ? "The complete playlist must load before playing a search result." : ""
+                    )
                     .opacity(connectivity.localOnly && !downloads.isReady(item) ? 0.5 : 1)
                     .accessibilityIdentifier("collection-track-\(index)")
                     .accessibilityLabel(item.title)
@@ -3272,7 +3564,7 @@ struct FoundationTrackList: View {
             || loadedPlaylistRevision != playlistRevision
             || loadedRefreshRevision != refreshRevision
         {
-            await tracks.load(.refresh, using: loader)
+            await tracks.refreshCollection(using: loader)
             if !Task.isCancelled, tracks.errorMessage == nil {
                 loadedPlaylistRevision = playlistRevision
                 loadedRefreshRevision = refreshRevision
@@ -3303,7 +3595,9 @@ struct FoundationTrackList: View {
     private func currentOccurrence(_ id: FoundationBrowseModel.CollectionOccurrence.ID)
         -> FoundationBrowseModel.CollectionOccurrence?
     {
-        guard isActive, isVisible else { return nil }
+        guard isActive, isVisible,
+            !searchingPlaylist || playlistSearch.rows.contains(where: { $0.id == id })
+        else { return nil }
         return visibleOccurrences.first(where: { $0.id == id })
     }
 
@@ -3351,7 +3645,8 @@ struct FoundationTrackList: View {
         revision += 1
     }
     private func play(_ id: FoundationBrowseModel.CollectionOccurrence.ID) {
-        guard isActive, isVisible,
+        guard isActive, isVisible, !searchBlocksRows,
+            !searchingPlaylist || playlistSearch.rows.contains(where: { $0.id == id }),
             let selection = tracks.collectionTrackQueue(
                 selecting: id, using: actions,
                 albumID: collection?.kind == .album ? collection?.id : nil,
@@ -3593,21 +3888,35 @@ struct FoundationLoadingPlaceholder: View {
     var rowCount = 4
     var rowSpacing = 16.0
     var rowArtworkSize: CGFloat = 48
+    #if os(macOS)
+        var matchesAlbumCard = false
+    #endif
+
+    static var homeGenreShelf: Self {
+        #if os(macOS)
+            Self(layout: .albumShelf, matchesAlbumCard: true)
+        #else
+            Self(layout: .albumShelf)
+        #endif
+    }
+
     @Environment(\.foundationReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         shapes
-            .foregroundStyle(.quaternary)
+            .foregroundStyle(.tertiary)
             .transaction { $0.animation = nil }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Loading")
+            .accessibilityLabel(
+                layout == .overview ? "Loading artist information" : "Loading music"
+            )
             .accessibilityIdentifier("loading-placeholder-\(layout)")
             .overlay {
                 if !reduceMotion {
                     GeometryReader { geometry in
                         LinearGradient(
-                            colors: [.clear, .primary.opacity(0.16), .clear],
+                            colors: [.clear, .primary.opacity(0.24), .clear],
                             startPoint: .leading, endPoint: .trailing
                         )
                         .frame(width: geometry.size.width * 0.55)
@@ -3656,6 +3965,29 @@ struct FoundationLoadingPlaceholder: View {
                         .opacity(1 - Double(index / 2) * 0.35)
                 }
             }
+        #if os(macOS)
+            case .albumShelf where matchesAlbumCard:
+                // Match the normal card's intrinsic height without creating artwork,
+                // download observers or provider requests before the shelf is visible.
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(0..<3) { index in
+                        VStack(alignment: .leading, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 12)
+                                .frame(height: FoundationAlbumShelfCard.artworkSide)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: "Album title").font(.headline).lineLimit(1)
+                                Text(verbatim: "Album artist").font(.subheadline)
+                                    .lineLimit(1, reservesSpace: true)
+                            }.redacted(reason: .placeholder)
+                        }
+                        .frame(width: FoundationAlbumShelfCard.artworkSide, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .opacity(1 - Double(index) * 0.35)
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .clipped()
+        #endif
         case .albumShelf:
             GeometryReader { geometry in
                 HStack(alignment: .top, spacing: 16) {
@@ -3692,8 +4024,25 @@ struct FoundationLoadingPlaceholder: View {
     }
 }
 
+#if os(macOS)
+    private struct FoundationAlbumShelfArtwork: View {
+        let item: FoundationItem
+        let library: any FoundationLibrary
+        let isActive: Bool
+        @Environment(\.foundationHomeViewport) private var viewport
+        private var visible: Bool { viewport?.visible ?? true }
+
+        var body: some View {
+            FoundationCatalogArtwork(
+                item: item, library: library, isActive: isActive && visible,
+                size: FoundationAlbumShelfCard.artworkSide)
+        }
+    }
+#endif
+
 /// Native shelf geometry shared by Home and New; songs may supply their loaded album artwork.
 struct FoundationAlbumShelfCard: View {
+    static let artworkSide: CGFloat = 144
     let item: FoundationItem
     let library: any FoundationLibrary
     let player: FoundationPlayer
@@ -3718,12 +4067,21 @@ struct FoundationAlbumShelfCard: View {
                     }
                 ) {
                     VStack(alignment: .leading, spacing: 8) {
-                        FoundationCatalogArtwork(
-                            item: artworkItem ?? item, library: library, isActive: isActive,
-                            size: 144
-                        )
-                        .id((artworkItem ?? item).sharedArtworkIdentity)
-                        .foundationCollectionArtworkSource(item: item)
+                        #if os(macOS)
+                            Group {
+                                FoundationAlbumShelfArtwork(
+                                    item: artworkItem ?? item, library: library, isActive: isActive)
+                            }
+                            .id((artworkItem ?? item).sharedArtworkIdentity)
+                            .foundationCollectionArtworkSource(item: item)
+                        #else
+                            FoundationCatalogArtwork(
+                                item: artworkItem ?? item, library: library, isActive: isActive,
+                                size: Self.artworkSide
+                            )
+                            .id((artworkItem ?? item).sharedArtworkIdentity)
+                            .foundationCollectionArtworkSource(item: item)
+                        #endif
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text(item.title).font(.headline).lineLimit(1)
@@ -3739,7 +4097,7 @@ struct FoundationAlbumShelfCard: View {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
             }
-            .frame(width: 144, alignment: .leading)
+            .frame(width: Self.artworkSide, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .contextMenu {
                 FoundationItemMenu(
@@ -4335,7 +4693,7 @@ struct FoundationDetailActions: View {
         } else {
             actions.play(
                 item, shuffled: shuffled, library: library, player: player,
-                owner: collectionOperationOwner)
+                owner: collectionOperationOwner, playlistHeader: item.kind == .playlist)
         }
     }
 
@@ -4592,23 +4950,32 @@ private struct FoundationCollectionSourceButton<Label: View>: View {
     let item: FoundationItem
     let action: () -> Void
     @ViewBuilder let label: () -> Label
-    @State private var occurrence = UUID().uuidString
-    @Environment(\.foundationCollectionTransition) private var transition
+    #if os(iOS)
+        @State private var occurrence = UUID().uuidString
+        @Environment(\.foundationCollectionTransition) private var transition
 
-    @Environment(\.foundationCollectionOccurrence) private var hostedOccurrence
-    private var sourceID: String {
-        item.sharedArtworkIdentity + "-" + (hostedOccurrence ?? occurrence)
-    }
+        @Environment(\.foundationCollectionOccurrence) private var hostedOccurrence
+        private var sourceID: String {
+            item.sharedArtworkIdentity + "-" + (hostedOccurrence ?? occurrence)
+        }
+    #endif
 
     var body: some View {
         Button {
             if item.kind != .track { handoff?.navigationChangedByUser() }
-            if item.kind == .album || item.kind == .playlist {
-                transition?.select(item, sourceID)
-            }
+            #if os(iOS)
+                if item.kind == .album || item.kind == .playlist {
+                    transition?.select(item, sourceID)
+                }
+            #endif
             action()
         } label: {
-            label().environment(\.foundationCollectionOccurrence, sourceID)
+            #if os(iOS)
+                label().environment(\.foundationCollectionOccurrence, sourceID)
+            #else
+                // Mac destinations never consume a matched zoom occurrence.
+                label()
+            #endif
         }
     }
 }
@@ -4883,31 +5250,6 @@ private struct FoundationMiniPlayerLabel: View {
         }
     }
 #endif
-
-/// A Settings refresh waits for this screen's next active appearance; no hidden screen fetches.
-private struct FoundationLibraryRefreshTrigger: ViewModifier {
-    let revision: Int
-    let active: Bool
-    let refresh: @MainActor () async -> Void
-    @State private var consumedRevision = 0
-
-    func body(content: Content) -> some View {
-        content.task(id: [revision, active ? 1 : 0]) {
-            guard active, revision != consumedRevision, !Task.isCancelled else { return }
-            consumedRevision = revision
-            await refresh()
-        }
-    }
-}
-
-extension View {
-    func foundationLibraryRefresh(
-        revision: Int, active: Bool, refresh: @escaping @MainActor () async -> Void
-    ) -> some View {
-        modifier(
-            FoundationLibraryRefreshTrigger(revision: revision, active: active, refresh: refresh))
-    }
-}
 
 #if os(iOS)
     private enum FoundationMiniPlayerRegionLayout {

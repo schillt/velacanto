@@ -119,14 +119,6 @@ final class FoundationLibraryActions: ObservableObject {
         }
     }
 
-    /// Client browsing intent only. Existing visible model owners decide what to reload.
-    @Published private(set) var libraryRefreshRevision = 0
-
-    func requestLibraryRefresh() {
-        guard active else { return }
-        libraryRefreshRevision &+= 1
-    }
-
     @Published private(set) var pins: [FoundationItem] = []
     @Published private(set) var favoriteRevision: UInt = 0
     @Published private var favorites: [Key: Bool] = [:]
@@ -408,7 +400,7 @@ final class FoundationLibraryActions: ObservableObject {
         guard active else { return }
         var changed = false
         for item in items {
-            guard let key = FoundationAlbumTrackPolicy.key(for: item, albumID: albumID) else {
+            guard let key = currentTrackKey(for: item, albumID: albumID) else {
                 continue
             }
             if canonicalTracks[key] == nil, canonicalTracks.count < Self.maximumCollectionTracks {
@@ -443,18 +435,46 @@ final class FoundationLibraryActions: ObservableObject {
     ) -> [Int] {
         guard !showDuplicateAlbumTracks() else { return Array(items.indices) }
         let isAvailable = isAvailable ?? trackAvailability
+        var currentKeys: [FoundationAlbumTrackPolicy.Key?] = []
+        currentKeys.reserveCapacity(items.count)
         let eligible = items.indices.filter { index in
             let item = items[index]
-            guard
-                let key = FoundationAlbumTrackPolicy.key(for: item, albumID: albumID)
-                    ?? knownTrackKeys[item.id], let canonical = canonicalTracks[key]
-            else { return true }
-            return canonical.id == item.id || (!isAvailable(canonical) && isAvailable(item))
+            let currentKey = currentTrackKey(for: item, albumID: albumID)
+            let keep: Bool
+            if let key = currentKey ?? knownTrackKeys[item.id], let canonical = canonicalTracks[key]
+            {
+                keep = canonical.id == item.id || (!isAvailable(canonical) && isAvailable(item))
+            } else {
+                keep = true
+            }
+            if keep { currentKeys.append(currentKey) }
+            return keep
         }
         let candidates = eligible.map { items[$0] }
         return FoundationAlbumTrackPolicy.visibleSourceIndices(
-            candidates, albumID: albumID, showDuplicates: false, isAvailable: isAvailable
+            candidates, preparedCurrentKeys: currentKeys, isAvailable: isAvailable
         ).map { eligible[$0] }
+    }
+
+    /// Existing canonical metadata proves a current key only when every input
+    /// matches. The first learned key alone is not evidence for changed metadata.
+    private func currentTrackKey(for item: FoundationItem, albumID: String?)
+        -> FoundationAlbumTrackPolicy.Key?
+    {
+        if item.kind == .track,
+            let track = item.trackNumber, track > 0,
+            let album = albumID ?? item.album?.id,
+            let known = knownTrackKeys[item.id],
+            known.album == album, known.track == track,
+            known.disc == (item.discNumber ?? 1), known.disc > 0,
+            let canonical = canonicalTracks[known],
+            canonical.title.utf8.elementsEqual(item.title.utf8)
+        {
+            // Observed keys already prove a nonblank album and nonempty normalized
+            // title. Byte-identical title input preserves the exact fixed normalization.
+            return known
+        }
+        return FoundationAlbumTrackPolicy.key(for: item, albumID: albumID)
     }
 
     func collectionTracks(
@@ -497,7 +517,8 @@ final class FoundationLibraryActions: ObservableObject {
 
     func play(
         _ item: FoundationItem, shuffled: Bool, library: any FoundationLibrary,
-        player: FoundationPlayer, owner: UUID? = nil, shouldCommit: (() -> Bool)? = nil
+        player: FoundationPlayer, owner: UUID? = nil, playlistHeader: Bool = false,
+        shouldCommit: (() -> Bool)? = nil
     ) {
         guard active, !isQueueLoading else { return }
         queueActionRevision &+= 1
@@ -508,9 +529,12 @@ final class FoundationLibraryActions: ObservableObject {
             guard let player else { return }
             self?.play(
                 item, shuffled: shuffled, library: library, player: player, owner: owner,
-                shouldCommit: shouldCommit)
+                playlistHeader: playlistHeader, shouldCommit: shouldCommit)
         }
-        loadCollection(item, library: library, operation: .playback, owner: owner) { items in
+        loadCollection(
+            item, library: library, operation: .playback, owner: owner,
+            playlistHeader: playlistHeader
+        ) { items in
             guard shouldCommit?() ?? true else { return }
             player.setQueue(
                 shuffled ? items.shuffled() : items, selectedIndex: 0, collection: item)
@@ -519,7 +543,7 @@ final class FoundationLibraryActions: ObservableObject {
 
     private func loadCollection(
         _ item: FoundationItem, library: any FoundationLibrary, operation: CollectionOperation,
-        owner: UUID?,
+        owner: UUID?, playlistHeader: Bool = false,
         commit: @escaping ([FoundationItem]) -> Void
     ) {
         guard active, !isQueueLoading else { return }
@@ -553,6 +577,10 @@ final class FoundationLibraryActions: ObservableObject {
                     ) {
                         switch item.kind {
                         case .playlist:
+                            if playlistHeader && operation == .playback {
+                                return try await library.playlistHeaderTracks(
+                                    playlistID: item.id, startIndex: offset)
+                            }
                             return try await library.playlistTracks(
                                 playlistID: item.id, startIndex: offset)
                         case .artist:

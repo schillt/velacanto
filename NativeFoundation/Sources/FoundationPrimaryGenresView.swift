@@ -18,6 +18,7 @@ struct FoundationPrimaryGenresView: View {
     @State private var visibleCount = 50
     @State private var openedGenre: FoundationItem?
     @State private var visible = false
+    @State private var requestedRetry: FoundationPrimaryGenreIndex.Scope?
     @State private var pageDemand = FoundationCatalogPageDemand()
 
     init(
@@ -32,19 +33,21 @@ struct FoundationPrimaryGenresView: View {
         _query = State(initialValue: initialQuery)
     }
 
-    private var items: [FoundationItem] {
-        genres.items(query: query, localOnly: connectivity.localOnly)
-    }
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: minimumCardWidth, maximum: maximumCardWidth), spacing: 12)]
     }
 
     var body: some View {
+        let page = genres.visiblePrefix(
+            query: query, count: visibleCount, localOnly: connectivity.localOnly)
+        let retry =
+            isActive && visible && scenePhase == .active && connectivity.isConnected
+                && requestedRetry == library.primaryGenreIndexScope ? requestedRetry : nil
         Group {
             if context == .libraryRows {
                 List {
-                    status
-                    ForEach(Array(items.prefix(visibleCount)), id: \.genreIdentity) { item in
+                    status(isEmpty: page.items.isEmpty)
+                    ForEach(page.items, id: \.genreIdentity) { item in
                         FoundationGenrePresentation(
                             genre: item, library: library, player: player,
                             isActive: isActive && visible, context: .libraryRow,
@@ -52,7 +55,7 @@ struct FoundationPrimaryGenresView: View {
                         )
                         .foundationLibraryListRow()
                     }
-                    more
+                    more(hasMore: page.nextStartIndex != nil)
                 }
                 .foundationBottomChromeListClearance()
                 .listStyle(.plain)
@@ -65,10 +68,9 @@ struct FoundationPrimaryGenresView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        status
+                        status(isEmpty: page.items.isEmpty)
                         LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(Array(items.prefix(visibleCount)), id: \.genreIdentity) {
-                                item in
+                            ForEach(page.items, id: \.genreIdentity) { item in
                                 FoundationGenrePresentation(
                                     genre: item, library: library, player: player,
                                     isActive: isActive && visible, context: .card,
@@ -81,7 +83,7 @@ struct FoundationPrimaryGenresView: View {
                                 }
                             }
                         }
-                        more
+                        more(hasMore: page.nextStartIndex != nil)
                     }.padding(.horizontal).padding(.bottom)
                         .foundationBottomChromeEndPadding()
                 }
@@ -89,20 +91,23 @@ struct FoundationPrimaryGenresView: View {
             }
         }
         .onScrollPhaseChange { _, phase in
-            pageDemand.scrollPhaseChanged(
-                to: phase, footerVisible: pageDemand.footerVisible,
+            $pageDemand.requestPageOnScroll(
+                to: phase,
                 active: isActive && visible && scenePhase == .active, allowsNetwork: true,
                 isLoading: false, hasError: false)
         }
         #if os(iOS)
             .refreshable { await refreshSavedGenres() }
         #endif
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && visible && !connectivity.localOnly
-        ) { await refreshSavedGenres() }
+        .foundationGenreDemand(scope: library.primaryGenreIndexScope, active: isActive && visible)
         .onAppear { visible = true }
         .onDisappear { visible = false }
+        .task(id: retry) {
+            if let retry {
+                await genres.checkOnDemand(scope: retry, allowsNetwork: true, refresh: true)
+            }
+            if !Task.isCancelled { requestedRetry = nil }
+        }
         .onChange(of: query) { _, _ in visibleCount = 50 }
         .onChange(of: genres.publicationRevision) { _, _ in visibleCount = 50 }
         .foundationCollectionDestination(
@@ -112,18 +117,23 @@ struct FoundationPrimaryGenresView: View {
     private func refreshSavedGenres() async {
         guard isActive, visible else { return }
         visibleCount = 50
-        // Pull refresh reads the existing index. Rebuild Genres is the explicit full metadata action.
-        await genres.restoreBoundCache()
+        guard scenePhase == .active else { return }
+        await genres.checkOnDemand(
+            scope: library.primaryGenreIndexScope, allowsNetwork: connectivity.isConnected,
+            refresh: true)
     }
 
-    @ViewBuilder private var status: some View {
+    @ViewBuilder private func status(isEmpty: Bool) -> some View {
+        if genres.record != nil, genres.isBuilding {
+            ProgressView("Updating genres…")
+        } else if genres.record != nil, let error = genres.errorMessage {
+            Text(error).foregroundStyle(.secondary)
+        }
         if genres.record == nil {
             if connectivity.localOnly {
                 Text("Connect to load genres.").foregroundStyle(.secondary)
             } else if let error = genres.errorMessage {
                 Text(error).foregroundStyle(.secondary)
-                Text("Open Library Settings for genre preparation details and rebuild controls.")
-                    .font(.caption).foregroundStyle(.secondary)
             } else if !genres.isSupported {
                 Text("Genres aren’t available for this library.").foregroundStyle(.secondary)
             } else if genres.isBuilding {
@@ -136,11 +146,13 @@ struct FoundationPrimaryGenresView: View {
                 } else {
                     ProgressView("Preparing genres…")
                 }
+            } else if genres.canRetryPreparation {
+                Text("Genre preparation was interrupted.").foregroundStyle(.secondary)
             } else {
-                Text("Genres are not prepared yet. Open Library Settings to rebuild them.")
+                Text("Waiting to prepare genres.")
                     .foregroundStyle(.secondary)
             }
-        } else if items.isEmpty {
+        } else if isEmpty {
             Text(
                 !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "No genres match your search."
@@ -149,10 +161,15 @@ struct FoundationPrimaryGenresView: View {
             )
             .foregroundStyle(.secondary)
         }
+        if connectivity.isConnected, genres.canRetryPreparation {
+            Button("Try Again") { requestedRetry = library.primaryGenreIndexScope }
+                .disabled(requestedRetry != nil)
+                .accessibilityIdentifier("primary-genres-retry")
+        }
     }
 
-    @ViewBuilder private var more: some View {
-        if items.count > visibleCount {
+    @ViewBuilder private func more(hasMore: Bool) -> some View {
+        if hasMore {
             FoundationPaginationFooter(
                 demand: $pageDemand, isLoading: false,
                 isEnabled: isActive && visible && scenePhase == .active,
@@ -167,5 +184,28 @@ struct FoundationPrimaryGenresView: View {
 
     private func open(_ item: FoundationItem) {
         if let openItem { openItem(item) } else { openedGenre = item }
+    }
+}
+
+private struct FoundationGenreDemand: ViewModifier {
+    @EnvironmentObject private var genres: FoundationPrimaryGenresModel
+    @EnvironmentObject private var connectivity: FoundationConnectivity
+    @Environment(\.scenePhase) private var scenePhase
+    let scope: FoundationPrimaryGenreIndex.Scope?
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        let demand = active && scenePhase == .active && connectivity.isConnected ? scope : nil
+        content.task(id: demand) {
+            guard let demand else { return }
+            await genres.checkOnDemand(scope: demand, allowsNetwork: true)
+        }
+    }
+}
+
+extension View {
+    func foundationGenreDemand(scope: FoundationPrimaryGenreIndex.Scope?, active: Bool) -> some View
+    {
+        modifier(FoundationGenreDemand(scope: scope, active: active))
     }
 }

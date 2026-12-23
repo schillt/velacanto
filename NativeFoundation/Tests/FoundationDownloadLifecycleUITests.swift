@@ -460,7 +460,7 @@ extension FoundationDownloadsUITests {
         XCTAssertFalse(app.staticTexts["Downloaded"].exists)
     }
 
-    @objc func testDownloadedPlaylistGridDetailAndSongsUseAccessibleIconBadges() {
+    @objc func testDownloadedPlaylistGridDetailAndSongsUseAccessibleIconBadges() async {
         continueAfterFailure = false
         let app = launch(.init(largeText: true))
         XCTAssertEqual(
@@ -470,7 +470,7 @@ extension FoundationDownloadsUITests {
         openDownloads(app)
         enableCellular(app)
         waitForSavedDownload(app)
-        tapVisible(app.buttons["Playlists"], in: app)
+        tapVisible(app.buttons["downloads-category-playlist"], in: app)
         XCTAssertTrue(app.navigationBars["Playlists"].waitForExistence(timeout: 5))
         let playlist = app.buttons.matching(
             NSPredicate(format: "label BEGINSWITH %@", "Fixture Playlist")
@@ -493,9 +493,9 @@ extension FoundationDownloadsUITests {
         XCTAssertTrue(track.exists && track.isHittable)
         assertOfflineIconIsAccessible(in: app)
         capture("Accessibility-sized shared downloaded playlist song rows", in: app)
-        returnToFixtureRoot(app)
+        await returnFromDownloadedPlaylist(app)
         openDownloads(app)
-        app.buttons["Songs"].tap()
+        tapVisible(app.buttons["downloads-category-track"], in: app)
         XCTAssertTrue(app.navigationBars["Songs"].waitForExistence(timeout: 5))
         assertOfflineIconIsAccessible(in: app)
         XCTAssertFalse(app.buttons["Play All"].exists)

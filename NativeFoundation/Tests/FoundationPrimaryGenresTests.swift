@@ -629,10 +629,12 @@ final class FoundationPrimaryGenresTests: XCTestCase {
     private func library(
         recorder: PrimaryGenreRequests = PrimaryGenreRequests(),
         cache: FoundationCatalogPageCache? = nil,
-        failSecond: Bool = false, gate: PrimaryGenreGate? = nil
+        failSecond: Bool = false, gate: PrimaryGenreGate? = nil,
+        firstTags: [[Int]] = [[1, 2, 3], [1, 2]], secondTags: [[Int]] = [[1], []]
     ) throws -> FoundationJellyfinLibrary {
-        let first = try Self.body(start: 0, sets: [[1, 2, 3], [1, 2]], total: 4)
-        let second = try Self.body(start: 2, sets: [[1], []], total: 4)
+        let total = firstTags.count + secondTags.count
+        let first = try Self.body(start: 0, sets: firstTags, total: total)
+        let second = try Self.body(start: firstTags.count, sets: secondTags, total: total)
         return FoundationJellyfinLibrary(
             session: Self.session,
             load: { request in
@@ -656,6 +658,28 @@ final class FoundationPrimaryGenresTests: XCTestCase {
                 )
             }, catalogPageCache: cache
         ).scoped(to: Self.id(77))
+    }
+
+    func testVisibleGenrePrefixKeepsRowsAndFooterAlignedBeyondOneRequest() async throws {
+        let tags = (1...251).map { [$0] }
+        let library = try library(
+            firstTags: Array(tags.prefix(125)), secondTags: Array(tags.dropFirst(125)))
+        let model = FoundationPrimaryGenresModel(library: library)
+        model.start()
+        await model.buildCompletion?.value
+        let all = model.items(localOnly: false)
+        XCTAssertEqual(all.count, 251)
+        for count in [50, 200, 250, 300] {
+            let page = model.visiblePrefix(query: "", count: count, localOnly: false)
+            XCTAssertEqual(page.items, Array(all.prefix(count)))
+            XCTAssertEqual(page.nextStartIndex, count < all.count ? count : nil)
+        }
+        let query = model.visiblePrefix(query: "Genre 251", count: 50, localOnly: false)
+        XCTAssertEqual(query.items.map(\.id), [Self.id(251)])
+        XCTAssertNil(query.nextStartIndex)
+        let offline = model.visiblePrefix(query: "", count: 50, localOnly: true)
+        XCTAssertTrue(offline.items.isEmpty)
+        XCTAssertNil(offline.nextStartIndex)
     }
 
     func testExplicitProductionBuildReadsOnlyScopedSongMetadataAndPublishesPerSongUnion()
@@ -801,11 +825,190 @@ final class FoundationPrimaryGenresTests: XCTestCase {
         model.start()
         try await requireGenreCompletion(model.buildCompletion, model: model)
         XCTAssertEqual(model.record, before)
-        XCTAssertEqual(model.processedSongs, 1)
+        XCTAssertEqual(model.processedSongs, 2)
         XCTAssertEqual(
             model.errorMessage,
-            "The library changed or returned incomplete pages. Refresh primary genres to try again. The previous complete index is still in use."
+            "The library returned conflicting names for the same genre."
+                + " The previous complete index is still in use."
         )
+    }
+
+    func testGenreDemandExplainsIncompleteCensusWithoutPublishingOrLeakingMetadata() async throws {
+        func page(_ start: Int, _ total: Int, _ songs: [Int], _ names: [String]) throws -> Data {
+            let items: [[String: Any]] = songs.map { song in
+                [
+                    "Id": Self.id(song), "Type": "Audio", "Name": "Private Song",
+                    "Genres": names,
+                    "GenreItems": names.map { ["Id": Self.id(1), "Name": $0] },
+                ]
+            }
+            return try JSONSerialization.data(withJSONObject: [
+                "Items": items, "StartIndex": start, "TotalRecordCount": total,
+            ])
+        }
+        let first = try page(0, 2, [100], ["Private A"])
+        let conflict = "The library returned conflicting names for the same genre."
+        let cases: [([Data], String)] = [
+            (
+                [first, try page(1, 2, [100], ["Private A"])],
+                "The library returned the same song more than once."
+            ),
+            (
+                [first, try page(1, 3, [101], ["Private A"])],
+                "The song count changed while genres were being prepared."
+            ),
+            (
+                [first, try page(1, 2, [], [])],
+                "The library returned an incomplete page of songs."
+            ),
+            ([first, try page(1, 2, [101], ["Private B"])], conflict),
+            ([try page(0, 1, [100], ["Private A", "Private B"])], conflict),
+        ]
+        for (pages, reason) in cases {
+            let requests = PrimaryGenreRequests()
+            let source = FoundationJellyfinLibrary(session: Self.session) { request in
+                let query =
+                    URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+                    ?? []
+                guard let value = query.first(where: { $0.name == "startIndex" })?.value,
+                    let offset = Int(value), pages.indices.contains(offset)
+                else { throw FoundationLibraryError.invalidResponse }
+                await requests.append(request)
+                return (
+                    pages[offset],
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }.scoped(to: Self.id(77))
+            let model = FoundationPrimaryGenresModel(library: source)
+            await model.prepareAutomaticallyIfNeeded(allowsNetwork: true)
+            try await requireGenreCompletion(model.buildCompletion, model: model)
+            XCTAssertNil(model.record)
+            XCTAssertTrue(model.canRetryPreparation)
+            XCTAssertEqual(model.errorMessage, reason + " No partial index was saved.")
+            let count = await requests.requests.count
+            XCTAssertEqual(count, pages.count + (reason == conflict ? 1 : 0))
+            let repaired = try genreLabelLibrary(["Rock", "Rock"])
+            model.bind(repaired)
+            await model.checkOnDemand(
+                scope: repaired.primaryGenreIndexScope, allowsNetwork: true, refresh: true)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(model.record?.snapshot.songCount, 2)
+            XCTAssertFalse(model.canRetryPreparation)
+        }
+    }
+
+    func testCaseOnlyGenreNamesChooseStableSpellingAndKeepRawFreshnessEvidence() async throws {
+        for labels in [["Rock", "rock"], ["rock", "Rock"]] {
+            let model = FoundationPrimaryGenresModel(library: try genreLabelLibrary(labels))
+            model.start()
+            try await requireGenreCompletion(model.buildCompletion, model: model)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertEqual(model.record?.descriptors.map(\.title), ["Rock"])
+            XCTAssertEqual(model.record?.snapshot.songCountsByGenre[Self.id(1)], 2)
+        }
+        func digest(_ labels: [String]) throws -> Data {
+            let tags = labels.map { FoundationItemReference(id: Self.id(1), title: $0) }
+            return try FoundationPrimaryGenreMetadataPage.membershipDigest([
+                .init(id: Self.id(100), genres: tags)
+            ])
+        }
+        XCTAssertEqual(try digest(["Rock", "rock", "Rock"]), try digest(["rock", "Rock"]))
+        XCTAssertNotEqual(try digest(["Rock", "rock"]), try digest(["Rock"]))
+        XCTAssertNotEqual(try digest(["Rock", "rock"]), try digest(["Rock", "Jazz"]))
+    }
+
+    func testGenreAliasesWithinSongAndAcrossPagesUseOneScopedSummaryAndStableRefresh()
+        async throws
+    {
+        let requests = PrimaryGenreRequests()
+        func page(_ offset: Int, _ tags: [(Int, String)]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "Items": [
+                    [
+                        "Id": Self.id(100 + offset), "Type": "Audio", "Name": "Song",
+                        "Genres": tags.map { $0.1 },
+                        "GenreItems": tags.map { ["Id": Self.id($0.0), "Name": $0.1] },
+                    ]
+                ],
+                "StartIndex": offset, "TotalRecordCount": 2,
+            ])
+        }
+        let first = try page(0, [(1, "Rock"), (1, "Rock & Roll"), (2, "Musica")])
+        let second = try page(1, [(1, "Rock"), (2, "Música")])
+        let summary = try JSONSerialization.data(withJSONObject: [
+            "Items": [
+                ["Id": Self.id(2), "Type": "MusicGenre", "Name": "Música"],
+                ["Id": Self.id(3), "Type": "MusicGenre", "Name": "Album only"],
+                ["Id": Self.id(1), "Type": "MusicGenre", "Name": "Rock & Roll"],
+            ],
+            "StartIndex": 0, "TotalRecordCount": 3,
+        ])
+        let library = FoundationJellyfinLibrary(session: Self.session) { request in
+            await requests.append(request)
+            let url = request.url!
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let offset = query.first { $0.name == "startIndex" }?.value
+            let data =
+                url.path.hasSuffix("/MusicGenres") ? summary : (offset == "0" ? first : second)
+            return (
+                data,
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            )
+        }.scoped(to: Self.id(77))
+        let scope = library.primaryGenreIndexScope
+        let model = FoundationPrimaryGenresModel(library: library)
+        await model.prepareAutomaticallyIfNeeded(allowsNetwork: true)
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let record = try XCTUnwrap(model.record)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(record.snapshot.songCountsByGenre, [Self.id(1): 2, Self.id(2): 2])
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: record.descriptors.map { ($0.id, $0.title) }),
+            [Self.id(1): "Rock & Roll", Self.id(2): "Música"])
+        await model.checkOnDemand(scope: scope, allowsNetwork: false, refresh: true)
+        let offline = await requests.requests
+        XCTAssertEqual(offline.count, 3)
+        let url = try XCTUnwrap(offline.last?.url)
+        XCTAssertTrue(url.path.hasSuffix("/MusicGenres"))
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        XCTAssertEqual(query.first { $0.name == "userId" }?.value, Self.id(99))
+        XCTAssertEqual(query.first { $0.name == "parentId" }?.value, Self.id(77))
+        XCTAssertEqual(query.first { $0.name == "enableImages" }?.value, "false")
+        XCTAssertEqual(query.first { $0.name == "limit" }?.value, "4096")
+        await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        XCTAssertEqual(model.record, record)
+        XCTAssertNil(model.errorMessage)
+        let refreshed = await requests.requests
+        XCTAssertEqual(refreshed.count, 4)
+        XCTAssertTrue(refreshed.last?.url?.path.hasSuffix("/Items") == true)
+    }
+
+    func testGenreSummaryRejectsMissingDuplicateWrongKindAndIncompleteAuthority() async throws {
+        let id = Self.id(1)
+        let genre = ["Id": id, "Type": "MusicGenre", "Name": "Rock"]
+        let cases: [([[String: String]], Int)] = [
+            ([genre], 2), ([genre, genre], 2),
+            ([["Id": Self.id(2), "Type": "MusicGenre", "Name": "Rock"]], 1),
+            ([["Id": id, "Type": "MusicArtist", "Name": "Rock"]], 1),
+            ([["Id": id, "Type": "MusicGenre", "Name": ""]], 1),
+        ]
+        for (items, total) in cases {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "Items": items, "StartIndex": 0, "TotalRecordCount": total,
+            ])
+            let library = FoundationJellyfinLibrary(session: Self.session) { request in
+                (
+                    data,
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }.scoped(to: Self.id(77))
+            do {
+                _ = try await library.primaryGenreCanonicalNames(ids: [id], kind: .genre)
+                XCTFail("An unresolved ID cannot supply a genre display name")
+            } catch {}
+        }
     }
 
     func testWhitespaceOnlyGenreDisplayNameRejectsWithoutPublishingPartialCensus() async throws {
@@ -860,6 +1063,241 @@ final class FoundationPrimaryGenresTests: XCTestCase {
         XCTAssertTrue(song.genres.isEmpty, "Explicit empty fields represent an untagged song")
         let sent = await requests.requests.count
         XCTAssertEqual(sent, 1, "Accept explicit empty metadata without a retry or extra demand")
+    }
+
+    func testGenreDemandReusesCurrentRecordAndRotatesChecksAcrossPages() async throws {
+        @MainActor final class Clock {
+            var instant = ContinuousClock.now
+        }
+        let clock = Clock()
+        let model = FoundationPrimaryGenresModel(
+            library: try library(), freshnessNow: { clock.instant })
+        model.start()
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let saved = try XCTUnwrap(model.record)
+        let requests = PrimaryGenreRequests()
+        let changed = try library(recorder: requests, secondTags: [[9], []])
+        model.bind(changed)
+        let scope = changed.primaryGenreIndexScope
+
+        await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        XCTAssertEqual(model.record, saved, "An unchanged sample must not replace the census")
+        clock.instant = clock.instant.advanced(by: .seconds(299))
+        await model.checkOnDemand(scope: scope, allowsNetwork: true)
+        let afterReentry = await requests.requests.count
+        XCTAssertEqual(afterReentry, 1, "Rapid reentry must reuse the check")
+        clock.instant = clock.instant.advanced(by: .seconds(1))
+        await model.checkOnDemand(scope: scope, allowsNetwork: true)
+
+        let offsets = await requests.requests.map { request in
+            URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "startIndex" })?.value
+        }
+        XCTAssertEqual(offsets, ["0", "2", "0", "2"])
+        XCTAssertNotEqual(model.record?.snapshot.censusID, saved.snapshot.censusID)
+        XCTAssertEqual(model.record?.snapshot.primaryBySongID[Self.id(102)], [Self.id(9)])
+    }
+
+    func testGenreDemandDetectsChangedThirdTagWhenPreviousPrimaryChoicesMatch() async throws {
+        let model = FoundationPrimaryGenresModel(
+            library: try library(firstTags: [[1, 2, 3], [1, 2]]))
+        model.start()
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let old = try XCTUnwrap(model.record)
+        let changed = try library(firstTags: [[1, 2], [1, 2]])
+        XCTAssertEqual(
+            old.snapshot.primaryBySongID[Self.id(100)],
+            old.snapshot.primaryGenreIDs(for: [Self.id(1), Self.id(2)]))
+        model.bind(changed)
+        await model.checkOnDemand(
+            scope: changed.primaryGenreIndexScope, allowsNetwork: true, refresh: true)
+        let updated = try XCTUnwrap(model.record)
+        XCTAssertEqual(updated.snapshot.songCount, old.snapshot.songCount)
+        XCTAssertNotEqual(updated.snapshot.censusID, old.snapshot.censusID)
+        XCTAssertEqual(updated.snapshot.primaryBySongID, old.snapshot.primaryBySongID)
+        XCTAssertEqual(old.snapshot.songCountsByGenre[Self.id(3)], 1)
+        XCTAssertNil(updated.snapshot.songCountsByGenre[Self.id(3)])
+    }
+
+    func testGenreDemandLegacyRecordUpgradesOnceAndMalformedCursorRetainsPreviousIndex()
+        async throws
+    {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = FoundationCatalogPageCache(scope: "legacy-genre-demand", root: root)
+        let requests = PrimaryGenreRequests()
+        let library = try library(recorder: requests, cache: cache)
+        let original = FoundationPrimaryGenresModel(library: library, appVersion: "one")
+        original.start()
+        try await requireGenreCompletion(original.buildCompletion, model: original)
+        let saved = try XCTUnwrap(original.record)
+        let legacy = FoundationPrimaryGenreRecord(
+            snapshot: saved.snapshot, descriptors: saved.descriptors,
+            builtWithAppVersion: saved.builtWithAppVersion,
+            contentMetadataVersion: saved.contentMetadataVersion,
+            contentIndex: saved.contentIndex)
+        try await cache.writePrimaryGenres(
+            legacy,
+            key: library.catalogCacheKey("primary-genres-v\(saved.snapshot.scope.policyVersion)"),
+            permit: .init())
+        let reopened = FoundationPrimaryGenresModel(library: library, appVersion: "one")
+        await reopened.prepareAutomaticallyIfNeeded(allowsNetwork: true)
+        XCTAssertEqual(reopened.record, legacy)
+        let before = await requests.requests.count
+        await reopened.checkOnDemand(scope: library.primaryGenreIndexScope, allowsNetwork: true)
+        let upgraded = try XCTUnwrap(reopened.record)
+        XCTAssertNotNil(upgraded.membershipDigests)
+        XCTAssertNotEqual(upgraded.snapshot.censusID, legacy.snapshot.censusID)
+        await reopened.checkOnDemand(scope: library.primaryGenreIndexScope, allowsNetwork: true)
+        let after = await requests.requests.count
+        XCTAssertEqual(after - before, 2)
+
+        let wrong = try Self.body(start: 1, sets: [[7]], total: 2)
+        let invalid = FoundationJellyfinLibrary(session: Self.session) { request in
+            (
+                wrong,
+                HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            )
+        }.scoped(to: Self.id(77))
+        reopened.bind(invalid)
+        await reopened.checkOnDemand(
+            scope: invalid.primaryGenreIndexScope, allowsNetwork: true, refresh: true)
+        XCTAssertEqual(
+            reopened.errorMessage,
+            "The library returned an incomplete page of songs."
+                + " The previous complete index is still in use."
+        )
+        XCTAssertEqual(reopened.record, upgraded)
+    }
+
+    func testGenreDemandRebuildsSameVersionChangedTotalFromReceivedFirstPage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = FoundationCatalogPageCache(scope: "genre-demand-total", root: root)
+        let model = FoundationPrimaryGenresModel(
+            library: try library(cache: cache), appVersion: "same")
+        model.start()
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let original = try XCTUnwrap(model.record)
+        let requests = PrimaryGenreRequests()
+        let changed = try library(recorder: requests, cache: cache, secondTags: [[1], [], [7]])
+        let reopened = FoundationPrimaryGenresModel(library: changed, appVersion: "same")
+        await reopened.checkOnDemand(scope: changed.primaryGenreIndexScope, allowsNetwork: true)
+        let count = await requests.requests.count
+        XCTAssertEqual(count, 2, "The first response serves as page zero of the census")
+        XCTAssertEqual(reopened.record?.snapshot.songCount, 5)
+        XCTAssertEqual(reopened.record?.builtWithAppVersion, original.builtWithAppVersion)
+        XCTAssertNotEqual(reopened.record?.snapshot.censusID, original.snapshot.censusID)
+        let restored = FoundationPrimaryGenresModel(library: changed, appVersion: "same")
+        await restored.configure(changed)
+        XCTAssertEqual(restored.record, reopened.record)
+    }
+
+    func testGenreDemandCoalescesWindowsAndRetainsSavedIndexOnFailure() async throws {
+        let model = FoundationPrimaryGenresModel(library: try library())
+        model.start()
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let previous = try XCTUnwrap(model.record)
+        let requests = PrimaryGenreRequests()
+        let gate = PrimaryGenreGate()
+        let broken = try library(
+            recorder: requests, failSecond: true, gate: gate, secondTags: [[1], [], [7]])
+        model.bind(broken)
+        let scope = broken.primaryGenreIndexScope
+        let one = Task {
+            await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        }
+        guard await gate.started() else {
+            model.cancel()
+            await gate.release()
+            XCTFail("First freshness request did not reach the synthetic transport")
+            return
+        }
+        let two = Task {
+            await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while model.genreDemandCountForTesting < 2 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.genreDemandCountForTesting, 2)
+        one.cancel()
+        XCTAssertEqual(model.record, previous)
+        await gate.release()
+        try await requireGenreCompletion(one, model: model)
+        try await requireGenreCompletion(two, model: model)
+        XCTAssertEqual(model.record, previous)
+        XCTAssertNotNil(model.errorMessage)
+        await model.checkOnDemand(scope: scope, allowsNetwork: true)
+        let count = await requests.requests.count
+        XCTAssertEqual(count, 2, "Both windows share the probe and its failing second page")
+    }
+
+    func testGenreDemandOfflineAndLibrarySwitchRejectLateProbe() async throws {
+        let model = FoundationPrimaryGenresModel(library: try library())
+        model.start()
+        try await requireGenreCompletion(model.buildCompletion, model: model)
+        let original = model.record
+        let gate = PrimaryGenreGate()
+        let requests = PrimaryGenreRequests()
+        let held = try library(recorder: requests, gate: gate, secondTags: [[1], [], [7]])
+        model.bind(held)
+        let scope = held.primaryGenreIndexScope
+        await model.checkOnDemand(scope: scope, allowsNetwork: false, refresh: true)
+        let offlineReads = await requests.requests.count
+        XCTAssertEqual(offlineReads, 0)
+        let one = Task {
+            await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        }
+        guard await gate.started() else {
+            model.cancel()
+            await gate.release()
+            XCTFail("Expected an in-flight freshness request")
+            return
+        }
+        model.suspendForOffline()
+        XCTAssertEqual(model.record, original)
+        let other = held.scoped(to: Self.id(78))
+        model.bind(other)
+        await gate.release()
+        try await requireGenreCompletion(one, model: model)
+        await model.checkOnDemand(scope: scope, allowsNetwork: true, refresh: true)
+        let reads = await requests.requests.count
+        XCTAssertEqual(reads, 1, "A departing request cannot fetch the new library or publish")
+        XCTAssertNil(model.record)
+        await model.checkOnDemand(scope: other.primaryGenreIndexScope, allowsNetwork: true)
+        XCTAssertEqual(model.record?.snapshot.scope, other.primaryGenreIndexScope)
+        XCTAssertEqual(model.record?.snapshot.songCount, 5)
+    }
+
+    func testGenreDemandRecoversMissingIndexAndHonorsCancellation() async throws {
+        let requests = PrimaryGenreRequests()
+        let gate = PrimaryGenreGate()
+        let held = try library(recorder: requests, gate: gate)
+        let model = FoundationPrimaryGenresModel(library: held)
+        let scope = held.primaryGenreIndexScope
+        await model.checkOnDemand(scope: scope, allowsNetwork: false)
+        let consumer = Task { await model.checkOnDemand(scope: scope, allowsNetwork: true) }
+        guard await gate.started() else {
+            model.cancel()
+            await gate.release()
+            XCTFail("Expected a foreground demand for the missing index")
+            return
+        }
+        consumer.cancel()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while model.isBuilding && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(model.isBuilding)
+        await gate.release()
+        try await requireGenreCompletion(consumer, model: model)
+        XCTAssertNil(model.record)
+        await model.checkOnDemand(scope: scope, allowsNetwork: true)
+        XCTAssertEqual(model.record?.snapshot.songCount, 4)
+        let reads = await requests.requests.count
+        XCTAssertEqual(reads, 3, "One cancelled page, followed by one complete two-page census")
     }
 
     func testAutomaticPreparationWaitsForOnlineAndPersistsOneSuccessfulAppVersion() async throws {
@@ -917,7 +1355,7 @@ final class FoundationPrimaryGenresTests: XCTestCase {
         XCTAssertNotEqual(updated.record?.snapshot.censusID, previous.snapshot.censusID)
     }
 
-    func testFailedAutomaticBuildDoesNotMarkVersionOrLoopAndManualRebuildCanRecover() async throws {
+    func testFailedAutomaticBuildDoesNotMarkVersionOrLoopAndVisibleRetryCanRecover() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let cache = FoundationCatalogPageCache(scope: "automatic-failure", root: root)
@@ -940,10 +1378,12 @@ final class FoundationPrimaryGenresTests: XCTestCase {
         XCTAssertEqual(
             repeatedReads, failedReads,
             "Foreground/appearance changes cannot endlessly retry failure")
+        XCTAssertTrue(updated.canRetryPreparation)
         updated.bind(good)
-        updated.start()
-        await updated.buildCompletion?.value
+        await updated.checkOnDemand(
+            scope: good.primaryGenreIndexScope, allowsNetwork: true, refresh: true)
         XCTAssertEqual(updated.record?.builtWithAppVersion, "0.6.0(247)")
+        XCTAssertFalse(updated.canRetryPreparation)
     }
 
     func testOfflineSuspensionRejectsLateAutomaticResultAndResumesAfterOnlineReturn() async throws {
@@ -987,6 +1427,14 @@ final class FoundationPrimaryGenresTests: XCTestCase {
             model.record, "Complete in-memory data remains useful after a cache write failure")
         XCTAssertNil(model.record?.builtWithAppVersion)
         XCTAssertNotNil(model.errorMessage)
+        XCTAssertTrue(model.canRetryPreparation)
+        let writable = FoundationCatalogPageCache(scope: "automatic-write-failure", root: root)
+        let recoveredLibrary = try self.library(cache: writable)
+        model.bind(recoveredLibrary)
+        await model.checkOnDemand(
+            scope: recoveredLibrary.primaryGenreIndexScope, allowsNetwork: true, refresh: true)
+        XCTAssertEqual(model.record?.builtWithAppVersion, "0.6.0(247)")
+        XCTAssertFalse(model.canRetryPreparation)
     }
 
     func testCompletedCacheRestoresWithoutNetworkAndFailedRefreshKeepsPreviousResult() async throws

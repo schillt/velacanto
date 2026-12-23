@@ -33,11 +33,45 @@ final class FoundationComposedCatalogModel {
     struct SourceSection: Identifiable, Equatable {
         let id: FoundationCatalogSource
         var state: FoundationCatalogComposition.State
-        var rows: [Row]
+        private(set) var rows: [Row]
+        private var remoteOffsets: [FoundationCatalogItemKey: Int]
         var hasMore: Bool
         var limitReached: Bool
         var failed: Bool = false
         fileprivate let localRevision: UInt?
+
+        fileprivate init(
+            id: FoundationCatalogSource, state: FoundationCatalogComposition.State,
+            rows: [Row], hasMore: Bool, limitReached: Bool, failed: Bool = false,
+            localRevision: UInt?
+        ) {
+            self.id = id
+            self.state = state
+            self.rows = rows
+            self.hasMore = hasMore
+            self.limitReached = limitReached
+            self.failed = failed
+            self.localRevision = localRevision
+            // Keep first-match semantics and share this bounded index across
+            // loading/status copies. Local detail reads never use this lookup.
+            remoteOffsets =
+                id.kind == .jellyfin
+                ? Dictionary(
+                    rows.indices.lazy.map { (rows[$0].id, $0) },
+                    uniquingKeysWith: { first, _ in first })
+                : [:]
+        }
+
+        fileprivate mutating func clearRows() {
+            rows = []
+            remoteOffsets = [:]
+        }
+
+        func remoteRow(for key: FoundationCatalogItemKey) -> Row? {
+            guard let offset = remoteOffsets[key] else { return nil }
+            return rows[offset]
+        }
+
         var title: String { id.kind == .local ? "Local Files" : "Jellyfin" }
     }
     /// Deliberately excludes paths, bookmark bytes, URLs and provider identifiers.
@@ -78,6 +112,7 @@ final class FoundationComposedCatalogModel {
     private var detailFailureRevision: UInt?
     @ObservationIgnored private var remoteBinding: FoundationCatalogFetchBinding?
     @ObservationIgnored private var initialSearchSeed: FoundationCatalogSearchSeed?
+    @ObservationIgnored private weak var nativeSongs: FoundationBrowseModel?
     @ObservationIgnored private var localBinding: FoundationCatalogFetchBinding?
     @ObservationIgnored private var localBindingSource: FoundationCatalogSource?
     @ObservationIgnored private var remoteTask: Task<Void, Never>?
@@ -96,6 +131,7 @@ final class FoundationComposedCatalogModel {
         localLibrary: FoundationLocalLibraryModel,
         actions: FoundationLibraryActions? = nil,
         initialSearchSeed: FoundationCatalogSearchSeed? = nil,
+        nativeSongs: FoundationBrowseModel? = nil,
         allowsNetwork: @escaping @MainActor () -> Bool = { true },
         offlineJellyfinItems: @escaping @MainActor () -> [FoundationItem] = { [] },
         offlineReadyTracks: @escaping @MainActor () -> [FoundationItem] = { [] },
@@ -110,6 +146,7 @@ final class FoundationComposedCatalogModel {
         self.localLibrary = localLibrary
         self.actions = actions
         self.initialSearchSeed = initialSearchSeed
+        self.nativeSongs = nativeSongs
         self.allowsNetwork = allowsNetwork
         self.offlineJellyfinItems = offlineJellyfinItems
         self.offlineReadyTracks = offlineReadyTracks
@@ -190,8 +227,7 @@ final class FoundationComposedCatalogModel {
             let source = try? FoundationCatalogSource.jellyfin(
                 scope: jellyfin.catalogAccountIdentity),
             key.source == source, source.capabilities(for: key.kind).contains(capability),
-            let row = sections.first(where: { $0.id == source })?.rows.first(where: { $0.id == key }
-            ),
+            let row = sections.first(where: { $0.id == source })?.remoteRow(for: key),
             (try? row.item.catalogKey()) == key
         else { return nil }
         return row.item
@@ -251,7 +287,10 @@ final class FoundationComposedCatalogModel {
                 query: context.query, jellyfin: jellyfin, local: nil, localID: nil,
                 searchSeed: allowsNetwork() ? seed : nil,
                 refreshSearchRelations: refreshSearchRelations)
-            _ = startLoad(.jellyfin)
+            let retained =
+                context.query == .songs && filter == .all && allowsNetwork()
+                ? nativeSongs?.retainedSongsPage(metadataScope: jellyfin.metadataScopeID) : nil
+            _ = startLoad(.jellyfin, retainedSongs: retained)
         }
         synchronizeLocalRevision()
     }
@@ -269,6 +308,8 @@ final class FoundationComposedCatalogModel {
     func refresh() async {
         guard active, isCurrent(context) else { return }
         invalidate()
+        // A requested refresh must not resurrect the native index's older prefix.
+        nativeSongs = nil
         refreshSearchRelations = isSearchContext && allowsNetwork()
         activate()
         let remote = remoteTask
@@ -423,7 +464,9 @@ final class FoundationComposedCatalogModel {
     /// Preserve complete provider pages: existing Jellyfin Songs pages contain up
     /// to 100 items; search/local pages contain up to 50. Total bounds come from
     /// FoundationCatalogComposition, not a second UI limit or a clipped prefix.
-    private func startLoad(_ kind: FoundationCatalogSource.Kind) -> Task<Void, Never>? {
+    private func startLoad(
+        _ kind: FoundationCatalogSource.Kind, retainedSongs: FoundationPage? = nil
+    ) -> Task<Void, Never>? {
         guard active, isCurrent(context) else { return nil }
         if kind == .jellyfin, !allowsNetwork() {
             if let remoteTask { return remoteTask }
@@ -469,7 +512,7 @@ final class FoundationComposedCatalogModel {
         let task = Task { [weak self] in
             do {
                 if kind == .jellyfin {
-                    try await binding.loadJellyfin()
+                    try await binding.loadJellyfin(retainedSongs: retainedSongs)
                 } else {
                     try await binding.loadLocal()
                 }
@@ -546,7 +589,7 @@ final class FoundationComposedCatalogModel {
                 localRevision: nil)
         section.state = .loading
         section.failed = false
-        section.rows = []
+        section.clearRows()
         replace(section)
         let task = Task { [weak self] in
             do {
@@ -631,7 +674,7 @@ final class FoundationComposedCatalogModel {
         section.state = .failed
         section.failed = true
         if source.kind == .local {
-            section.rows = []
+            section.clearRows()
             if selectedDetail?.id.source == source { selectedDetail = nil }
         }
         replace(section)

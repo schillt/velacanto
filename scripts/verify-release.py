@@ -40,7 +40,7 @@ assert len(release_settings) == 1, "Expected one Release configuration"
 settings = release_settings[0]
 expected_version = os.environ.get("VELACANTO_MARKETING_VERSION", settings["MARKETING_VERSION"])
 expected_build = os.environ.get("VELACANTO_BUILD_NUMBER", settings["CURRENT_PROJECT_VERSION"])
-assert expected_version in ("0.6.0", "0.7.0"), "Unexpected marketing version"
+assert expected_version in ("0.6.0", "0.7.0", "0.8.0"), "Unexpected marketing version"
 assert isinstance(expected_build, str) and expected_build.isascii() and expected_build.isdigit(), "Invalid build number"
 assert info["CFBundleShortVersionString"] == expected_version
 assert info["CFBundleVersion"] == expected_build
@@ -119,11 +119,33 @@ markers = (
     b"Original-preferred HLS copies",
     b"foundation-journal.log", b"-foundationTesting", b"seek.request direction=",
     b"seek.complete direction=", b"FoundationSystemMediaControlsTests",
-    b"-foundationDownloadsUITesting", b"DownloadUITestFixtures", b"FoundationDownloadUIFixture",
+    b"FoundationLoadTiming",
+    b"FoundationComposedSongsUITestRoot", b"FoundationComposedSongsUIFixture",
+    b"FoundationComposedSongsUICatalog", b"-fixtureComposedCatalog", b"fixture-composed-counts",
+    b"-foundationUnitHost", b"-foundationDownloadsUITesting", b"DownloadUITestFixtures", b"FoundationDownloadUIFixture",
     b"FoundationAccountUITestHarness", b"synthetic-not-a-password",
     b"-foundationRootLyricsRetirement", b"FoundationIsolatedLyricsRetirement",
+    b"-foundationLocalCatalogProof", b"FoundationIsolatedLocalCatalogScene",
+    b"VelaCantoLocalCatalogProof", b"FOUNDATION_LOCAL_CATALOG_FOLDER",
+    b"-foundationHomeComposition", b"FoundationHomeCompositionFixture",
+    b"home-composition-inspect", b"formatterCreationCount",
+    b"-foundationHomePerformance", b"FoundationIsolatedHomePerformanceScene",
+    b"FoundationHomePerformanceCatalog", b"home-performance-phase", b"VelaCanto-HomePerformance-",
+    b"attachIsolatedHomePlaybackObservers", b"detachIsolatedHomePlaybackObservers",
+    b"-diagnosticSystemVolumeManualArm", b"FoundationSystemVolumeCheckControl",
+    b"diagnostic-start-volume-check", b"Start volume check",
+    b"-diagnosticSystemVolume", b"FoundationSystemVolumeDiagnostics",
+    b"FoundationSystemVolumeCapture", b"volumeDiagnostic ",
+    b"-fixtureRetainedPlaylistSearch", b"fixture-release-playlist-refresh",
+    b"-fixtureRetryLyrics", b"fixture-lyrics-attempts",
+    b"-fixtureScrollLyrics",
+    b"-fixtureHoldLyrics", b"FoundationHeldLyricsFixtureControl", b"fixture-release-held-lyrics",
     b"Complete delayed authentication",
     b"-diagnosticCarPlaySearch", b"-diagnosticCarPlayNativeSearch",
+    b"Saved duration mismatch (", b"Saved duration unavailable (",
+    b"The library duration differs and the MP3 frame count",
+    b"The library duration differs and the audio packets",
+    b"isolatedOriginalCommit", b"LocalOriginalConfirmation",
     b"-diagnosticNativeDownload", b"download.native stage=", b"FoundationNativeDownloadErrorFields",
     b"FoundationCarPlayInputDiagnostic", b"CarPlaySearchDiagnostics",
     b"-diagnosticHomeRebound", b"HomeReboundDiagnostics", b"FoundationHomeReboundDiagnostic",

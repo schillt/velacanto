@@ -22,7 +22,6 @@ struct FoundationSettingsView: View {
     var signInAgain: (() -> Void)? = nil
     var pinSync: FoundationPinSync? = nil
     var primaryGenres: FoundationPrimaryGenresModel? = nil
-    var refreshLibrary: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var preferences: FoundationPlaybackPreferences
     @EnvironmentObject private var connectivity: FoundationConnectivity
@@ -217,8 +216,7 @@ struct FoundationSettingsView: View {
     private var librarySection: some View {
         Section("Library") {
             NavigationLink {
-                FoundationLibrarySettingsView(
-                    primaryGenres: primaryGenres, refreshLibrary: refreshLibrary)
+                FoundationLibrarySettingsView(primaryGenres: primaryGenres)
             } label: {
                 Label("Library Settings", systemImage: "books.vertical")
             }
@@ -255,26 +253,11 @@ struct FoundationSettingsView: View {
 
 }
 
-/// The account owns committed scope; this destination owns only an uncommitted draft.
 private struct FoundationLibrarySettingsView: View {
     let primaryGenres: FoundationPrimaryGenresModel?
-    let refreshLibrary: (() -> Void)?
-    @EnvironmentObject private var connectivity: FoundationConnectivity
-    @State private var requestedRefresh = false
 
     var body: some View {
         Form {
-            Section {
-                Button("Refresh Library", systemImage: "arrow.clockwise") {
-                    refreshLibrary?()
-                    requestedRefresh = true
-                }
-                .disabled(connectivity.localOnly || refreshLibrary == nil)
-                .accessibilityIdentifier("settings-refresh-library")
-                if requestedRefresh {
-                    Text("Your library will refresh as you browse.").foregroundStyle(.secondary)
-                }
-            }
             if let primaryGenres {
                 FoundationGenreSettingsSection(genres: primaryGenres)
             } else {
@@ -296,9 +279,6 @@ private struct FoundationGenreSettingsSection: View {
 
     var body: some View {
         Section("Genres") {
-            Button("Rebuild Genres", systemImage: "arrow.clockwise") { genres.start() }
-                .disabled(connectivity.localOnly || !genres.isSupported || genres.isBuilding)
-                .accessibilityIdentifier("settings-rebuild-genres")
             if genres.isBuilding {
                 ProgressView(
                     "Preparing genres…", value: Double(genres.processedSongs),
@@ -311,7 +291,11 @@ private struct FoundationGenreSettingsSection: View {
                 LabeledContent(
                     "Last Updated",
                     value:
-                        record.snapshot.completedAt.formatted(date: .abbreviated, time: .shortened))
+                        record.snapshot.completedAt.formatted(date: .abbreviated, time: .shortened)
+                )
+                .accessibilityIdentifier("settings-genres-last-updated")
+            } else if genres.canRetryPreparation, !connectivity.localOnly {
+                Text("Open Genres to try again.").foregroundStyle(.secondary)
             } else {
                 Text(
                     connectivity.localOnly
@@ -866,8 +850,7 @@ private struct FoundationLicensesView: View {
                         library: library, librarySelection: model.librarySelection,
                         signInAgain: { model.settingsShowsSignIn = true },
                         pinSync: model.actions?.pinSync,
-                        primaryGenres: model.primaryGenres,
-                        refreshLibrary: { model.actions?.requestLibraryRefresh() }
+                        primaryGenres: model.primaryGenres
                     )
                     .environmentObject(model.playbackPreferences)
                     .environmentObject(downloads)

@@ -30,6 +30,7 @@ extension FoundationDownloadsUITests {
         let empty = app.staticTexts["No results found."]
         XCTAssertTrue(empty.waitForExistence(timeout: 10))
         XCTAssertEqual(field.value as? String, "NoSuchLiveMatch")
+        XCTAssertFalse(app.buttons["Search Local Files"].exists)
         XCTAssertFalse(result.exists, "An obsolete typed query must not retain visible rows")
         XCTAssertTrue(keyboard.exists)
         capture("Rapid typed query replacement rejects obsolete results without Enter", in: app)
@@ -637,21 +638,22 @@ extension FoundationDownloadsUITests {
             XCTAssertTrue((missing.value as? String ?? "").contains("unavailable offline"))
             XCTAssertTrue(app.buttons["Play"].isEnabled)
             capture("Cold offline partial " + mode + " discovers " + category, in: app)
-            app.navigationBars.buttons.firstMatch.tap()
-            if category == "artists" { app.navigationBars.buttons.firstMatch.tap() }
-            app.navigationBars.buttons.firstMatch.tap()
+            tapNativeChrome(app.buttons["BackButton"].firstMatch, in: app)
+            if category == "artists" {
+                tapNativeChrome(app.buttons["BackButton"].firstMatch, in: app)
+            }
+            tapNativeChrome(app.buttons["BackButton"].firstMatch, in: app)
         }
         selectTab("Home", in: app)
         XCTAssertTrue(
-            app.descendants(matching: .any)["offline-notice"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["offline-retry"].waitForExistence(timeout: 5))
+            app.descendants(matching: .any)["browsing-offline-status"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["offline-retry"].exists)
         selectTab("Search", in: app)
         let search = app.textFields["Search music"]
         XCTAssertTrue(search.waitForExistence(timeout: 5) && search.isEnabled)
         search.tap()
         search.typeText("Fixture")
-        // The keyboard obscures lower native result sections; dismiss through normal scrolling.
-        scrollContent(in: app)
+        tapNativeChrome(app.buttons["Dismiss search keyboard"], in: app)
         XCTAssertTrue(
             app.staticTexts["Searching downloaded music and saved collections."].waitForExistence(
                 timeout: 5))
@@ -668,7 +670,7 @@ extension FoundationDownloadsUITests {
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Fixture Missing Tone"))
                 .firstMatch.exists)
         capture("Offline local search includes playable track and related collections", in: app)
-        app.buttons["offline-status-retry"].tap()
+        app.switches["Simulate unavailable network"].switches.firstMatch.tap()
         XCTAssertTrue(app.switches["Simulate unavailable network"].waitForExistence(timeout: 5))
         let online = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value == %@", "0"),
@@ -684,6 +686,6 @@ extension FoundationDownloadsUITests {
         }
         XCTAssertTrue(onlineMissing.waitForExistence(timeout: 5))
         XCTAssertTrue(onlineMissing.isEnabled)
-        capture("Explicit Retry restores online search without losing navigation", in: app)
+        capture("Fixture network returns to online search", in: app)
     }
 }

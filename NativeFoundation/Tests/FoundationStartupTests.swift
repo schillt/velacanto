@@ -402,7 +402,9 @@ final class FoundationStartupTests: XCTestCase {
             XCTAssertFalse(model.cachesReady)
             #if os(iOS) && targetEnvironment(simulator)
                 if Bundle.main.bundleIdentifier == "com.chameleonenterprise.velacanto.uitesting" {
-                    guard FoundationDownloadsTestHarness.enabled else {
+                    guard FoundationDownloadsTestHarness.enabled,
+                        ProcessInfo.processInfo.arguments.contains("-foundationUnitHost")
+                    else {
                         XCTFail(
                             "UITesting runtime qualification requires its validated fixture context"
                         )

@@ -457,8 +457,8 @@ struct FoundationPlaylistEditor: View {
             }
             .onScrollPhaseChange { _, phase in
                 let model = activeAddModel
-                addPageDemand.scrollPhaseChanged(
-                    to: phase, footerVisible: addPageDemand.footerVisible,
+                $addPageDemand.requestPageOnScroll(
+                    to: phase,
                     active: addContinuationActive, allowsNetwork: !connectivity.localOnly,
                     isLoading: model.isLoading, hasError: model.errorMessage != nil)
             }
@@ -1520,7 +1520,9 @@ struct FoundationPlaylistSongPicker: View {
                             "\(selectedIDs.contains(song.id) ? "Deselect" : "Select") \(song.title), \(song.subtitle)"
                         )
                 }
-                if songs.isLoading { ProgressView("Loading songs…") }
+                if songs.isLoading, !songs.hasMorePages {
+                    ProgressView("Loading songs…")
+                }
                 if songs.loaded, songs.items.isEmpty {
                     ContentUnavailableView.search(text: searchTerm)
                 }
@@ -1542,12 +1544,15 @@ struct FoundationPlaylistSongPicker: View {
                             ifActive: { scenePhase == .active && !operation.isPending },
                             allowsNetwork: { !connectivity.localOnly }, using: loadSongs)
                     }
+                    #if os(macOS)
+                        .frame(minHeight: 56)
+                    #endif
                     .id(songs.catalogIdentityContext)
                 }
             }
             .onScrollPhaseChange { _, phase in
-                pageDemand.scrollPhaseChanged(
-                    to: phase, footerVisible: pageDemand.footerVisible,
+                $pageDemand.requestPageOnScroll(
+                    to: phase,
                     active: scenePhase == .active && !operation.isPending,
                     allowsNetwork: !connectivity.localOnly,
                     isLoading: songs.isLoading, hasError: songs.errorMessage != nil)
@@ -1712,7 +1717,9 @@ struct FoundationPlaylistPicker: View {
                         description: Text(
                             "Create a playlist or continue scrolling to find another destination."))
                 }
-                if playlists.isLoading { ProgressView("Loading playlists…") }
+                if playlists.isLoading, !playlists.hasMorePages {
+                    ProgressView("Loading playlists…")
+                }
                 if let error = playlists.errorMessage {
                     Text(error).foregroundStyle(.secondary)
                     Button("Retry") {
@@ -1735,12 +1742,15 @@ struct FoundationPlaylistPicker: View {
                                     && !operation.succeeded
                             }, allowsNetwork: { !connectivity.localOnly }, using: library.playlists)
                     }
+                    #if os(macOS)
+                        .frame(minHeight: 56)
+                    #endif
                     .id(playlists.catalogIdentityContext)
                 }
             }
             .onScrollPhaseChange { _, phase in
-                pageDemand.scrollPhaseChanged(
-                    to: phase, footerVisible: pageDemand.footerVisible,
+                $pageDemand.requestPageOnScroll(
+                    to: phase,
                     active: scenePhase == .active && !operation.isPending && !operation.succeeded,
                     allowsNetwork: !connectivity.localOnly,
                     isLoading: playlists.isLoading, hasError: playlists.errorMessage != nil)

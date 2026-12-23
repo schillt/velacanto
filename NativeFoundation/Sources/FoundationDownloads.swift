@@ -1,7 +1,12 @@
 import Combine
+import Darwin
 import Foundation
 import ImageIO
 import Network
+
+#if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+    import UIKit
+#endif
 
 nonisolated enum FoundationDownloadState: String, Sendable {
     case queued, expanding, waitingForWiFi, downloading, ready, cancelled, failed
@@ -17,6 +22,8 @@ struct FoundationDownloadOwner: Identifiable {
     let id: String
     // In-memory identity rejects results from removed owners or newer explicit reacquisition.
     var reconciliationIdentity = UUID()
+    // Never persisted or copied into a replacement owner.
+    var lastOriginalFailure: FoundationDownloadError? = nil
     var item: FoundationItem
     var tracks: [FoundationItem]
     var state: FoundationDownloadState
@@ -38,7 +45,14 @@ struct FoundationDownloadOwner: Identifiable {
             case .partial: "Partially On Device"
             case .unavailable: "No tracks On Device"
             }
-        case .cancelled: "Cancelled — downloaded tracks are retained"
+        case .cancelled:
+            if item.kind == .track && systemManaged && requestedQuality == .original
+                && FoundationDownloadOptions.supportsManagedOriginal
+            {
+                "Paused. Keep VelaCanto open and choose Retry Download from the song menu."
+            } else {
+                "Cancelled — downloaded tracks are retained"
+            }
         case .failed: "Download incomplete — retry when ready"
         }
     }
@@ -79,10 +93,464 @@ final class FoundationDownloads: ObservableObject {
         @Sendable ([String: FoundationDownloadManifest.File], URL) async throws
         -> [String: FoundationDownloadManifest.File]
 
-    @Published private(set) var owners: [FoundationDownloadOwner] = []
+    struct OptionsRequest: Identifiable {
+        enum Action {
+            case download, downloadAgain, existingOriginalAgain, preferencesOnly, retryOriginal
+        }
+        let id = UUID()
+        let item: FoundationItem
+        let initial: FoundationDownloadOptions
+        let action: Action
+        let ownerIdentity: UUID?
+        var issue: FoundationDownloadError? = nil
+        var previousOriginalFailure: FoundationDownloadError? = nil
+        var canAssessSong: Bool {
+            initial.requestsManagedOriginal && item.kind == .track && action != .preferencesOnly
+        }
+
+        var hasOneTimeAlternatives: Bool {
+            initial.requestsManagedOriginal && !requiresNewRequest
+        }
+
+        var requiresNewRequest: Bool {
+            // Generic Save always changes preferences only for a retained owner.
+            action == .preferencesOnly || action == .existingOriginalAgain
+                || action == .retryOriginal
+        }
+    }
+
+    // Explicit single-song Download, new Download Again and qualified Retry only.
+    // They are foreground-only and never restored from the manifest.
+    struct PendingOriginal: Identifiable {
+        let request: OptionsRequest
+        let revision: UInt
+        let epoch: UInt
+        var id: UUID { request.id }
+    }
+
+    @Published private(set) var pendingOriginals: [PendingOriginal] = []
+    @Published private var originalAdmissionSuspended = false
+    @Published private var interruptedOriginalIdentity: UUID?
+    private var originalCheck: Task<Void, Never>?
+    private var checkingOriginalID: UUID?
+    private let downloadOptionsRevision: @MainActor () -> UInt
+    #if DEBUG
+        // The isolated observer exercises the commit boundary without a permit,
+        // a delivery, a media request or access to a real transfer owner.
+        var isolatedOriginalCommit: ((OriginalAssessment) -> Bool)?
+    #endif
+
+    private var automaticOriginalAvailable: Bool {
+        guard !originalAdmissionSuspended else { return false }
+        #if DEBUG
+            if originalRoot != nil, nativeTransfer != nil, isolatedOriginalCommit != nil {
+                return true
+            }
+        #endif
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+            return isManagedOriginalApp && UIApplication.shared.applicationState == .active
+        #else
+            return false
+        #endif
+    }
+
+    private func matchesOriginalPreference(_ pending: PendingOriginal) -> Bool {
+        // The quality reader refreshes both values. The revision catches a change
+        // away from this pair and back while a metadata check was suspended.
+        requestedQuality() == .original && systemManagedDownloads()
+            && pending.revision == downloadOptionsRevision() && pending.epoch == generation
+    }
+
+    private func currentRequest(_ id: UUID) -> OptionsRequest? {
+        if let request = optionsRequest, request.id == id { return request }
+        guard checkingOriginalID == id, let first = pendingOriginals.first, first.id == id
+        else { return nil }
+        return first.request
+    }
+
+    /// Keep the acquisition failure with the request, independent of the owner's
+    /// general status message. Never pass raw server or media errors to the view.
+    static func originalFailure(_ error: Error) -> FoundationDownloadError {
+        if let known = error as? FoundationDownloadError {
+            if known == .cleanup { return .originalProblem(.receipt) }
+            return known
+        }
+        if let binding = error as? FoundationJellyfinLibrary.ManagedOriginalBinding.Failure {
+            switch binding {
+            case .changed, .substituted, .stale: return .originalProblem(.changed)
+            case .unauthorized: return .originalProblem(.metadata)
+            default: return .response
+            }
+        }
+        if let refusal = error as? FoundationManagedOriginalFLAC.Failure {
+            switch refusal {
+            case .duration: return .originalProblem(.timing)
+            case .profile, .candidate: return .unsupportedManagedOriginalSource
+            default: return .originalProblem(.verification)
+            }
+        }
+        if error is FoundationManagedOriginalFLAC.PCMFailure {
+            return .originalProblem(.verification)
+        }
+        if error is URLError { return .network }
+        return .originalProblem(.processing)
+    }
+
+    private func originalBlock(_ item: FoundationItem) -> FoundationDownloadError {
+        let track = item.id
+        if isExcluded(track) { return .originalProblem(.excluded) }
+        if quarantinedNativeTrackIDs.contains(track) || hasPendingNativeCleanup
+            || manifest.removedOriginals?.values.contains(where: { $0.track == track }) == true
+        {
+            return .originalProblem(.receipt)
+        }
+        if pendingDeletion.contains(track) { return .originalProblem(.removing) }
+        if (leases[track] ?? 0) > 0 { return .originalProblem(.leased) }
+        if isLoading { return .originalProblem(.inventory) }
+        if activeOwner == ownerID(item) { return .originalProblem(.active) }
+        if !liveNativeSessions.isEmpty || !settlingNativeSessions.isEmpty {
+            return .originalProblem(.settling)
+        }
+        if let problem = originalDrainBlock(for: track) { return .originalProblem(problem) }
+        if let file = manifest.files[track] {
+            return .originalProblem(file.nativePackage == nil ? .file : .package)
+        }
+        if requestedQuality() != .original || !systemManagedDownloads() {
+            return .originalProblem(.settings)
+        }
+        if !automaticOriginalAvailable { return .originalProblem(.unavailable) }
+        return .originalProblem(.existing)
+    }
+
+    func hasAppFile(_ item: FoundationItem) -> Bool {
+        guard item.kind == .track, isReady(item), let file = manifest.files[item.id] else {
+            return false
+        }
+        return file.nativePackage == nil
+    }
+
+    private func retainedOriginalBlocksNewStorage(_ item: FoundationItem) -> Bool {
+        guard item.kind == .track, automaticOriginalAvailable,
+            manifest.files[item.id] != nil, !isExcluded(item.id),
+            requestedQuality() == .original, systemManagedDownloads()
+        else { return false }
+        // A stored app file can belong to several collections. Only explicit
+        // removal can free it. Never convert an existing file in place.
+        errorMessage = originalBlock(item).errorDescription
+        return true
+    }
+
+    // A retired unpublished package stays recorded for account removal. Only
+    // the exact completed session can pass the separate on-disk drain check.
+    private func originalDrainBlock(for track: String) -> FoundationDownloadError.OriginalProblem? {
+        for (id, proof) in retiredOriginals {
+            guard knownNativeSessions.contains(id), !consumedNoFactorySessions.contains(id),
+                proof.package.sessionIdentifier == id, !proof.trackID.isEmpty
+            else { return .otherSession }
+            if proof.trackID == track,
+                !drainedNativeSessions.contains(id) || originalDrainWrites[id] == nil
+            {
+                return .previousSession
+            }
+        }
+        return nil
+    }
+
+    private func retryMediaIsClear(_ track: String, enqueue: Bool = false) -> Bool {
+        manifest.files[track] == nil && !readyFileIDs.contains(track)
+            && !isExcluded(track) && !quarantinedNativeTrackIDs.contains(track)
+            && !pendingDeletion.contains(track) && (leases[track] ?? 0) == 0
+            // Queueing behind another worker grants nothing. All actual checks
+            // repeat with enqueue=false once the worker is idle.
+            && ((enqueue && worker != nil)
+                || (!hasPendingNativeCleanup && liveNativeSessions.isEmpty
+                    && settlingNativeSessions.isEmpty))
+            && originalDrainBlock(for: track) == nil
+            && !accountClearInProgress && !pendingClear && !isLoading
+            && manifest.removedOriginals?.values.contains(where: { $0.track == track }) != true
+    }
+
+    private func eligibleOriginalRetry(_ request: OptionsRequest, enqueue: Bool = false) -> Bool {
+        let item = request.item
+        let id = ownerID(item)
+        guard request.action == .retryOriginal, request.canAssessSong,
+            admitsAccountWork, storageUsable, !resetting, allowNativeCleanup,
+            activeOwner != id, paused.contains(id), !reacquiring.contains(id),
+            originalDeliveries[id] == nil, retryMediaIsClear(item.id, enqueue: enqueue),
+            let owner = owners.first(where: { $0.id == id }),
+            owner.reconciliationIdentity == request.ownerIdentity,
+            owner.state == .failed || owner.state == .cancelled,
+            owner.systemManaged, owner.requestedQuality == .original,
+            owner.item.kind == .track, owner.item.id == item.id,
+            owner.tracks.count <= 1, !expanded.contains(id) || owner.tracks.count == 1,
+            owner.tracks.allSatisfy({ $0.kind == .track && $0.id == item.id }),
+            let library = library as? FoundationJellyfinLibrary,
+            library.catalogAccountIdentity == accountScope,
+            library.acceptsOriginalOwner(owner.item),
+            !projectTracks([owner.item], nil).isEmpty
+        else { return false }
+        return true
+    }
+
+    /// Menu projection only. Revalidate every withdrawal from disk at both
+    /// assessment boundaries. A retained owner is never itself a grant.
+    func canDownloadRemovedOriginal(_ item: FoundationItem) -> Bool {
+        let track = item.id
+        let id = ownerID(item)
+        guard item.kind == .track, automaticOriginalAvailable, isExcluded(track),
+            admitsAccountWork, storageUsable, !resetting, allowNativeCleanup,
+            !accountClearInProgress, !pendingClear, !isLoading,
+            manifest.files[track] == nil, !readyFileIDs.contains(track),
+            !quarantinedNativeTrackIDs.contains(track), !pendingDeletion.contains(track),
+            (leases[track] ?? 0) == 0, activeOwner != id, originalDeliveries[id] == nil,
+            !paused.contains(id), expanded.contains(id), !reacquiring.contains(id),
+            let owner = owners.first(where: { $0.id == id }),
+            owner.item.kind == .track, owner.item.id == track, owner.state == .ready,
+            owner.systemManaged, owner.requestedQuality == .original,
+            owner.tracks.count == 1, owner.tracks.first?.kind == .track,
+            owner.tracks.first?.id == track,
+            manifest.removedOriginals?.values.contains(where: { $0.track == track }) == true,
+            !owners.contains(where: { other in
+                other.id != id && other.tracks.contains(where: { $0.id == track })
+            }),
+            let library = library as? FoundationJellyfinLibrary,
+            library.catalogAccountIdentity == accountScope,
+            library.acceptsOriginalOwner(item), library.acceptsOriginalOwner(owner.item),
+            !projectTracks([item], nil).isEmpty, !projectTracks([owner.item], nil).isEmpty
+        else { return false }
+        return true
+    }
+
+    private func eligibleRemovedOriginal(_ request: OptionsRequest, enqueue: Bool = false) -> Bool {
+        guard request.action == .existingOriginalAgain, request.canAssessSong,
+            canDownloadRemovedOriginal(request.item),
+            owners.first(where: { $0.id == ownerID(request.item) })?.reconciliationIdentity
+                == request.ownerIdentity,
+            originalDrainBlock(for: request.item.id) == nil,
+            (enqueue && worker != nil)
+                || (!hasPendingNativeCleanup && liveNativeSessions.isEmpty
+                    && settlingNativeSessions.isEmpty)
+        else { return false }
+        return true
+    }
+
+    private func recheckRetry(_ pending: PendingOriginal) async throws {
+        let request = pending.request
+        let withdrawn = request.action == .existingOriginalAgain
+        guard request.action == .retryOriginal || withdrawn else { return }
+        let revision = manifestRevision
+        let pins = retiredOriginals.mapValues { $0.pin }
+        let terminals = terminalNativeFinalitySessions.intersection(knownNativeSessions)
+            .intersection(drainedNativeSessions).subtracting(consumedNoFactorySessions)
+        for id in pins.keys where retiredOriginals[id]?.trackID == request.item.id {
+            guard let write = originalDrainWrites[id], await write.value else {
+                throw FoundationDownloadError.cleanup
+            }
+        }
+        guard !Task.isCancelled, revision == manifestRevision,
+            eligibleOriginalRetry(request) || eligibleRemovedOriginal(request),
+            await FoundationScopedAccountRemoval.retryInventoryIsClear(
+                directory: directory, expected: manifest, ownerID: ownerID(request.item),
+                trackID: request.item.id, retiredPins: pins, finalizedTerminals: terminals,
+                reacquiringWithdrawal: withdrawn, resolve: nativeResolution),
+            !Task.isCancelled, revision == manifestRevision,
+            pins == retiredOriginals.mapValues({ $0.pin }),
+            terminals.isSubset(
+                of: terminalNativeFinalitySessions.intersection(knownNativeSessions)
+                    .intersection(drainedNativeSessions).subtracting(consumedNoFactorySessions)),
+            automaticOriginalAvailable, matchesOriginalPreference(pending),
+            optionsRequest == nil, checkingOriginalID == request.id,
+            currentChoice(request)
+        else { throw FoundationDownloadError.cleanup }
+    }
+
+    /// Resume the same owner. Neither its reconciliation identity nor any
+    /// exclusion is rewritten, even if committing the resumed state fails.
+    private func resumeOriginal(
+        _ request: OptionsRequest, delivery: FoundationNativeDownloadTransport.OriginalDelivery
+    ) -> Bool {
+        let id = delivery.intent.ownerID
+        guard eligibleOriginalRetry(request),
+            let index = owners.firstIndex(where: { $0.id == id }),
+            owners[index].reconciliationIdentity == delivery.intent.ownerIdentity,
+            paused.remove(id) != nil
+        else { return false }
+        let previous = manifest
+        do {
+            try save()
+        } catch {
+            manifest = previous
+            paused.insert(id)
+            reportStorageFailure()
+            return false
+        }
+        dismissOriginalInterruption(owners[index].reconciliationIdentity)
+        originalDeliveries[id] = delivery
+        owners[index].state = .queued
+        errorMessage = nil
+        schedule()
+        return true
+    }
+
+    private func queueOriginal(_ request: OptionsRequest) -> Bool {
+        guard request.canAssessSong, automaticOriginalAvailable,
+            (request.hasOneTimeAlternatives && request.ownerIdentity == nil)
+                || eligibleOriginalRetry(request, enqueue: true)
+                || (eligibleRemovedOriginal(request, enqueue: true)
+                    && requestedQuality() == .original && systemManagedDownloads())
+        else { return false }
+        if pendingOriginals.contains(where: { $0.request.item.id == request.item.id }) {
+            return true
+        }
+        if optionsRequest?.item.id == request.item.id && optionsRequest?.item.kind == .track {
+            return true
+        }
+        pendingOriginals.append(
+            PendingOriginal(
+                request: request, revision: downloadOptionsRevision(), epoch: generation))
+        scheduleOriginalCheck()
+        return true
+    }
+
+    func cancelOriginalCheck(_ id: UUID) {
+        if checkingOriginalID == id { originalCheck?.cancel() }
+        pendingOriginals.removeAll { $0.id == id }
+        scheduleOriginalCheck()
+    }
+
+    private func clearOriginalChecks() {
+        originalCheck?.cancel()
+        if !pendingOriginals.isEmpty { pendingOriginals.removeAll() }
+    }
+
+    private func scheduleOriginalCheck() {
+        // Keep the user's choice pending until the worker can take it. A
+        // capability must not wait behind unrelated work in the owner queue.
+        guard !originalAdmissionSuspended, worker == nil,
+            originalCheck == nil, let first = pendingOriginals.first,
+            optionsRequest == nil, originalDeliveries.isEmpty, admitsAccountWork,
+            !resetting, !isLoading, allowed, !playbackProtected
+        else { return }
+        checkingOriginalID = first.id
+        originalCheck = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.checkingOriginalID = nil
+                self.originalCheck = nil
+                self.finishHandoffWorkIfIdle()
+                self.scheduleOriginalCheck()
+            }
+            guard !Task.isCancelled, self.optionsRequest == nil, self.worker == nil,
+                self.pendingOriginals.first?.id == first.id, self.originalDeliveries.isEmpty
+            else { return }
+            await self.processOriginal(first)
+        }
+    }
+
+    private func processOriginal(_ first: PendingOriginal) async {
+        let request = first.request
+        if request.action == .retryOriginal, automaticOriginalAvailable,
+            matchesOriginalPreference(first), !eligibleOriginalRetry(request),
+            let owner = owners.first(where: { $0.id == ownerID(request.item) }),
+            owner.reconciliationIdentity == request.ownerIdentity, paused.contains(owner.id),
+            !projectTracks([owner.item], nil).isEmpty
+        {
+            optionsRequest = OptionsRequest(
+                item: owner.item, initial: request.initial, action: .preferencesOnly,
+                ownerIdentity: owner.reconciliationIdentity, issue: originalBlock(owner.item),
+                previousOriginalFailure: owner.lastOriginalFailure)
+            pendingOriginals.removeAll { $0.id == request.id }
+            return
+        }
+        guard automaticOriginalAvailable, matchesOriginalPreference(first),
+            currentChoice(request), manifest.files[request.item.id] == nil,
+            !quarantinedNativeTrackIDs.contains(request.item.id)
+        else {
+            pendingOriginals.removeAll { $0.id == request.id }
+            return
+        }
+        var committed = false
+        var issue = FoundationDownloadError.originalProblem(.admission)
+        do {
+            try await recheckRetry(first)
+            let checked = try await assessPendingOriginal(requestID: request.id)
+            try await recheckRetry(first)
+            guard !Task.isCancelled, optionsRequest == nil, worker == nil else { return }
+            if matchesOriginalPreference(first), automaticOriginalAvailable,
+                canConfirmNewOriginal(checked)
+            {
+                #if DEBUG
+                    if originalRoot != nil, nativeTransfer != nil, let isolatedOriginalCommit {
+                        committed = isolatedOriginalCommit(checked)
+                    }
+                #endif
+                #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+                    if isManagedOriginalApp { committed = commitManagedOriginal(checked) }
+                #endif
+            }
+        } catch {
+            issue = Self.originalFailure(error)
+        }
+        guard !Task.isCancelled, pendingOriginals.first?.id == request.id else { return }
+        if !committed {
+            guard optionsRequest == nil else { return }
+            if automaticOriginalAvailable, matchesOriginalPreference(first), currentChoice(request),
+                manifest.files[request.item.id] == nil,
+                !quarantinedNativeTrackIDs.contains(request.item.id)
+            {
+                if request.action == .retryOriginal {
+                    optionsRequest = OptionsRequest(
+                        item: request.item, initial: request.initial, action: .preferencesOnly,
+                        ownerIdentity: request.ownerIdentity, issue: issue,
+                        previousOriginalFailure: owners.first {
+                            $0.reconciliationIdentity == request.ownerIdentity
+                                && $0.id == ownerID(request.item)
+                        }?.lastOriginalFailure)
+                } else {
+                    var failed = request
+                    failed.issue = issue
+                    optionsRequest = failed
+                }
+            }
+        }
+        pendingOriginals.removeAll { $0.id == request.id }
+    }
+
+    @Published private(set) var optionsRequest: OptionsRequest? {
+        didSet { if optionsRequest == nil { scheduleOriginalCheck() } }
+    }
+    private var resolvingOptionsOwner: String?
+    /// Production native acquisition is iOS-only. An injected transfer represents
+    /// the explicit synthetic backend used by portable ownership/lifecycle tests.
+    private var systemManagementAvailable: Bool {
+        #if os(iOS)
+            true
+        #else
+            nativeTransfer != nil
+        #endif
+    }
+
+    private var optionsRequiredMessage: String {
+        systemManagementAvailable
+            ? "Original downloads in system Storage are unavailable. Choose Original files or AAC in New Download Options before downloading."
+            : "System-managed downloads are not supported on this Mac. Choose file storage in New Download Options before downloading."
+    }
+
+    @Published private(set) var owners: [FoundationDownloadOwner] = [] {
+        // Raw requested-group membership belongs to this exact owner value,
+        // including element writeback, removal, replacement and write rollback.
+        didSet {
+            derivedMembershipMemo.removeAll()
+            artworkReferences.removeAll()
+        }
+    }
+    private var derivedMembershipMemo: [DerivedMembershipKey: [FoundationItem]] = [:]
     @Published private(set) var allowsCellular = false
     @Published private(set) var isLoading = false {
-        didSet { if isLoading != oldValue { offlineTrackCatalogRevision &+= 1 } }
+        didSet {
+            if isLoading != oldValue { offlineTrackCatalogRevision &+= 1 }
+            if !isLoading { scheduleOriginalCheck() }
+        }
     }
     @Published private(set) var storageBytes: Int64 = 0
     @Published private(set) var errorMessage: String?
@@ -102,6 +570,13 @@ final class FoundationDownloads: ObservableObject {
     private let convertedTransfer: ConvertedTransfer
     private let requestedQuality: @MainActor () -> FoundationDownloadQuality
     private let systemManagedDownloads: @MainActor () -> Bool
+    private let originalRoot: URL?
+    // Only live explicit owners can hold a capability. Never encode or publish it.
+    private var originalDeliveries: [String: FoundationNativeDownloadTransport.OriginalDelivery] =
+        [:]
+    {
+        didSet { if originalDeliveries.isEmpty { scheduleOriginalCheck() } }
+    }
     private let nativeTransfer: NativeTransfer?
     private let nativeTransferProvesFinality: Bool
     private let nativeRetirement: NativeRetirement?
@@ -112,7 +587,9 @@ final class FoundationDownloads: ObservableObject {
     private var manifestRevision: UInt = 0
     private var collectionModels: [String: FoundationBrowseModel] = [:]
     private var paused: Set<String> = []
-    private var expanded: Set<String> = []
+    private var expanded: Set<String> = [] {
+        didSet { artworkReferences.removeAll() }
+    }
     private var reacquiring: Set<String> = []
     private var leases: [String: Int] = [:]
     private var pendingDeletion: Set<String> = []
@@ -127,6 +604,10 @@ final class FoundationDownloads: ObservableObject {
     }
     private(set) var artworkTask: Task<Void, Never>?
     private var attemptedArtwork: Set<String> = []
+    private var artworkDeferredForPlayback = false
+    #if DEBUG
+        private(set) var offlineArtworkScansForTesting = 0
+    #endif
     private var worker: Task<Void, Never>?
     private var inventoryTask: Task<Void, Never>?
     #if DEBUG
@@ -177,6 +658,7 @@ final class FoundationDownloads: ObservableObject {
     }
     // Admission comes only from this account's loaded manifest or a live acquisition.
     private var knownNativeSessions: Set<String> = []
+    private var retiredOriginals: [String: FoundationNativeDownloadTransport.RetiredOriginal] = [:]
     private var consumedNoFactorySessions: Set<String> = []
     // Only this retired owner's actual scoped-removal outcome can release a
     // native claim before its account transaction finishes. Bounded by known IDs.
@@ -204,6 +686,7 @@ final class FoundationDownloads: ObservableObject {
         convertedTransfer: ConvertedTransfer? = nil,
         requestedQuality: @escaping @MainActor () -> FoundationDownloadQuality = { .original },
         systemManagedDownloads: @escaping @MainActor () -> Bool = { false },
+        downloadOptionsRevision: @escaping @MainActor () -> UInt = { 0 },
         nativeTransfer: NativeTransfer? = nil,
         nativeRetirement: NativeRetirement? = nil,
         allowNativeCleanup: Bool = true,
@@ -222,8 +705,10 @@ final class FoundationDownloads: ObservableObject {
         self.library = library
         self.nativeInventoryRetired = nativeInventoryRetired
         self.accountScope = scope
+        self.originalRoot = root
         self.requestedQuality = requestedQuality
         self.systemManagedDownloads = systemManagedDownloads
+        self.downloadOptionsRevision = downloadOptionsRevision
         self.nativeTransferProvesFinality = nativeTransfer == nil
         self.nativeTransfer = nativeTransfer
         self.nativeResolution = nativeResolution
@@ -256,7 +741,7 @@ final class FoundationDownloads: ObservableObject {
             manifest = try FoundationDownloadStorage.load(directory: directory)
             knownNativeSessions = manifest.nativePendingSessions ?? []
             knownNativeSessions.formUnion(
-                manifest.files.values.compactMap { $0.nativePackage?.sessionIdentifier })
+                manifest.allocationEntries.compactMap { $0.value.nativePackage?.sessionIdentifier })
             allowsCellular = manifest.allowsCellular
             for saved in manifest.owners {
                 if saved.paused { paused.insert(saved.id) }
@@ -298,6 +783,7 @@ final class FoundationDownloads: ObservableObject {
     }
 
     isolated deinit {
+        originalCheck?.cancel()
         artworkTask?.cancel()
         worker?.cancel()
         syncTask?.cancel()
@@ -346,8 +832,34 @@ final class FoundationDownloads: ObservableObject {
         }
     #endif
 
+    private var originalDrainWrites: [String: Task<Bool, Never>] = [:]
+
+    private func commitOriginalDrain(_ identifier: String) {
+        guard knownNativeSessions.contains(identifier), drainedNativeSessions.contains(identifier),
+            let proof = retiredOriginals[identifier], originalDrainWrites[identifier] == nil,
+            !consumedNoFactorySessions.contains(identifier)
+        else { return }
+        let directory = directory
+        originalDrainWrites[identifier] = Task.detached(priority: .utility) {
+            do {
+                try FoundationScopedAccountRemoval.publishDrain(directory: directory, proof: proof)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    private func joinOriginalDrains() async {
+        for id in retiredOriginals.keys { commitOriginalDrain(id) }
+        for (id, task) in originalDrainWrites {
+            if !(await task.value) { originalDrainWrites.removeValue(forKey: id) }
+        }
+    }
+
     func recordBackgroundSessionDrain(_ identifier: String) {
         if knownNativeSessions.contains(identifier) { drainedNativeSessions.insert(identifier) }
+        if !resetting && !accountClearInProgress { commitOriginalDrain(identifier) }
     }
 
     func backgroundSessionHasDrained(_ identifier: String) -> Bool {
@@ -372,7 +884,7 @@ final class FoundationDownloads: ObservableObject {
             !ownsNativeSessionInCurrentProcess(identifier),
             !liveNativeSessions.contains(identifier), !settlingNativeSessions.contains(identifier),
             manifest.nativePendingSessions?.contains(identifier) != true,
-            let file = manifest.files.first(where: {
+            let file = manifest.allocationEntries.first(where: {
                 $0.value.nativePackage?.sessionIdentifier == identifier
             }),
             let package = file.value.nativePackage
@@ -389,6 +901,7 @@ final class FoundationDownloads: ObservableObject {
     func ownsNativeSessionInCurrentProcess(_ identifier: String) -> Bool {
         liveNativeSessions.contains(identifier) || finalizedNativeSessions.contains(identifier)
             || inventoryRetiredNativeSessions.contains(identifier)
+            || retiredOriginals[identifier] != nil
     }
 
     /// Reuse the live account owner; never create a second session for its task or inventory.
@@ -421,6 +934,14 @@ final class FoundationDownloads: ObservableObject {
         else { return false }
         let directory = directory
         let revision = manifestRevision
+        let original = retiredOriginals[identifier]
+        if original != nil {
+            guard let write = originalDrainWrites[identifier], await write.value,
+                !accountClearInProgress, !resetting, generation == epoch,
+                knownNativeSessions.contains(identifier), manifestRevision == revision,
+                !consumedNoFactorySessions.contains(identifier)
+            else { return false }
+        }
         let finalized = finalizedNativeSessions.contains(identifier)
         #if FOUNDATION_ISOLATED_TEST_HOST
             let proofDelay = isolatedBackgroundProofDelay
@@ -435,11 +956,19 @@ final class FoundationDownloads: ObservableObject {
                 let receipt = try? store.load(),
                 FoundationDownloadStorage.synchronizeManifest(directory: directory)
             else { return false }
+            if original != nil || receipt.unpublishedOriginal == true {
+                return receipt.unpublishedOriginal == true && receipt.hasProvenRetirement
+                    && latest.allocationEntries.allSatisfy {
+                        $0.value.nativePackage?.sessionIdentifier != identifier
+                    }
+                    && FoundationScopedAccountRemoval.drainStillBound(
+                        store, expected: original?.pin)
+            }
             if receipt.retired == true { return receipt.hasProvenRetirement }
             // Live finality is instance-owned and is not inferred across relaunch.
             guard finalized, receipt.completionAttempted == true,
                 let trackID = receipt.trackID, let recorded = receipt.package,
-                let persisted = latest.files[trackID]?.nativePackage
+                let persisted = latest.allocationFile(trackID, session: identifier)?.nativePackage
             else { return false }
             return recorded.sessionIdentifier == identifier
                 && persisted.sessionIdentifier == identifier
@@ -451,6 +980,12 @@ final class FoundationDownloads: ObservableObject {
             await proof.value
         } onCancel: {
             proof.cancel()
+        }
+        if original != nil {
+            guard !accountClearInProgress, !resetting, knownNativeSessions.contains(identifier),
+                !consumedNoFactorySessions.contains(identifier),
+                originalDrainWrites[identifier] != nil
+            else { return false }
         }
         return reconciled && !Task.isCancelled && (isLive || allowRetiredOwner)
             && generation == epoch && manifestRevision == revision
@@ -485,6 +1020,30 @@ final class FoundationDownloads: ObservableObject {
             let manifest = try? FoundationDownloadStorage.load(directory: directory),
             let initialReceipt = try? store.load()
         else { return false }
+        if initialReceipt.unpublishedOriginal == true
+            || FoundationScopedAccountRemoval.hasDrainMarker(store)
+        {
+            // This task has already reached finality. Never create another
+            // native session, even if either independent proof is unavailable.
+            guard initialReceipt.unpublishedOriginal == true, initialReceipt.hasProvenRetirement,
+                let pin = await FoundationScopedAccountRemoval.boundDrain(store),
+                !Task.isCancelled, mayCommit(),
+                var latest = try? FoundationDownloadStorage.load(directory: directory),
+                latest.allocationEntries.allSatisfy({
+                    $0.value.nativePackage?.sessionIdentifier != identifier
+                }
+                ),
+                latest.nativePendingSessions?.contains(identifier)
+                    == manifest.nativePendingSessions?.contains(identifier)
+            else { return false }
+            if latest.nativePendingSessions?.remove(identifier) != nil {
+                do { try FoundationDownloadStorage.save(latest, directory: directory) } catch {
+                    return false
+                }
+            }
+            let durable = await FoundationScopedAccountRemoval.boundDrain(store, synchronize: true)
+            return durable == pin && !Task.isCancelled && mayCommit()
+        }
         if manifest.nativePendingSessions?.contains(identifier) == true {
             let retired: Set<String>
             if let retirement {
@@ -516,7 +1075,27 @@ final class FoundationDownloads: ObservableObject {
         return durable && !Task.isCancelled && mayCommit()
     }
 
-    private func beginInventory(recoveringRemovalFailure: Bool = false) {
+    /// No suspension between this last identity check and restoring readiness.
+    /// A fresh package, including one on the same track, needs its own inspection.
+    private func acceptsVerifiedOriginal(
+        _ verified: FoundationDownloadManifest.File, for id: String,
+        snapshot: FoundationDownloadManifest.File?
+    ) -> Bool {
+        let current = manifest.files[id]
+        guard
+            verified.requiresOriginalCheck || snapshot?.requiresOriginalCheck == true
+                || current?.requiresOriginalCheck == true
+        else { return true }
+        guard verified == snapshot, verified == current, let package = verified.nativePackage,
+            manifest.nativePendingSessions?.contains(package.sessionIdentifier) != true,
+            (try? verified.originalReceipt(trackID: id, directory: directory)) != nil
+        else { return false }
+        return nativeResolution(package, directory.lastPathComponent).url != nil
+    }
+
+    private func beginInventory(
+        recoveringRemovalFailure: Bool = false, nativeRetirementAlreadyJoined: Bool = false
+    ) {
         isLoading = true
         let files = manifest.files
         let artwork = manifest.artwork ?? [:]
@@ -538,22 +1117,45 @@ final class FoundationDownloads: ObservableObject {
                 // Recovery can run while a previously issued playback resource remains
                 // in use. Keep native authority pending until that resource is released.
                 let hasPlaybackLease = self.leases.values.contains(where: { $0 > 0 })
+                var drained: Set<String> = []
+                if !pendingNative.isEmpty && !hasPlaybackLease && !nativeRetirementAlreadyJoined {
+                    drained = try await FoundationScopedAccountRemoval.drainedOriginals(
+                        pendingNative, directory: directory)
+                    guard self.isLive, self.generation == epoch, !Task.isCancelled,
+                        files.values.allSatisfy({ file in
+                            guard let package = file.nativePackage else { return true }
+                            return !drained.contains(package.sessionIdentifier)
+                        })
+                    else { throw FoundationDownloadError.cleanup }
+                }
+                let outstanding = pendingNative.subtracting(drained)
                 let retired: Set<String>
-                if hasPlaybackLease {
+                if hasPlaybackLease || nativeRetirementAlreadyJoined {
+                    // Failed Remove All has already joined its one scoped attempt.
+                    // Recovery re-verifies retained files without opening it again.
                     retired = []
+                } else if !drained.isEmpty && outstanding.isEmpty {
+                    retired = drained
                 } else if let retireNative {
-                    retired = await retireNative(pendingNative, directory)
+                    retired = await retireNative(outstanding, directory).union(drained)
                 } else {
                     retired = await FoundationNativeDownloadTransport.retireInterruptedSessions(
-                        pendingNative, directory: directory,
+                        outstanding, directory: directory,
                         mayRetire: { [weak self] in
                             guard let self else { return false }
                             return self.isLive && self.generation == epoch
-                        })
+                        }
+                    ).union(drained)
                 }
-                let verified = try await verifier(files, directory)
+                var verified = try await verifier(files, directory)
                 let verifiedArtwork = try await verifier(artwork.mapValues(\.file), directory)
-                guard self.isLive, self.generation == epoch else { return }
+                if !drained.isEmpty {
+                    guard
+                        try await FoundationScopedAccountRemoval.drainedOriginals(
+                            drained, directory: directory) == drained
+                    else { throw FoundationDownloadError.cleanup }
+                }
+                guard self.isLive, self.generation == epoch, !Task.isCancelled else { return }
                 let provenRetired = Set(
                     retired.filter { identifier in
                         let store = FoundationNativeAllocationStore(
@@ -562,12 +1164,32 @@ final class FoundationDownloads: ObservableObject {
                     })
                 self.manifest.nativePendingSessions = pendingNative.subtracting(retired)
                 self.manifest.artwork = artwork.filter { verifiedArtwork[$0.key] != nil }
+                // The artwork and retirement checks can suspend after audio verification.
+                // Do not restore an earlier Original or transfer its verdict to a replacement.
+                let latest = self.manifest.files
+                for (id, file) in verified
+                where !self.acceptsVerifiedOriginal(file, for: id, snapshot: files[id]) {
+                    verified.removeValue(forKey: id)
+                }
                 self.manifest.files = verified
-                for (id, file) in files where file.nativePackage != nil && verified[id] == nil {
-                    switch self.nativeResolution(file.nativePackage!, directory.lastPathComponent) {
+                for (id, file) in latest
+                where (file.nativePackage != nil || file.requiresOriginalCheck)
+                    && verified[id] == nil
+                {
+                    guard let package = file.nativePackage else {
+                        self.manifest.files[id] = file
+                        self.quarantinedNativeTrackIDs.insert(id)
+                        continue
+                    }
+                    switch self.nativeResolution(package, directory.lastPathComponent) {
                     case .provenMissing:
-                        self.manifest.excludedTrackIDs = (self.manifest.excludedTrackIDs ?? [])
-                            .union([id])
+                        self.recordTrackRemoval([id])
+                        do {
+                            try self.manifest.withdraw(id, file: file, directory: directory)
+                        } catch {
+                            self.manifest.files[id] = file
+                            self.quarantinedNativeTrackIDs.insert(id)
+                        }
                     case .available, .unverifiable:
                         // Eligibility/protection failure is not deletion. Retain authority;
                         // block only this resource, never all other verified downloads.
@@ -597,7 +1219,9 @@ final class FoundationDownloads: ObservableObject {
                         .intersection(self.retainedTrackIDs)
                         .subtracting(self.quarantinedNativeTrackIDs)
                     try self.save()
-                    self.inventoryRetiredNativeSessions.formUnion(provenRetired)
+                    self.knownNativeSessions.subtract(drained)
+                    self.inventoryRetiredNativeSessions.formUnion(
+                        provenRetired.subtracting(drained))
                     self.nativeInventoryRetired(provenRetired)
                     self.storageUsable = true
                     // A lease may have released while verification held isLoading.
@@ -619,7 +1243,8 @@ final class FoundationDownloads: ObservableObject {
                     return
                 }
                 try self.finishInventory()
-                self.inventoryRetiredNativeSessions.formUnion(provenRetired)
+                self.knownNativeSessions.subtract(drained)
+                self.inventoryRetiredNativeSessions.formUnion(provenRetired.subtracting(drained))
                 self.inventoryTask = nil
                 self.nativeInventoryRetired(provenRetired)
                 self.scheduleArtwork()
@@ -647,6 +1272,7 @@ final class FoundationDownloads: ObservableObject {
         )
         where !retained.contains(url.lastPathComponent)
             && !url.lastPathComponent.hasPrefix("native-receipt-")
+            && FoundationScopedAccountRemoval.markerPrefix(url.lastPathComponent) == nil
         {
             try FileManager.default.removeItem(at: url)
         }
@@ -687,6 +1313,9 @@ final class FoundationDownloads: ObservableObject {
         guard isLive, handoffAdmission == nil, !resetting else { return nil }
         let token = UUID()
         handoffAdmission = token
+        clearOriginalChecks()
+        originalDeliveries.removeAll()
+        optionsRequest = nil
         if syncTask != nil { deferredReconciliation = true }
         worker?.cancel()
         artworkTask?.cancel()
@@ -704,7 +1333,8 @@ final class FoundationDownloads: ObservableObject {
         guard isLive, handoffAdmission == token, handoffOriginalLibrary == nil,
             library.catalogAccountIdentity == accountScope,
             storageUsable, !resetting, !isLoading,
-            worker == nil, artworkTask == nil, syncTask == nil, inventoryTask == nil,
+            originalCheck == nil, worker == nil, artworkTask == nil, syncTask == nil,
+            inventoryTask == nil,
             handoffOperations.isEmpty
         else { return false }
         handoffOriginalLibrary = self.library
@@ -778,6 +1408,7 @@ final class FoundationDownloads: ObservableObject {
         if !allowed { cancelWorkForDisallowedPath() }
         refreshStates()
         if allowed {
+            scheduleOriginalCheck()
             scheduleArtwork()
             schedule()
             if !previous { reconcilePlaylists() }
@@ -785,6 +1416,8 @@ final class FoundationDownloads: ObservableObject {
     }
 
     private func cancelWorkForDisallowedPath() {
+        originalCheck?.cancel()
+        latestOriginalAssessment = nil
         if isPreparingOfflinePlaylists {
             offlinePlaylistPreparationMessage = "Connect to finish saving playlist availability."
             isPreparingOfflinePlaylists = false
@@ -801,6 +1434,7 @@ final class FoundationDownloads: ObservableObject {
             if !connected || (!wifi && !value) { cancelWorkForDisallowedPath() }
             return
         }
+        latestOriginalAssessment = nil
         let old = allowsCellular
         allowsCellular = value
         do { try save() } catch {
@@ -814,6 +1448,7 @@ final class FoundationDownloads: ObservableObject {
         syncTask?.cancel()
         refreshStates()
         if allowed {
+            scheduleOriginalCheck()
             scheduleArtwork()
             schedule()
             reconcilePlaylists()
@@ -838,32 +1473,442 @@ final class FoundationDownloads: ObservableObject {
         }
     }
 
+    #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+        private var isManagedOriginalApp: Bool {
+            originalRoot == nil && nativeTransfer == nil && nativeRetirement == nil
+                && allowNativeCleanup && !ProcessInfo.processInfo.isiOSAppOnMac
+                && Bundle.main.bundleIdentifier == "com.chameleonenterprise.velacanto"
+        }
+
+        nonisolated struct ManagedOriginalConfirmation: Sendable {
+            let assessment: OriginalAssessment
+            fileprivate init(_ assessment: OriginalAssessment) { self.assessment = assessment }
+        }
+
+        /// Private to the explicit Download action after fresh assessment.
+        private func commitManagedOriginal(_ assessment: OriginalAssessment) -> Bool {
+            guard checkingOriginalID == assessment.intent.requestID,
+                let first = pendingOriginals.first, first.id == checkingOriginalID,
+                matchesOriginalPreference(first), optionsRequest == nil,
+                FoundationDownloadOptions.supportsManagedOriginal, isManagedOriginalApp,
+                UIApplication.shared.applicationState == .active,
+                canConfirmNewOriginal(assessment)
+            else { return false }
+            return commitOriginalDelivery(
+                FoundationNativeDownloadTransport.managedOriginal(
+                    ManagedOriginalConfirmation(assessment)))
+        }
+    #endif
+    private func admitDownloadOptions(
+        for item: FoundationItem, action: OptionsRequest.Action,
+        quality: FoundationDownloadQuality, systemManaged: Bool
+    ) -> Bool {
+        let options = FoundationDownloadOptions(quality: quality, systemManaged: systemManaged)
+        guard options.isSupported(systemManagementAvailable: systemManagementAvailable) else {
+            var request = OptionsRequest(
+                item: item, initial: options,
+                action: action,
+                ownerIdentity: owners.first(where: { $0.id == ownerID(item) })?
+                    .reconciliationIdentity)
+            if queueOriginal(request) { return false }
+            if request.canAssessSong {
+                // For an ownerless song the queue only rejects unavailable
+                // admission. Never attribute an unrelated session to this tap.
+                if request.hasOneTimeAlternatives && request.ownerIdentity == nil {
+                    #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+                        request.issue = .originalProblem(
+                            isManagedOriginalApp ? .foreground : .unavailable)
+                    #else
+                        request.issue = .originalProblem(.unavailable)
+                    #endif
+                } else if request.action == .existingOriginalAgain, canDownloadRemovedOriginal(item)
+                {
+                    request.issue =
+                        requestedQuality() == .original && systemManagedDownloads()
+                        ? .originalProblem(.receipt) : .originalProblem(.settings)
+                } else {
+                    request.issue = originalBlock(item)
+                }
+            }
+            optionsRequest = request
+            errorMessage = request.issue?.errorDescription ?? optionsRequiredMessage
+            return false
+        }
+        return true
+    }
+
+    func dismissDownloadOptions(requestID: UUID) {
+        guard optionsRequest?.id == requestID else { return }
+        optionsRequest = nil
+    }
+
+    private func currentChoice(_ request: OptionsRequest) -> Bool {
+        guard admitsAccountWork, storageUsable, !resetting, currentRequest(request.id) != nil
+        else { return false }
+        let item = request.item
+        if item.kind == .track && !request.requiresNewRequest {
+            guard !projectTracks([item], nil).isEmpty else { return false }
+            if case .download = request.action, isExcluded(item.id) { return false }
+        }
+        let owner = owners.first { $0.id == ownerID(item) }
+        switch request.action {
+        case .download, .downloadAgain:
+            guard request.ownerIdentity == nil, owner == nil else { return false }
+        case .retryOriginal:
+            guard checkingOriginalID == request.id, eligibleOriginalRetry(request) else {
+                return false
+            }
+        case .preferencesOnly, .existingOriginalAgain:
+            if checkingOriginalID == request.id, !eligibleRemovedOriginal(request) { return false }
+            guard let owner, owner.reconciliationIdentity == request.ownerIdentity,
+                owner.requestedQuality == request.initial.quality,
+                owner.systemManaged == request.initial.systemManaged
+            else { return false }
+        }
+        return admitsAccountWork && storageUsable && !resetting && currentRequest(request.id) != nil
+    }
+
+    /// A snapshot of a pending explicit choice, never a transfer capability.
+    /// The request ID becomes the new owner's in-memory identity only at commit.
+    nonisolated struct OriginalIntent: Equatable, Sendable {
+        let requestID: UUID
+        let ownerID: String
+        let account: String
+        let catalog: String
+        fileprivate let downloadAgain: Bool
+        fileprivate let previousIdentity: UUID?
+        // Each retry has a fresh intent token but must bind to the unchanged owner.
+        var isRetry: Bool { !downloadAgain && previousIdentity != nil }
+        var ownerIdentity: UUID { downloadAgain ? requestID : (previousIdentity ?? requestID) }
+
+        func matches(_ owner: FoundationDownloadOwner, library: FoundationJellyfinLibrary) -> Bool {
+            owner.id == ownerID && owner.reconciliationIdentity == ownerIdentity
+                && owner.item.kind.rawValue + ":" + owner.item.id == ownerID
+                && owner.requestedQuality == .original && owner.systemManaged
+                && account == library.catalogAccountIdentity && catalog == library.catalogScopeID
+                && library.acceptsOriginalOwner(owner.item)
+        }
+    }
+
+    /// No metadata access or grant issuance. A restored owner, retry or preferences-only
+    /// choice cannot authorize either a new download or the removal of an exclusion.
+    func pendingOriginalIntent(requestID: UUID) -> OriginalIntent? {
+        guard resolvingOptionsOwner == nil, let request = currentRequest(requestID),
+            request.initial == .init(quality: .original, systemManaged: true),
+            request.action != .preferencesOnly, !Task.isCancelled
+        else { return nil }
+        let id = ownerID(request.item)
+        resolvingOptionsOwner = id
+        defer { resolvingOptionsOwner = nil }
+        guard currentChoice(request), !isLoading, allowNativeCleanup, systemManagementAvailable,
+            let library = library as? FoundationJellyfinLibrary,
+            library.catalogAccountIdentity == accountScope,
+            library.acceptsOriginalOwner(request.item)
+        else { return nil }
+        if request.action == .existingOriginalAgain {
+            guard let identity = request.ownerIdentity, activeOwner != id,
+                let existing = owners.first(where: { $0.id == id }),
+                existing.reconciliationIdentity == identity,
+                library.acceptsOriginalOwner(existing.item), ownerID(existing.item) == id
+            else { return nil }
+            if request.item.kind == .track {
+                guard !projectTracks([request.item], nil).isEmpty,
+                    !projectTracks([existing.item], nil).isEmpty
+                else { return nil }
+            }
+            guard currentChoice(request), activeOwner != id, !Task.isCancelled else { return nil }
+        }
+        return OriginalIntent(
+            requestID: requestID, ownerID: id, account: accountScope,
+            catalog: library.catalogScopeID,
+            downloadAgain: request.action == .downloadAgain
+                || request.action == .existingOriginalAgain,
+            previousIdentity: request.ownerIdentity)
+    }
+
+    // A successful assessment authorizes no transfer. Only the latest explicit
+    // choice can be committed, and the worker must discover the same source again.
+    nonisolated struct OriginalAssessment: Sendable {
+        let intent: OriginalIntent
+        let snapshot: FoundationJellyfinLibrary.ManagedOriginalBinding.Snapshot
+        fileprivate let id: UUID
+        fileprivate let epoch: UInt
+        fileprivate let cellular: Bool
+    }
+
+    private var latestOriginalAssessment: UUID?
+
+    private func canAssessOriginal(
+        _ intent: OriginalIntent, id: UUID, epoch: UInt, cellular: Bool
+    ) -> Bool {
+        if checkingOriginalID == intent.requestID {
+            guard let first = pendingOriginals.first, first.id == intent.requestID,
+                automaticOriginalAvailable, optionsRequest == nil, matchesOriginalPreference(first)
+            else { return false }
+        }
+        return latestOriginalAssessment == id && generation == epoch && allowsCellular == cellular
+            && allowed && !playbackProtected && !Task.isCancelled
+            && pendingOriginalIntent(requestID: intent.requestID) == intent
+            && latestOriginalAssessment == id
+    }
+
+    func isCurrentOriginalAssessment(_ assessment: OriginalAssessment) -> Bool {
+        canAssessOriginal(
+            assessment.intent, id: assessment.id, epoch: assessment.epoch,
+            cellular: assessment.cellular)
+    }
+
+    /// Explicit single-track action only. Never invoked by presentation, restore,
+    /// playlist expansion or preference changes. No file, receipt or owner is created.
+    func assessPendingOriginal(requestID: UUID) async throws -> OriginalAssessment {
+        guard let request = currentRequest(requestID), request.canAssessSong,
+            let intent = pendingOriginalIntent(requestID: requestID),
+            let library = self.library as? FoundationJellyfinLibrary, allowed, !playbackProtected
+        else { throw FoundationDownloadError.cancelled }
+        let id = UUID()
+        latestOriginalAssessment = id
+        let epoch = generation
+        let cellular = allowsCellular
+        let admit: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.canAssessOriginal(intent, id: id, epoch: epoch, cellular: cellular) == true
+        }
+        let snapshot: FoundationJellyfinLibrary.ManagedOriginalBinding.Snapshot
+        do {
+            snapshot = try await library.assessOriginalRequest(
+                for: request.item, owner: intent.account, allowsCellular: cellular,
+                admitMetadata: admit)
+        } catch {
+            guard admit() else { throw FoundationDownloadError.cancelled }
+            throw error
+        }
+        guard admit() else { throw FoundationDownloadError.cancelled }
+        return OriginalAssessment(
+            intent: intent, snapshot: snapshot, id: id, epoch: epoch, cellular: cellular)
+    }
+
+    /// A retained owner needs the explicit retry action and both receipt checks.
+    /// An eligibility result alone grants no transfer authority.
+    func canConfirmNewOriginal(_ assessment: OriginalAssessment) -> Bool {
+        guard let request = currentRequest(assessment.intent.requestID), request.canAssessSong,
+            (request.hasOneTimeAlternatives && request.ownerIdentity == nil)
+                || eligibleOriginalRetry(request) || eligibleRemovedOriginal(request),
+            manifest.files[request.item.id] == nil,
+            !quarantinedNativeTrackIDs.contains(request.item.id),
+            originalDeliveries.isEmpty, isCurrentOriginalAssessment(assessment)
+        else { return false }
+        return true
+    }
+
+    /// Requests cancellation. A foreground transition does not prove session finality
+    /// or removal. The worker must join its session and keep uncertain receipts.
+    func leaveOriginalForeground(temporaryInterruption: Bool = false) {
+        originalAdmissionSuspended = true
+        if temporaryInterruption {
+            // Only unstarted choices can survive a transient interruption.
+            // Cancel any assessment in progress and every issued grant below.
+            // Backgrounding always clears the entire queue.
+            originalCheck?.cancel()
+            if let checkingOriginalID {
+                pendingOriginals.removeAll { $0.id == checkingOriginalID }
+            }
+        } else {
+            clearOriginalChecks()
+        }
+        if let request = optionsRequest, request.canAssessSong && request.hasOneTimeAlternatives {
+            dismissDownloadOptions(requestID: request.id)
+        }
+        for (id, delivery) in originalDeliveries {
+            guard let owner = owners.first(where: { $0.id == id }),
+                owner.reconciliationIdentity == delivery.intent.ownerIdentity,
+                owner.item.kind == .track, owner.systemManaged, owner.requestedQuality == .original
+            else { continue }
+            interruptOriginal(ownerID: id, identity: delivery.intent.ownerIdentity)
+        }
+    }
+
+    // Cancellation is one-way. Remember only which as-yet unexpanded owner
+    // needs a notice. Neither this identity nor a capability survives relaunch.
+    func interruptOriginal(ownerID: String, identity: UUID) {
+        guard isLive, storageUsable, originalAdmissionSuspended,
+            let owner = owners.first(where: { $0.id == ownerID }),
+            owner.reconciliationIdentity == identity, owner.item.kind == .track,
+            owner.systemManaged, owner.requestedQuality == .original
+        else { return }
+        if isReady(owner.item) {
+            originalDeliveries[ownerID] = nil
+            return
+        }
+        let unstarted =
+            !expanded.contains(ownerID) && owner.tracks.isEmpty
+            && (owner.state == .queued || owner.state == .waitingForWiFi)
+        cancel(ownerID: ownerID)
+        if unstarted { interruptedOriginalIdentity = identity }
+    }
+
+    var interruptedOriginalOwner: FoundationDownloadOwner? {
+        guard let identity = interruptedOriginalIdentity, !originalAdmissionSuspended,
+            admitsAccountWork, optionsRequest == nil, !resetting, storageUsable
+        else { return nil }
+        return owners.first {
+            $0.reconciliationIdentity == identity && $0.state == .cancelled
+                && paused.contains($0.id)
+        }
+    }
+
+    func dismissOriginalInterruption(_ identity: UUID) {
+        if interruptedOriginalIdentity == identity { interruptedOriginalIdentity = nil }
+    }
+
+    /// Never unpause a saved owner or reconstruct a grant. A remaining choice
+    /// must still pass the account, preference, playback and metadata gates.
+    func resumeOriginalAdmission() {
+        guard originalAdmissionSuspended else { return }
+        originalAdmissionSuspended = false
+        scheduleOriginalCheck()
+    }
+
+    /// A transport issuer must supply a capability for this exact still-pending
+    /// choice. Ordinary Save, stored preferences and manifests cannot invoke it.
+    func commitOriginalDelivery(_ delivery: FoundationNativeDownloadTransport.OriginalDelivery)
+        -> Bool
+    {
+        let intent = delivery.intent
+        guard pendingOriginalIntent(requestID: intent.requestID) == intent,
+            let request = currentRequest(intent.requestID)
+        else { return false }
+        if request.item.kind == .track {
+            guard let assessment = delivery.assessment, assessment.intent == intent,
+                isCurrentOriginalAssessment(assessment)
+            else { return false }
+        } else if delivery.assessment != nil {
+            return false
+        }
+        resolvingOptionsOwner = intent.ownerID
+        defer { resolvingOptionsOwner = nil }
+        let accepted: Bool
+        if intent.isRetry {
+            accepted = resumeOriginal(request, delivery: delivery)
+        } else if intent.downloadAgain {
+            let existing = owners.firstIndex { $0.id == intent.ownerID }
+            guard existing.map({ owners[$0].reconciliationIdentity }) == intent.previousIdentity
+            else { return false }
+            accepted = enqueueAgain(
+                request.item, existingOwnerIndex: existing, options: request.initial,
+                delivery: delivery)
+        } else {
+            originalDeliveries[intent.ownerID] = delivery
+            accepted = enqueueNew(
+                request.item, options: request.initial, identity: intent.requestID)
+            if !accepted { originalDeliveries[intent.ownerID] = nil }
+        }
+        if optionsRequest?.id == intent.requestID {
+            dismissDownloadOptions(requestID: intent.requestID)
+            if errorMessage == optionsRequiredMessage { errorMessage = nil }
+        }
+        return accepted
+    }
+
+    /// A one-time alternative must never change defaults or replace a retained owner.
+    func resolveOriginalAlternative(requestID: UUID, options: FoundationDownloadOptions) -> Bool {
+        guard let request = optionsRequest, request.id == requestID,
+            request.hasOneTimeAlternatives, systemManagementAvailable
+        else { return false }
+        return resolveDownloadOptions(requestID: requestID, options: options) { _ in true }
+    }
+
+    /// Preference publication may synchronously dismiss, replace or invalidate this request.
+    /// Resume the selected pair directly. Never reinterpret it as a retry or read new defaults.
+    @discardableResult
+    func resolveDownloadOptions(
+        requestID: UUID, options: FoundationDownloadOptions,
+        apply: (FoundationDownloadOptions) -> Bool
+    ) -> Bool {
+        guard resolvingOptionsOwner == nil, let request = optionsRequest, request.id == requestID,
+            options.isSupported(systemManagementAvailable: systemManagementAvailable)
+        else { return false }
+        resolvingOptionsOwner = ownerID(request.item)
+        defer { resolvingOptionsOwner = nil }
+        guard currentChoice(request) else {
+            dismissDownloadOptions(requestID: requestID)
+            return false
+        }
+        let written = apply(options)
+        guard currentChoice(request) else {
+            dismissDownloadOptions(requestID: requestID)
+            return false
+        }
+        guard written else { return false }
+        let accepted: Bool
+        switch request.action {
+        case .download:
+            accepted = enqueueNew(request.item, options: options)
+        case .downloadAgain:
+            accepted = enqueueAgain(request.item, existingOwnerIndex: nil, options: options)
+        case .preferencesOnly, .existingOriginalAgain:
+            accepted = true
+        case .retryOriginal:
+            return false
+        }
+        if optionsRequest?.id == requestID {
+            optionsRequest = nil
+            if errorMessage == optionsRequiredMessage { errorMessage = nil }
+        }
+        return accepted
+    }
+
     func download(_ item: FoundationItem) {
+        guard resolvingOptionsOwner != ownerID(item), originalDeliveries[ownerID(item)] == nil
+        else { return }
         guard admitUserMutation(), storageUsable, [.track, .album, .playlist].contains(item.kind),
             item.kind != .track || !projectTracks([item], nil).isEmpty
         else { return }
         let id = ownerID(item)
+        guard !retainedOriginalBlocksNewStorage(item) else { return }
         if owners.contains(where: { $0.id == id }) {
-            retry(ownerID: id)
+            retry(ownerID: id, explicit: false)
             return
         }
+        let quality = requestedQuality()
+        let systemManaged = systemManagedDownloads()
+        guard
+            admitDownloadOptions(
+                for: item, action: .download, quality: quality, systemManaged: systemManaged)
+        else { return }
+        _ = enqueueNew(item, options: .init(quality: quality, systemManaged: systemManaged))
+    }
+
+    private func enqueueNew(
+        _ item: FoundationItem, options: FoundationDownloadOptions, identity: UUID = UUID()
+    ) -> Bool {
+        let id = ownerID(item)
         owners.append(
             FoundationDownloadOwner(
-                id: id, item: item, tracks: [], state: .queued,
-                requestedQuality: requestedQuality(), systemManaged: systemManagedDownloads()))
+                id: id, reconciliationIdentity: identity, item: item, tracks: [], state: .queued,
+                requestedQuality: options.quality, systemManaged: options.systemManaged))
         do { try save() } catch {
             owners.removeAll { $0.id == id }
             reportStorageFailure()
-            return
+            return false
         }
         refreshStates()
         schedule()
+        return true
     }
 
     func cancel(ownerID: String) {
         guard isLive, storageUsable,
             let index = owners.firstIndex(where: { $0.id == ownerID })
         else { return }
+        for pending in pendingOriginals
+        where pending.request.ownerIdentity == owners[index].reconciliationIdentity {
+            cancelOriginalCheck(pending.id)
+        }
+        if let request = optionsRequest, request.action == .existingOriginalAgain,
+            self.ownerID(request.item) == ownerID
+        {
+            dismissDownloadOptions(requestID: request.id)
+        }
+        originalDeliveries[ownerID] = nil
         paused.insert(ownerID)
         if activeOwner == ownerID { transferRevision &+= 1 }
         owners[index].state = .cancelled
@@ -874,11 +1919,38 @@ final class FoundationDownloads: ObservableObject {
     }
 
     func retry(ownerID: String) {
+        retry(ownerID: ownerID, explicit: true)
+    }
+
+    private func retry(ownerID: String, explicit: Bool) {
+        guard resolvingOptionsOwner != ownerID else { return }
         guard admitUserMutation(), storageUsable,
             let index = owners.firstIndex(where: { $0.id == ownerID })
         else { return }
         guard owners[index].item.kind != .track || !projectTracks([owners[index].item], nil).isEmpty
         else { return }
+        let options = FoundationDownloadOptions(
+            quality: owners[index].requestedQuality, systemManaged: owners[index].systemManaged)
+        if !options.isSupported(systemManagementAvailable: systemManagementAvailable) {
+            if explicit, automaticOriginalAvailable, options.requestsManagedOriginal,
+                requestedQuality() == .original, systemManagedDownloads(),
+                queueOriginal(
+                    OptionsRequest(
+                        item: owners[index].item, initial: options, action: .retryOriginal,
+                        ownerIdentity: owners[index].reconciliationIdentity))
+            {
+                return
+            }
+            let item = owners[index].item
+            let issue =
+                options.requestsManagedOriginal && item.kind == .track
+                ? originalBlock(item) : nil
+            optionsRequest = OptionsRequest(
+                item: item, initial: options, action: .preferencesOnly,
+                ownerIdentity: owners[index].reconciliationIdentity, issue: issue,
+                previousOriginalFailure: owners[index].lastOriginalFailure)
+            return
+        }
         paused.remove(ownerID)
         owners[index].state = .queued
         errorMessage = nil
@@ -906,6 +1978,14 @@ final class FoundationDownloads: ObservableObject {
             if wasReacquiring { reacquiring.insert(ownerID) }
             reportStorageFailure()
             return
+        }
+        for pending in pendingOriginals
+        where pending.request.ownerIdentity == old.reconciliationIdentity {
+            cancelOriginalCheck(pending.id)
+        }
+        originalDeliveries[ownerID] = nil
+        if let request = optionsRequest, self.ownerID(request.item) == ownerID {
+            optionsRequest = nil
         }
         if activeOwner == ownerID { worker?.cancel() }
         collectUnusedFiles()
@@ -964,6 +2044,11 @@ final class FoundationDownloads: ObservableObject {
 
     var downloadedAlbums: [FoundationItem] {
         guard isLive, storageUsable else { return [] }
+        return downloadedAlbums(projectedSongs: downloadedSongs)
+    }
+
+    /// Reuse this call's actual visibility projection; never retain it across calls.
+    private func downloadedAlbums(projectedSongs: [FoundationItem]) -> [FoundationItem] {
         let expandedItems = owners.filter {
             $0.item.kind == .album && expanded.contains($0.id)
         }.map(\.item)
@@ -972,18 +2057,21 @@ final class FoundationDownloads: ObservableObject {
         }.map(\.item.item)
         let seeds = FoundationOfflineCatalogProjection.containers(
             expanded: expandedItems, remembered: remembered)
-        return FoundationOfflineCatalogProjection.albums(seeds: seeds, songs: downloadedSongs)
+        return FoundationOfflineCatalogProjection.albums(seeds: seeds, songs: projectedSongs)
     }
 
     var downloadedArtists: [FoundationItem] {
         guard isLive, storageUsable else { return [] }
+        let songs = downloadedSongs
         return FoundationOfflineCatalogProjection.artists(
-            songs: downloadedSongs, albums: downloadedAlbums)
+            songs: songs, albums: downloadedAlbums(projectedSongs: songs))
     }
 
     func downloadedAlbums(artistID: String) -> [FoundationItem] {
-        FoundationOfflineCatalogProjection.albums(
-            artistID: artistID, songs: downloadedSongs, albums: downloadedAlbums)
+        guard isLive, storageUsable else { return [] }
+        let songs = downloadedSongs
+        return FoundationOfflineCatalogProjection.albums(
+            artistID: artistID, songs: songs, albums: downloadedAlbums(projectedSongs: songs))
     }
 
     /// Retain only catalog membership already fetched by a visible collection; never fetch to discover.
@@ -1045,15 +2133,90 @@ final class FoundationDownloads: ObservableObject {
         catalogRevision &+= 1
     }
 
+    /// One offline overview resolution. Track results still publish before any
+    /// container work. A later category or prefix may reuse the same owner groups.
+    @MainActor
+    final class OfflineOverview {
+        private struct Projection {
+            let visibility: Int
+            let candidates: [FoundationItem.Kind: [FoundationItem]]
+            let membership: CatalogMembership
+        }
+
+        private let downloads: FoundationDownloads
+        private let isCurrent: @MainActor () -> Bool
+        private let visibilityRevision: @MainActor () -> Int
+        private var projection: Projection?
+        private var observation: AnyCancellable?
+
+        init(
+            downloads: FoundationDownloads, isCurrent: @escaping @MainActor () -> Bool,
+            visibilityRevision: @escaping @MainActor () -> Int
+        ) {
+            self.downloads = downloads
+            self.isCurrent = isCurrent
+            self.visibilityRevision = visibilityRevision
+            observation = downloads.objectWillChange.sink { [weak self] in
+                self?.projection = nil
+            }
+        }
+
+        func catalogItems(kind: FoundationItem.Kind) throws -> [FoundationItem] {
+            try Task.checkCancellation()
+            guard isCurrent() else { throw CancellationError() }
+            guard downloads.isLive, downloads.storageUsable else { return [] }
+            guard kind != .track else { return downloads.localCatalogItems(kind: kind) }
+            let visibility = visibilityRevision()
+            if projection?.visibility != visibility {
+                let containers = downloads.localContainers(
+                    projectedSongs: downloads.downloadedSongs)
+                projection = Projection(
+                    visibility: visibility,
+                    candidates: Dictionary(grouping: containers, by: \.kind),
+                    membership: CatalogMembership(owners: downloads.owners))
+            }
+            guard let projection else { return [] }
+            // A collection model can replace even a complete saved list with
+            // an empty page independently of the download owner's publications.
+            let current = (projection.candidates[kind] ?? []).filter {
+                downloads.hasReadyProjectedTrack(for: $0, membership: projection.membership)
+            }
+            return FoundationOfflineCatalogProjection.catalogItems(
+                songs: [], availableContainers: current, kind: kind)
+        }
+
+        func search(query: String, kind: FoundationItem.Kind, limit: Int) throws -> FoundationPage {
+            try Task.checkCancellation()
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty else { return .init(items: [], nextStartIndex: nil) }
+            let matches = FoundationOfflineCatalogProjection.searchItems(
+                matching: term, in: try catalogItems(kind: kind))
+            return FoundationOfflineCatalogProjection.page(of: matches, startIndex: 0, limit: limit)
+        }
+    }
+
+    private func localContainers(projectedSongs songs: [FoundationItem]) -> [FoundationItem] {
+        let albums = downloadedAlbums(projectedSongs: songs)
+        let artists = FoundationOfflineCatalogProjection.artists(songs: songs, albums: albums)
+        return albums + artists + downloadedPlaylists
+    }
+
     /// Shared account-owned catalog projection for local browsing and search.
     func localCatalogItems(kind: FoundationItem.Kind? = nil) -> [FoundationItem] {
         guard isLive, storageUsable else { return [] }
-        let containers = downloadedAlbums + downloadedArtists + downloadedPlaylists
+        let songs = downloadedSongs
+        // A track-only request cannot return a container. Avoid deriving and checking
+        // unrelated containers before the existing kind/deduplication projection.
+        if kind == .track {
+            return FoundationOfflineCatalogProjection.catalogItems(
+                songs: songs, availableContainers: [], kind: kind)
+        }
+        let containers = localContainers(projectedSongs: songs)
         let membership = CatalogMembership(owners: owners)
         return FoundationOfflineCatalogProjection.catalogItems(
-            songs: downloadedSongs,
+            songs: songs,
             availableContainers: containers.filter {
-                availability(for: $0, membership: membership) != .unavailable
+                hasReadyProjectedTrack(for: $0, membership: membership)
             },
             kind: kind)
     }
@@ -1208,16 +2371,55 @@ final class FoundationDownloads: ObservableObject {
         }
     }
 
+    private struct DerivedMembershipKey: Hashable {
+        let kind: FoundationItem.Kind
+        let id: String
+    }
+
+    /// Bound one visible working set plus a small lookahead. Empty misses count
+    /// toward the same cap; a full memo uses the correct uncached read below.
+    private static let maximumDerivedMembershipMemoEntries = 32
+
+    #if DEBUG
+        var derivedMembershipMemoEntryCountForTesting: Int { derivedMembershipMemo.count }
+    #endif
+
+    /// Only derive the requested group. Do not allocate a flattened owner array
+    /// or eagerly index unrelated albums/artists on a single card's first read.
+    private func derivedTracks(for item: FoundationItem) -> [FoundationItem] {
+        let key = DerivedMembershipKey(kind: item.kind, id: item.id)
+        if let retained = derivedMembershipMemo[key] { return retained }
+        let isAlbum = item.kind == .album
+        var seen: Set<String> = []
+        var tracks: [FoundationItem] = []
+        for owner in owners {
+            // The local array keeps this owner's storage stable. Project only
+            // the membership field until a unique matching item is requested.
+            let ownerTracks = owner.tracks
+            for trackIndex in ownerTracks.indices {
+                let matchesGroup =
+                    isAlbum
+                    ? ownerTracks[trackIndex].album?.id == item.id
+                    : ownerTracks[trackIndex].artist?.id == item.id
+                guard matchesGroup, seen.insert(ownerTracks[trackIndex].id).inserted else {
+                    continue
+                }
+                tracks.append(ownerTracks[trackIndex])
+            }
+        }
+        if derivedMembershipMemo.count < Self.maximumDerivedMembershipMemoEntries {
+            derivedMembershipMemo[key] = tracks
+        }
+        return tracks
+    }
+
     private func snapshotTracks(
         for item: FoundationItem, membership: CatalogMembership? = nil
     ) -> [FoundationItem] {
         if item.kind == .track { return [item] }
         if item.kind == .artist {
             if let membership { return membership.artists[item.id] ?? [] }
-            var seen: Set<String> = []
-            return owners.flatMap(\.tracks).filter {
-                $0.artist?.id == item.id && seen.insert($0.id).inserted
-            }
+            return derivedTracks(for: item)
         }
         guard item.kind == .album || item.kind == .playlist else { return [] }
         if let saved = rememberedCollection(item) { return saved.tracks.map(\.item) }
@@ -1228,10 +2430,7 @@ final class FoundationDownloads: ObservableObject {
         }
         if item.kind == .album {
             if let membership { return membership.albums[item.id] ?? [] }
-            var seen: Set<String> = []
-            return owners.flatMap(\.tracks).filter {
-                $0.album?.id == item.id && seen.insert($0.id).inserted
-            }
+            return derivedTracks(for: item)
         }
         return []
     }
@@ -1244,6 +2443,26 @@ final class FoundationDownloads: ObservableObject {
 
     func availability(for item: FoundationItem) -> FoundationDownloadAvailability {
         availability(for: item, membership: nil)
+    }
+
+    /// Batch availability shares only this invocation's raw-owner membership.
+    /// Preserve contextual visibility and every candidate occurrence in input order.
+    func itemsWithDownloadedMusic(in items: [FoundationItem]) -> [FoundationItem] {
+        guard isLive, storageUsable else { return [] }
+        let needsMembership = items.contains { $0.kind == .album || $0.kind == .artist }
+        let membership = needsMembership ? CatalogMembership(owners: owners) : nil
+        return items.filter { availability(for: $0, membership: membership) != .unavailable }
+    }
+
+    /// Catalog inclusion asks only whether the exact full projection has any ready track.
+    /// Keep visibility/context intact; detailed ready/total status belongs to availability.
+    private func hasReadyProjectedTrack(
+        for item: FoundationItem, membership: CatalogMembership
+    ) -> Bool {
+        projectTracks(
+            knownCollectionTracks(for: item, membership: membership),
+            item.kind == .album ? item.id : nil
+        ).contains { isReady($0) }
     }
 
     private func availability(
@@ -1298,6 +2517,12 @@ final class FoundationDownloads: ObservableObject {
     /// Local exclusions preserve collection snapshots/order and survive successful reconciliation.
     func removeSelected(ownerIDs: Set<String>, trackIDs: Set<String>) {
         guard admitUserMutation(), storageUsable else { return }
+        for pending in pendingOriginals
+        where ownerIDs.contains(ownerID(pending.request.item))
+            || trackIDs.contains(pending.request.item.id)
+        {
+            cancelOriginalCheck(pending.id)
+        }
         let previousOwners = owners
         let previousPaused = paused
         let previousExpanded = expanded
@@ -1309,9 +2534,7 @@ final class FoundationDownloads: ObservableObject {
         paused.formIntersection(Set(owners.map(\.id)))
         expanded.formIntersection(Set(owners.map(\.id)))
         reacquiring.formIntersection(Set(owners.map(\.id)))
-        // A newer global song removal supersedes earlier pending collection reacquisition.
-        if !trackIDs.isEmpty { reacquiring = [] }
-        manifest.excludedTrackIDs = (manifest.excludedTrackIDs ?? []).union(trackIDs)
+        recordTrackRemoval(trackIDs)
         do { try save() } catch {
             owners = previousOwners
             paused = previousPaused
@@ -1320,6 +2543,13 @@ final class FoundationDownloads: ObservableObject {
             manifest = previousManifest
             reportStorageFailure()
             return
+        }
+        if !originalDeliveries.isEmpty {
+            let retained = Set(owners.map(\.id))
+            originalDeliveries = originalDeliveries.filter { retained.contains($0.key) }
+        }
+        if let request = optionsRequest, ownerIDs.contains(ownerID(request.item)) {
+            optionsRequest = nil
         }
         worker?.cancel()
         collectUnusedFiles()
@@ -1328,31 +2558,88 @@ final class FoundationDownloads: ObservableObject {
         schedule()
     }
 
+    /// Pending expansions can discover songs absent from the saved snapshot. A newer
+    /// global removal, including confirmed system deletion, supersedes their blanket
+    /// permission to clear exclusions. Ordinary downloads and owner order are unchanged.
+    private func recordTrackRemoval(_ trackIDs: Set<String>) {
+        if !trackIDs.isEmpty {
+            reacquiring = []
+            // Like an expanding reacquisition, an older choice cannot undo a newer
+            // removal, even if the song was already excluded when the sheet opened.
+            if let request = optionsRequest {
+                let superseded =
+                    request.item.kind == .track
+                    ? trackIDs.contains(request.item.id)
+                    : request.action == .downloadAgain || request.action == .existingOriginalAgain
+                if superseded { dismissDownloadOptions(requestID: request.id) }
+            }
+        }
+        manifest.excludedTrackIDs = (manifest.excludedTrackIDs ?? []).union(trackIDs)
+    }
+
     func downloadAgain(_ item: FoundationItem) {
+        guard resolvingOptionsOwner != ownerID(item), originalDeliveries[ownerID(item)] == nil
+        else { return }
         guard admitUserMutation(), storageUsable, [.track, .album, .playlist].contains(item.kind)
         else { return }
+        let id = ownerID(item)
+        guard !retainedOriginalBlocksNewStorage(item) else { return }
+        let existingOwnerIndex = owners.firstIndex(where: { $0.id == id })
+        if let index = existingOwnerIndex, item.kind == .track, automaticOriginalAvailable,
+            owners[index].requestedQuality == .original, owners[index].systemManaged,
+            owners[index].state == .failed || owners[index].state == .cancelled,
+            !isExcluded(item.id)
+        {
+            // A second explicit tap on an interrupted song takes exactly the Retry
+            // path, with no replacement identity and no removal of exclusions.
+            retry(ownerID: id, explicit: true)
+            return
+        }
+        let quality = existingOwnerIndex.map { owners[$0].requestedQuality } ?? requestedQuality()
+        let systemManaged =
+            existingOwnerIndex.map { owners[$0].systemManaged } ?? systemManagedDownloads()
+        guard
+            admitDownloadOptions(
+                for: item,
+                action: existingOwnerIndex == nil
+                    ? .downloadAgain
+                    : (quality == .original && systemManaged
+                        ? .existingOriginalAgain : .preferencesOnly),
+                quality: quality, systemManaged: systemManaged)
+        else { return }
+        _ = enqueueAgain(
+            item, existingOwnerIndex: existingOwnerIndex,
+            options: .init(quality: quality, systemManaged: systemManaged))
+    }
+
+    private func enqueueAgain(
+        _ item: FoundationItem, existingOwnerIndex: Int?, options: FoundationDownloadOptions,
+        delivery: FoundationNativeDownloadTransport.OriginalDelivery? = nil
+    ) -> Bool {
+        let identity = delivery?.intent.requestID ?? UUID()
+        let id = ownerID(item)
         let previousManifest = manifest
         let previousOwners = owners
         let previousPaused = paused
         let previousExpanded = expanded
         let previousReacquiring = reacquiring
-        let ids = Set(knownCollectionTracks(for: item).map(\.id))
-        let id = ownerID(item)
+        let ids =
+            item.kind == .track ? Set([item.id]) : Set(knownCollectionTracks(for: item).map(\.id))
         if item.kind == .track {
             manifest.excludedTrackIDs = (manifest.excludedTrackIDs ?? []).subtracting(ids)
         } else {
             reacquiring.insert(id)
             expanded.remove(id)
         }
-        let existingOwnerIndex = owners.firstIndex(where: { $0.id == id })
         if let index = existingOwnerIndex {
             paused.remove(id)
             owners[index].state = .queued
         } else {
             owners.append(
                 FoundationDownloadOwner(
-                    id: id, item: item, tracks: [], state: .queued,
-                    requestedQuality: requestedQuality(), systemManaged: systemManagedDownloads()))
+                    id: id, reconciliationIdentity: identity, item: item, tracks: [],
+                    state: .queued,
+                    requestedQuality: options.quality, systemManaged: options.systemManaged))
         }
         do { try save() } catch {
             manifest = previousManifest
@@ -1361,9 +2648,14 @@ final class FoundationDownloads: ObservableObject {
             expanded = previousExpanded
             reacquiring = previousReacquiring
             reportStorageFailure()
-            return
+            return false
         }
-        if let index = existingOwnerIndex { owners[index].reconciliationIdentity = UUID() }
+        // A failed save leaves the previous capability and identity untouched.
+        originalDeliveries[id] = delivery
+        if let index = existingOwnerIndex {
+            owners[index].reconciliationIdentity = identity
+            owners[index].lastOriginalFailure = nil
+        }
         if activeOwner == id { worker?.cancel() }
         // A leased, previously excluded file can be retained again without replacing it.
         attemptedArtwork = attemptedArtwork.filter { attempt in
@@ -1371,19 +2663,30 @@ final class FoundationDownloads: ObservableObject {
                 attempt.hasPrefix(artworkKey($0) + ":")
             })
         }
+        // Direct Download Again may unexclude a retained lease synchronously.
+        // Require the same cold verification before that Original can be reused.
+        for id in ids
+        where !isExcluded(id) && !readyFileIDs.contains(id)
+            && manifest.files[id]?.requiresOriginalCheck == true
+        {
+            quarantinedNativeTrackIDs.insert(id)
+        }
         readyFileIDs.formUnion(
             ids.filter { id in
-                guard !isExcluded(id) else { return false }
+                // A resolvable bookmark alone does not prove offline playability.
+                guard !isExcluded(id), !quarantinedNativeTrackIDs.contains(id) else { return false }
                 return knownCollectionTracks(for: item).first(where: { $0.id == id }).map {
                     fileIsPresent($0)
                 }
                     == true
             })
         errorMessage = nil
+        if !ids.isDisjoint(with: quarantinedNativeTrackIDs) { revalidateQuarantinedNative() }
         refreshStates()
         if !ids.isEmpty { offlineTrackCatalogRevision &+= 1 }
         scheduleArtwork()
         schedule()
+        return true
     }
 
     var hasPendingNativeCleanup: Bool {
@@ -1414,8 +2717,43 @@ final class FoundationDownloads: ObservableObject {
         owners.first(where: { $0.id == ownerID })?.tracks.filter { isReady($0) } ?? []
     }
 
+    private var playbackProtected = false
+    // The sole worker may be cancelled while converting, before native allocation.
+    private var preparingOriginalConversion: String?
+    private var deferredOriginalCheck = false
+
+    /// Synchronous with player intent. Only the release edge can admit a waiting owner.
+    func setPlaybackProtected(_ protected: Bool) {
+        guard isLive, playbackProtected != protected else { return }
+        playbackProtected = protected
+        if protected { originalCheck?.cancel() } else { scheduleOriginalCheck() }
+        if protected, let activeOwner, preparingOriginalConversion == activeOwner {
+            // The task's cancellation handler closes an in-flight source read, and
+            // the local encoder checks cancellation between blocks. The existing
+            // worker epilogue queues this owner for a fresh admission after playback.
+            worker?.cancel()
+        }
+        latestOriginalAssessment = nil
+        guard !protected else { return }
+        resumeDeferredOriginalCheck()
+        schedule()
+        if artworkDeferredForPlayback {
+            artworkDeferredForPlayback = false
+            scheduleArtwork()
+        }
+    }
+
+    /// Leave the saved expansion and completed tracks intact. The worker's normal
+    /// epilogue rechecks readiness, and a later admission creates fresh proposals.
+    private func deferTransferForPlayback(_ ownerID: String) -> Bool {
+        guard playbackProtected else { return false }
+        transferRevision &+= 1
+        setState(ownerID, .queued)
+        return true
+    }
+
     private func schedule() {
-        guard isLive, storageUsable, !isLoading, allowed, worker == nil,
+        guard isLive, storageUsable, !isLoading, allowed, !playbackProtected, worker == nil,
             owners.contains(where: { $0.state == .queued && !paused.contains($0.id) })
         else { return }
         let readyRevision = verifiedReadyRevision
@@ -1426,6 +2764,7 @@ final class FoundationDownloads: ObservableObject {
             self.worker = nil
             self.activeOwner = nil
             self.refreshStates()
+            self.scheduleOriginalCheck()
             if self.verifiedReadyRevision != readyRevision {
                 self.requestOfflinePlaylistPreparation()
             } else if self.offlinePreparationPending {
@@ -1437,12 +2776,17 @@ final class FoundationDownloads: ObservableObject {
 
     private func run() async {
         let epoch = generation
-        while isLive, epoch == generation, allowed, !Task.isCancelled,
+        while isLive, epoch == generation, allowed, !playbackProtected, !Task.isCancelled,
             let owner = owners.first(where: { $0.state == .queued && !paused.contains($0.id) })
         {
             activeOwner = owner.id
             do {
                 if !expanded.contains(owner.id) {
+                    // A pending collection restored from disk has no live permission
+                    // to fetch membership or clear the user's exclusions.
+                    if owner.systemManaged && owner.requestedQuality == .original {
+                        _ = try requireOriginalDelivery(owner)
+                    }
                     setState(owner.id, .expanding)
                     let tracks: [FoundationItem]
                     switch owner.item.kind {
@@ -1457,10 +2801,15 @@ final class FoundationDownloads: ObservableObject {
                     default: throw FoundationLibraryError.unavailable
                     }
                     try check(epoch: epoch, ownerID: owner.id)
-                    let reacquires = reacquiring.contains(owner.id)
+                    let requested = reacquiring.contains(owner.id)
                     let leasedFiles = manifest.files.filter { id, _ in
-                        reacquires && tracks.contains(where: { $0.id == id })
+                        requested && tracks.contains(where: { $0.id == id })
                             && (leases[id] ?? 0) > 0
+                    }
+                    if leasedFiles.values.contains(where: { $0.requiresOriginalCheck }),
+                        deferTransferForPlayback(owner.id)
+                    {
+                        return
                     }
                     let verified = try await verifyReacquisitionFiles(leasedFiles, directory)
                     try check(epoch: epoch, ownerID: owner.id)
@@ -1470,13 +2819,35 @@ final class FoundationDownloads: ObservableObject {
                         guard let current = manifest.files[id],
                             current.name == file.name, current.bytes == file.bytes,
                             current.digest == file.digest,
+                            acceptsVerifiedOriginal(file, for: id, snapshot: leasedFiles[id]),
                             let track = tracks.first(where: { $0.id == id })
                         else { return false }
                         return fileIsPresent(track)
                     }
+                    // A failed or superseded Original check cannot carry forward
+                    // readiness from another owner or an earlier leased record.
+                    var lostOriginal = false
+                    for (id, old) in leasedFiles
+                    where reusable[id] == nil && old.requiresOriginalCheck {
+                        guard let current = manifest.files[id], current.requiresOriginalCheck
+                        else { continue }
+                        readyFileIDs.remove(id)
+                        quarantinedNativeTrackIDs.insert(id)
+                        lostOriginal = true
+                    }
+                    if lostOriginal {
+                        reconcileSystemRemovals()
+                        refreshStates()
+                        refreshBytes()
+                    }
+                    // Settings can remove a package while verification is suspended.
+                    // An excluded track whose reuse was revoked stays with its existing
+                    // playback lease only. Never require or publish a replacement for it.
+                    let reacquires = requested && reacquiring.contains(owner.id)
                     guard
                         leasedFiles.keys.allSatisfy({
-                            (leases[$0] ?? 0) == 0 || reusable[$0] != nil
+                            (!reacquires && isExcluded($0)) || (leases[$0] ?? 0) == 0
+                                || reusable[$0] != nil
                         })
                     else {
                         throw CocoaError(.fileReadCorruptFile)
@@ -1508,6 +2879,9 @@ final class FoundationDownloads: ObservableObject {
                     }
                     if before != tracks { offlineTrackCatalogRevision &+= 1 }
                     rememberCollection(owner.item, tracks: tracks, complete: true)
+                    for (id, file) in reusable where file.requiresOriginalCheck && !isExcluded(id) {
+                        quarantinedNativeTrackIDs.remove(id)
+                    }
                     readyFileIDs.formUnion(reusable.keys.filter { !isExcluded($0) })
                     installCollectionSnapshot(owner.item, tracks: tracks)
                     scheduleArtwork()
@@ -1528,6 +2902,7 @@ final class FoundationDownloads: ObservableObject {
                     {
                         continue
                     }
+                    if deferTransferForPlayback(owner.id) { return }
                     transferRevision &+= 1
                     let revision = transferRevision
                     if let index = owners.firstIndex(where: { $0.id == owner.id }) {
@@ -1535,7 +2910,9 @@ final class FoundationDownloads: ObservableObject {
                         owners[index].activeTrackProgress = nil
                     }
                     if current.systemManaged {
-                        try await acquireNative(track, owner: current, epoch: epoch)
+                        guard try await acquireNative(track, owner: current, epoch: epoch) else {
+                            return
+                        }
                         continue
                     }
                     let preparation = try await library.downloadPreparation(
@@ -1545,6 +2922,7 @@ final class FoundationDownloads: ObservableObject {
                         !projectTracks([track], current.item.kind == .album ? current.item.id : nil)
                             .isEmpty
                     else { continue }
+                    if deferTransferForPlayback(owner.id) { return }
                     let ext = preparation.fileExtension.lowercased()
                     guard !ext.isEmpty, ext.count <= 8,
                         ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
@@ -1665,12 +3043,40 @@ final class FoundationDownloads: ObservableObject {
                     setState(owner.id, paused.contains(owner.id) ? .cancelled : .queued)
                     break
                 }
+                let issue =
+                    originalDeliveries[owner.id]?.intent.ownerIdentity
+                        == owner.reconciliationIdentity
+                    ? Self.originalFailure(error) : nil
+                if let issue,
+                    let index = owners.firstIndex(where: {
+                        $0.id == owner.id
+                            && $0.reconciliationIdentity == owner.reconciliationIdentity
+                    })
+                {
+                    owners[index].lastOriginalFailure = issue
+                }
                 paused.insert(owner.id)
                 setState(owner.id, .failed)
                 errorMessage =
-                    (error as? FoundationDownloadError)?.errorDescription
+                    issue?.errorDescription ?? (error as? FoundationDownloadError)?.errorDescription
                     ?? "The download could not finish. Check connectivity and available storage, then retry."
-                do { try save() } catch { reportStorageFailure() }
+                do {
+                    try save()
+                    if let issue, optionsRequest == nil, admitsAccountWork, !resetting,
+                        let failed = owners.first(where: { $0.id == owner.id }),
+                        failed.reconciliationIdentity == owner.reconciliationIdentity,
+                        failed.item.kind == .track && failed.systemManaged,
+                        failed.requestedQuality == .original && failed.state == .failed
+                    {
+                        // Offer alternatives only after persisting the failed intent.
+                        // Saving preferences cannot silently replace or retry it.
+                        optionsRequest = OptionsRequest(
+                            item: failed.item,
+                            initial: .init(quality: .original, systemManaged: true),
+                            action: .preferencesOnly, ownerIdentity: failed.reconciliationIdentity,
+                            issue: issue)
+                    }
+                } catch { reportStorageFailure() }
             }
         }
     }
@@ -1684,12 +3090,17 @@ final class FoundationDownloads: ObservableObject {
 
     private func setState(_ id: String, _ state: FoundationDownloadState) {
         guard let index = owners.firstIndex(where: { $0.id == id }) else { return }
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+            if state == .ready { originalDeliveries[id] = nil }
+        #endif
+        if state == .failed { originalDeliveries[id] = nil }
         owners[index].state = state
         if state != .downloading {
             owners[index].activeTrackID = nil
             owners[index].activeTrackProgress = nil
         }
         if state == .ready {
+            owners[index].lastOriginalFailure = nil
             owners[index].progress = 1
             owners[index].availability = availability(for: owners[index].item)
         }
@@ -1700,6 +3111,7 @@ final class FoundationDownloads: ObservableObject {
     private func reconcileSystemRemovals() {
         guard !isLoading else { return }
         var missing: Set<String> = []
+        var withdrewReadiness = false
         for (id, file) in manifest.files {
             guard let package = file.nativePackage else { continue }
             switch nativeResolution(package, directory.lastPathComponent) {
@@ -1707,14 +3119,21 @@ final class FoundationDownloads: ObservableObject {
             case .provenMissing: missing.insert(id)
             case .unverifiable:
                 quarantinedNativeTrackIDs.insert(id)
-                readyFileIDs.remove(id)
+                if readyFileIDs.remove(id) != nil { withdrewReadiness = true }
             }
         }
-        guard !missing.isEmpty else { return }
+        guard !missing.isEmpty else {
+            // A playlist refresh may have no server work. Publish lost availability now.
+            if withdrewReadiness { refreshStates() }
+            return
+        }
         let before = manifest
-        manifest.excludedTrackIDs = (manifest.excludedTrackIDs ?? []).union(missing)
-        for id in missing { manifest.files.removeValue(forKey: id) }
+        recordTrackRemoval(missing)
         do {
+            for id in missing {
+                guard let file = before.files[id] else { throw FoundationDownloadError.cleanup }
+                try manifest.withdraw(id, file: file, directory: directory)
+            }
             try save()
             quarantinedNativeTrackIDs.subtract(missing)
         } catch {
@@ -1727,19 +3146,40 @@ final class FoundationDownloads: ObservableObject {
         refreshBytes()
     }
 
+    private func resumeDeferredOriginalCheck() {
+        guard deferredOriginalCheck, !playbackProtected, inventoryTask == nil,
+            isLive, storageUsable, !isLoading, !resetting
+        else { return }
+        deferredOriginalCheck = false
+        revalidateQuarantinedNative(originalsOnly: true)
+    }
+
     /// Foreground/explicit Retry is a single bounded verification boundary, not a
     /// polling loop. Reuse the existing verifier and task owner; never reacquire bytes.
-    private func revalidateQuarantinedNative() {
+    private func revalidateQuarantinedNative(originalsOnly: Bool = false) {
         guard isLive, storageUsable, !isLoading, !resetting, inventoryTask == nil else { return }
         let candidates = manifest.files.filter { id, file in
-            quarantinedNativeTrackIDs.contains(id) && !isExcluded(id) && file.nativePackage != nil
+            guard quarantinedNativeTrackIDs.contains(id), !isExcluded(id),
+                file.nativePackage != nil
+            else { return false }
+            if originalsOnly && !file.requiresOriginalCheck { return false }
+            if playbackProtected && file.requiresOriginalCheck {
+                deferredOriginalCheck = true
+                return false
+            }
+            return true
         }
         guard !candidates.isEmpty else { return }
         let verifier = verifyInventoryFiles
         let directory = directory
         let epoch = generation
         inventoryTask = Task { [weak self] in
-            defer { self?.finishHandoffWorkIfIdle() }
+            defer {
+                if let self, self.generation == epoch {
+                    self.resumeDeferredOriginalCheck()
+                }
+                self?.finishHandoffWorkIfIdle()
+            }
             do {
                 let verified = try await verifier(candidates, directory)
                 guard let self, self.isLive, self.generation == epoch, !Task.isCancelled else {
@@ -1748,6 +3188,7 @@ final class FoundationDownloads: ObservableObject {
                 for (id, file) in verified {
                     guard let package = file.nativePackage,
                         let current = self.manifest.files[id], current.name == file.name,
+                        self.acceptsVerifiedOriginal(file, for: id, snapshot: candidates[id]),
                         current.nativePackage?.bookmark == package.bookmark,
                         current.nativePackage?.sessionIdentifier == package.sessionIdentifier,
                         !self.isExcluded(id),
@@ -1796,11 +3237,8 @@ final class FoundationDownloads: ObservableObject {
             guard let package = file.nativePackage, !retired.contains(package.sessionIdentifier)
             else { continue }
             guard allowNativeCleanup else { throw FoundationDownloadError.cleanup }
-            switch nativeResolution(package, directory.lastPathComponent) {
-            case .available(let url): try FileManager.default.removeItem(at: url)
-            case .provenMissing: break
-            case .unverifiable: throw FoundationDownloadError.cleanup
-            }
+            try package.removeOwnedPackage(
+                resolved: nativeResolution(package, directory.lastPathComponent))
         }
         // Any unknown receipt is authority too; do not erase it with the directory.
         for url in try FileManager.default.contentsOfDirectory(
@@ -1813,19 +3251,9 @@ final class FoundationDownloads: ObservableObject {
         manifest.nativePendingSessions = nil
     }
 
-    private func acquireNative(
-        _ track: FoundationItem, owner: FoundationDownloadOwner, epoch: UInt
-    ) async throws {
-        guard owner.requestedQuality != .original else {
-            throw FoundationDownloadError.originalSystemManagementUnavailable
-        }
-        let identity = owner.reconciliationIdentity
-        let proposal = try await library.nativeDownloadProposal(
-            for: track, quality: owner.requestedQuality, allowsCellular: allowsCellular)
-        try check(epoch: epoch, ownerID: owner.id)
-        guard owners.first(where: { $0.id == owner.id })?.reconciliationIdentity == identity else {
-            throw CancellationError()
-        }
+    private func beginNativeSession(_ track: FoundationItem) throws
+        -> FoundationNativeAllocationStore
+    {
         // One unique transfer scope. Only opaque identifiers survive in the completed
         // record; URLs and header credentials are confined to the transient proposal.
         let session =
@@ -1839,6 +3267,221 @@ final class FoundationDownloads: ObservableObject {
         }
         knownNativeSessions.insert(session)
         liveNativeSessions.insert(session)
+        return FoundationNativeAllocationStore(
+            directory: directory, sessionIdentifier: session, trackID: track.id)
+    }
+
+    @MainActor
+    private final class OriginalAttempt {
+        var deferred = false
+        var store: FoundationNativeAllocationStore?
+        var source: FoundationManagedOriginalFLAC.VerifiedResources?
+        var completed: FoundationNativeDownloadTransport.OriginalCompletion?
+    }
+
+    private func requireOriginalDelivery(_ owner: FoundationDownloadOwner) throws
+        -> FoundationNativeDownloadTransport.OriginalDelivery
+    {
+        guard let delivery = originalDeliveries[owner.id],
+            let library = library as? FoundationJellyfinLibrary, allowNativeCleanup,
+            delivery.intent.account == accountScope,
+            !delivery.intent.isRetry || retryMediaIsClear(owner.item.id),
+            delivery.intent.matches(owner, library: library)
+        else { throw FoundationDownloadError.originalSystemManagementUnavailable }
+        return delivery
+    }
+
+    private func acquireOriginal(
+        _ track: FoundationItem, owner: FoundationDownloadOwner, epoch: UInt
+    ) async throws -> Bool {
+        let delivery = try requireOriginalDelivery(owner)
+        guard let library = self.library as? FoundationJellyfinLibrary else {
+            throw FoundationDownloadError.originalSystemManagementUnavailable
+        }
+        let revision = transferRevision
+        let cellular = allowsCellular
+        let attempt = OriginalAttempt()
+        let current: @MainActor @Sendable () -> Bool = {
+            #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+                guard self.isManagedOriginalApp, UIApplication.shared.applicationState == .active
+                else {
+                    return false
+                }
+            #endif
+            guard !Task.isCancelled, self.isLive, self.storageUsable, self.allowed,
+                self.generation == epoch, self.transferRevision == revision,
+                self.activeOwner == owner.id, !self.paused.contains(owner.id),
+                self.allowsCellular == cellular, !self.isExcluded(track.id),
+                self.manifest.files[track.id] == nil,
+                !self.quarantinedNativeTrackIDs.contains(track.id),
+                let active = self.owners.first(where: { $0.id == owner.id }),
+                self.originalDeliveries[owner.id]?.intent == delivery.intent,
+                active.activeTrackID == track.id, active.state == .downloading,
+                active.tracks.contains(where: { $0.id == track.id }),
+                let latest = self.library as? FoundationJellyfinLibrary,
+                delivery.intent.matches(active, library: latest)
+            else { return false }
+            return !self.projectTracks([track], owner.item.kind == .album ? owner.item.id : nil)
+                .isEmpty
+        }
+        let admit: @MainActor @Sendable () -> Bool = {
+            guard current() else { return false }
+            attempt.deferred = self.deferTransferForPlayback(owner.id)
+            return !attempt.deferred
+        }
+        guard current() else { throw CancellationError() }
+        var published = false
+        defer {
+            if let session = attempt.store?.sessionIdentifier {
+                if published {
+                    finishNativeSession(session)
+                } else {
+                    settlingNativeSessions.insert(session)
+                }
+            }
+        }
+        if let packaging = delivery.assessment?.snapshot.packaging, packaging != .directFLAC {
+            preparingOriginalConversion = owner.id
+        }
+        defer { preparingOriginalConversion = nil }
+        do {
+            try await library.withManagedFLACResources(
+                for: track, owner: accountScope, root: originalRoot,
+                allowsCellular: cellular, packetsPerSegment: delivery.packetsPerSegment,
+                assessed: delivery.assessment?.snapshot,
+                admitMetadata: delivery.assessment == nil ? nil : admit,
+                isCurrent: { !Task.isCancelled }, admitTransfer: admit,
+                consume: { @Sendable resources in
+                    try await self.allocateOriginal(
+                        track, delivery: delivery, attempt: attempt,
+                        resources: resources, admit: admit)
+                })
+            // 515 has now checked all requested ranges, revoked the resource
+            // handle and closed both anonymous files. Only now may we publish.
+            guard current(), let store = attempt.store, let source = attempt.source,
+                let completion = attempt.completed
+            else { throw CancellationError() }
+            let file = try await completion.validatedFile(
+                store, source: source, isCurrent: current)
+            guard current() else { throw CancellationError() }
+            try completion.requireOwnership(store, source: source)
+            manifest.nativePendingSessions?.remove(store.sessionIdentifier)
+            manifest.files[track.id] = file
+            do { try save() } catch {
+                manifest.files.removeValue(forKey: track.id)
+                manifest.nativePendingSessions?.insert(store.sessionIdentifier)
+                throw error
+            }
+            finalizedNativeSessions.insert(store.sessionIdentifier)
+            readyFileIDs.insert(track.id)
+            refreshBytes()
+            published = true
+            return true
+        } catch {
+            if let store = attempt.store {
+                do {
+                    if let proof = try await delivery.retire(
+                        store, source: attempt.source, completion: attempt.completed)
+                    {
+                        retiredOriginals[store.sessionIdentifier] = proof
+                        commitOriginalDrain(store.sessionIdentifier)
+                    }
+                    if isLive && generation == epoch {
+                        manifest.nativePendingSessions?.remove(store.sessionIdentifier)
+                        do { try save() } catch {
+                            manifest.nativePendingSessions?.insert(store.sessionIdentifier)
+                            throw error
+                        }
+                    }
+                } catch {
+                    quarantinedNativeTrackIDs.insert(track.id)
+                    throw FoundationDownloadError.cleanup
+                }
+            }
+            if attempt.deferred, (error as? FoundationDownloadError) == .cancelled { return false }
+            // Preserve the failure boundary after the same mandatory retirement.
+            // A rejected native task can leave a completion only for reclamation.
+            if (error as? FoundationDownloadError) == .incomplete {
+                if attempt.store == nil {
+                    throw FoundationDownloadError.originalProblem(.stagedBytes)
+                }
+                throw FoundationDownloadError.originalProblem(.packageReadback)
+            }
+            throw error
+        }
+    }
+
+    private func allocateOriginal(
+        _ track: FoundationItem,
+        delivery: FoundationNativeDownloadTransport.OriginalDelivery,
+        attempt: OriginalAttempt, resources: FoundationManagedOriginalFLAC.VerifiedResources,
+        admit: @MainActor @Sendable () -> Bool
+    ) async throws {
+        preparingOriginalConversion = nil
+        guard attempt.store == nil else { throw FoundationDownloadError.cancelled }
+        let request = try await originalStorageRequest(for: track, admit: admit)
+        guard attempt.store == nil, admit() else { throw FoundationDownloadError.cancelled }
+        let store = try beginNativeSession(track)
+        attempt.store = store
+        attempt.source = resources
+        do {
+            try store.reserve()
+        } catch {
+            // No suspension and no factory invocation since the pending save.
+            // A failed fsync may have committed a receipt. Only proven absence
+            // permits releasing the live claim without inspecting a receipt.
+            if absentOriginalReceipt(store) {
+                let session = store.sessionIdentifier
+                manifest.nativePendingSessions?.remove(session)
+                do { try save() } catch {
+                    manifest.nativePendingSessions?.insert(session)
+                    throw FoundationDownloadError.cleanup
+                }
+                knownNativeSessions.remove(session)
+                attempt.store = nil
+                finishNativeSession(session)
+            }
+            throw error
+        }
+        do {
+            attempt.completed = try await delivery.acquire(
+                resources, store: store, request: request)
+        } catch let failure as FoundationNativeDownloadTransport.OriginalFailure {
+            attempt.completed = failure.unpublished
+            if failure.terminalNoAllocation && knownNativeSessions.contains(store.sessionIdentifier)
+            {
+                terminalNativeFinalitySessions.insert(store.sessionIdentifier)
+            }
+            throw failure.reason
+        }
+    }
+
+    private func absentOriginalReceipt(_ store: FoundationNativeAllocationStore) -> Bool {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var entry = stat()
+        return fstatat(fd, store.receiptURL.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) != 0
+            && errno == ENOENT
+    }
+
+    /// Returns false on playback deferral before transfer or allocation.
+    private func acquireNative(
+        _ track: FoundationItem, owner: FoundationDownloadOwner, epoch: UInt
+    ) async throws -> Bool {
+        if owner.requestedQuality == .original {
+            return try await acquireOriginal(track, owner: owner, epoch: epoch)
+        }
+        let identity = owner.reconciliationIdentity
+        let proposal = try await library.nativeDownloadProposal(
+            for: track, quality: owner.requestedQuality, allowsCellular: allowsCellular)
+        try check(epoch: epoch, ownerID: owner.id)
+        guard owners.first(where: { $0.id == owner.id })?.reconciliationIdentity == identity else {
+            throw CancellationError()
+        }
+        if deferTransferForPlayback(owner.id) { return false }
+        let store = try beginNativeSession(track)
+        let session = store.sessionIdentifier
         var published = false
         defer {
             if published {
@@ -1849,8 +3492,6 @@ final class FoundationDownloads: ObservableObject {
         }
         let file: FoundationDownloadManifest.File
         do {
-            let store = FoundationNativeAllocationStore(
-                directory: directory, sessionIdentifier: session, trackID: track.id)
             if let nativeTransfer {
                 file = try await nativeTransfer(proposal, store, allowsCellular, { _, _ in })
             } else {
@@ -1890,6 +3531,7 @@ final class FoundationDownloads: ObservableObject {
             readyFileIDs.insert(track.id)
             refreshBytes()
             published = true
+            return true
         } catch {
             do {
                 try file.nativePackage?.removeOwnedPackage(scope: directory.lastPathComponent)
@@ -1982,12 +3624,14 @@ final class FoundationDownloads: ObservableObject {
             }
             if let package = manifest.files[id]?.nativePackage {
                 do {
-                    switch nativeResolution(package, directory.lastPathComponent) {
-                    case .available(let url): try FileManager.default.removeItem(at: url)
-                    case .provenMissing: break
-                    case .unverifiable: throw FoundationDownloadError.cleanup
+                    let resolution = nativeResolution(package, directory.lastPathComponent)
+                    var updated = manifest
+                    guard let file = manifest.files[id] else {
+                        throw FoundationDownloadError.cleanup
                     }
-                    manifest.files.removeValue(forKey: id)
+                    try updated.withdraw(id, file: file, directory: directory)
+                    try package.removeOwnedPackage(resolved: resolution)
+                    manifest = updated
                     pendingDeletion.remove(id)
                     quarantinedNativeTrackIDs.remove(id)
                 } catch {
@@ -2040,20 +3684,110 @@ final class FoundationDownloads: ObservableObject {
         }
     }
 
+    // Positive references only. Never retain owner arrays or infer ownership from
+    // the manifest alone. A shared cover needs only one currently eligible source.
+    private struct ArtworkReference {
+        let trackID: String?
+    }
+
+    private var artworkReferences: [String: ArtworkReference] = [:]
+
+    #if DEBUG
+        var artworkReferenceCountForTesting: Int { artworkReferences.count }
+
+        func retainsArtworkForTesting(_ item: FoundationItem) -> Bool {
+            retainsArtwork(artworkKey(item), for: item)
+        }
+    #endif
+
+    private func retainsArtwork(_ key: String, for item: FoundationItem) -> Bool {
+        if let reference = artworkReferences[key] {
+            // Exclusions can change independently of owners during native recovery.
+            // Check the live set on every hit, including after a suspended read.
+            if let trackID = reference.trackID, isExcluded(trackID) {
+                artworkReferences.removeValue(forKey: key)
+            } else {
+                return true
+            }
+        }
+
+        // Match retainedArtworkItems without materializing unrelated covers.
+        // A rejected reference may have another owner of the same artwork.
+        func matches(_ item: FoundationItem, trackID: String?) -> Bool {
+            if let trackID, isExcluded(trackID) { return false }
+            let artwork = item.catalogArtworkItem
+            guard artwork.kind != .track, artworkKey(artwork) == key else { return false }
+            // Bound both count and text size. Oversized keys still use exact lookup.
+            if key.utf8.count <= 1_024, (trackID?.utf8.count ?? 0) <= 1_024 {
+                if artworkReferences.count >= 64 {
+                    artworkReferences.removeAll(keepingCapacity: true)
+                }
+                artworkReferences[key] = ArtworkReference(trackID: trackID)
+            }
+            return true
+        }
+
+        // A track can supply retained artwork only through its album. Skip unrelated
+        // IDs before projecting a cover. Possible matches still require the full key,
+        // catalog-source compatibility and a live, non-excluded reference.
+        let targetID = item.catalogArtworkItem.id
+        for owner in owners where expanded.contains(owner.id) {
+            let trackID = owner.item.kind == .track ? owner.item.id : nil
+            if matches(owner.item, trackID: trackID) { return true }
+            for track in owner.tracks {
+                if track.kind == .track, track.album?.id != targetID { continue }
+                if matches(track, trackID: track.id) { return true }
+            }
+        }
+        return false
+    }
+
     /// Scoped, opaque identity for view task keys; unrelated artwork changes do not restart reads.
     func retainedArtworkIdentity(for item: FoundationItem) -> String? {
-        guard isLive, storageUsable, !isLoading,
-            retainedArtworkItems.contains(where: { artworkKey($0) == artworkKey(item) }),
-            let record = manifest.artwork?[artworkKey(item)]
+        guard isLive, storageUsable, !isLoading else { return nil }
+        let key = artworkKey(item)
+        guard let record = manifest.artwork?[key], retainsArtwork(key, for: item)
         else { return nil }
         return record.file.name
     }
 
+    /// Read the retained album cover at native task creation. The independent
+    /// artwork queue can finish during ingestion and conversion. Only wait for
+    /// an already scheduled cover, never start a second request or join the
+    /// entire queue. Missing or unreadable art is optional.
+    func originalStorageRequest(
+        for track: FoundationItem, admit: @MainActor @Sendable () -> Bool
+    ) async throws -> FoundationNativeDownloadTransport.OriginalRequest {
+        guard admit() else { throw FoundationDownloadError.cancelled }
+        let cover = track.catalogArtworkItem
+        let key = artworkKey(cover)
+        let attempt = key + ":" + (cover.primaryImageTag ?? "")
+        if cover.kind == .album {
+            for _ in 0..<12 {
+                guard manifest.artwork?[key] == nil, artworkTask != nil,
+                    !attemptedArtwork.contains(attempt), retainsArtwork(key, for: cover)
+                else { break }
+                try await Task.sleep(for: .milliseconds(50))
+                guard admit() else { throw FoundationDownloadError.cancelled }
+            }
+        }
+        var artwork: Data?
+        if cover.kind == .album, let bytes = await retainedArtwork(for: cover) {
+            guard admit() else { throw FoundationDownloadError.cancelled }
+            let valid = await Task.detached(priority: .utility) {
+                FoundationCurrentArtwork.decode(bytes) != nil
+            }.value
+            if valid && retainsArtwork(key, for: cover) { artwork = bytes }
+        }
+        guard admit() else { throw FoundationDownloadError.cancelled }
+        return .init(trackID: track.id, title: track.title, artwork: artwork)
+    }
+
     /// Local-only read. A failed tag refresh can keep the last validated rendition for this identity.
     func retainedArtwork(for item: FoundationItem) async -> Data? {
-        guard admitsAccountWork, storageUsable, !isLoading,
-            retainedArtworkItems.contains(where: { artworkKey($0) == artworkKey(item) }),
-            let record = manifest.artwork?[artworkKey(item)],
+        guard admitsAccountWork, storageUsable, !isLoading else { return nil }
+        let key = artworkKey(item)
+        guard let record = manifest.artwork?[key], retainsArtwork(key, for: item),
             let url = FoundationDownloadStorage.fileURL(record.file, directory: directory)
         else { return nil }
         let operation = UUID()
@@ -2077,13 +3811,21 @@ final class FoundationDownloads: ObservableObject {
         }
         let data = await task.value
         guard admitsAccountWork, generation == epoch, !Task.isCancelled,
-            retainedArtworkItems.contains(where: { artworkKey($0) == artworkKey(item) })
+            retainsArtwork(key, for: item)
         else { return nil }
         return data
     }
 
     private func scheduleArtwork() {
         guard isLive, storageUsable, !isLoading, allowed, artworkTask == nil else { return }
+        // Coalesce requests before materializing the retained cover inventory.
+        guard !playbackProtected else {
+            artworkDeferredForPlayback = true
+            return
+        }
+        #if DEBUG
+            offlineArtworkScansForTesting += 1
+        #endif
         let items = retainedArtworkItems.filter { item in
             let attempt = artworkKey(item) + ":" + (item.primaryImageTag ?? "")
             guard !attemptedArtwork.contains(attempt) else { return false }
@@ -2097,9 +3839,11 @@ final class FoundationDownloads: ObservableObject {
             guard let self else { return }
             defer { self.finishHandoffWorkIfIdle() }
             for item in items {
-                guard self.isLive, self.allowed, self.generation == epoch, !Task.isCancelled else {
-                    break
-                }
+                // Finish the admitted request. Between covers, let the existing task
+                // epilogue recheck scheduling without marking the next item attempted.
+                guard self.isLive, self.storageUsable, !self.isLoading, self.allowed,
+                    self.generation == epoch, !Task.isCancelled, !self.playbackProtected
+                else { break }
                 let key = self.artworkKey(item)
                 let attempt = key + ":" + (item.primaryImageTag ?? "")
                 do {
@@ -2118,7 +3862,7 @@ final class FoundationDownloads: ObservableObject {
                     }
                     try Task.checkCancellation()
                     guard self.isLive, self.allowed, self.generation == epoch,
-                        self.retainedArtworkItems.contains(where: { self.artworkKey($0) == key })
+                        self.retainsArtwork(key, for: item)
                     else { continue }
                     try await self.storeArtwork(rendition, item: item, epoch: epoch)
                     self.attemptedArtwork.insert(attempt)
@@ -2178,7 +3922,7 @@ final class FoundationDownloads: ObservableObject {
         let digest = try await FoundationDownloadStorage.digestOffMain(stage)
         try Task.checkCancellation()
         guard isLive, allowed, generation == epoch,
-            retainedArtworkItems.contains(where: { artworkKey($0) == key })
+            retainsArtwork(key, for: item)
         else { throw CancellationError() }
         let file = FoundationDownloadManifest.File(
             name: UUID().uuidString + ".jpg", bytes: Int64(data.count), digest: digest)
@@ -2294,13 +4038,16 @@ final class FoundationDownloads: ObservableObject {
         }
     }
 
-    func reconcilePlaylists() {
+    func reconcilePlaylists(afterForeground: Bool = false) {
         guard isLive, storageUsable else { return }
         if handoffAdmission != nil {
             deferredReconciliation = true
+            if afterForeground { deferredPresentationRefresh = true }
             return
         }
         reconcileSystemRemovals()
+        // Only foreground recovery verifies quarantined bytes. Playlist edits do not retry.
+        if afterForeground { revalidateQuarantinedNative() }
         syncPending = true
         offlinePreparationPending =
             offlinePreparationPending || library.supportsOfflinePlaylistPreparation
@@ -2571,6 +4318,9 @@ final class FoundationDownloads: ObservableObject {
     }
 
     func invalidate() {
+        clearOriginalChecks()
+        originalDeliveries.removeAll()
+        optionsRequest = nil
         cancelHandoffLeaseWait()
         cancelHandoffOperationsWait()
         cancelHandoffWorkWait()
@@ -2581,8 +4331,11 @@ final class FoundationDownloads: ObservableObject {
         deferredPresentationRefresh = false
         for model in collectionModels.values { model.clearRetainedData() }
         collectionModels.removeAll()
+        artworkDeferredForPlayback = false
         artworkTask?.cancel()
         isLive = false
+        derivedMembershipMemo.removeAll()
+        artworkReferences.removeAll()
         generation &+= 1
         worker?.cancel()
         syncTask?.cancel()
@@ -2595,6 +4348,9 @@ final class FoundationDownloads: ObservableObject {
     func removeAll() async -> Bool {
         guard admitUserMutation(), !resetting else { return false }
         resetting = true
+        clearOriginalChecks()
+        originalDeliveries.removeAll()
+        optionsRequest = nil
         defer { resetting = false }
         let previouslyUsable = storageUsable
         if previouslyUsable {
@@ -2610,6 +4366,8 @@ final class FoundationDownloads: ObservableObject {
         }
         storageUsable = false
         generation &+= 1
+        let removalEpoch = generation
+        var nativeRetirementJoined = false
         syncPending = false
         offlinePreparationPending = false
         inventoryTask?.cancel()
@@ -2617,12 +4375,14 @@ final class FoundationDownloads: ObservableObject {
         worker?.cancel()
         syncTask?.cancel()
         await artworkTask?.value
+        await originalCheck?.value
         await worker?.value
+        if !retiredOriginals.isEmpty { await joinOriginalDrains() }
         await syncTask?.value
         await inventoryTask?.value
+        guard isLive, generation == removalEpoch, !Task.isCancelled else { return false }
         inventoryTask = nil
         isLoading = false
-        guard isLive else { return false }
         errorMessage = nil
         if leases.values.contains(where: { $0 > 0 }), previouslyUsable {
             let previousOwners = owners
@@ -2657,6 +4417,59 @@ final class FoundationDownloads: ObservableObject {
             return errorMessage == nil
         }
         do {
+            let pending = manifest.nativePendingSessions ?? []
+            #if DEBUG
+                FoundationNativeDownloadTransport.traceRetirement(
+                    "boundary=remove-all-pending count=\(pending.count)")
+            #endif
+            if !pending.isEmpty {
+                // The startup inventory was cancelled above. Its old generation cannot
+                // authorize this explicit cleanup; join a fresh scoped retirement first.
+                let retired: Set<String>
+                if let nativeRetirement {
+                    retired = await nativeRetirement(pending, directory)
+                } else {
+                    retired = await FoundationNativeDownloadTransport.retireInterruptedSessions(
+                        pending, directory: directory,
+                        mayRetire: { [weak self] in
+                            guard let self else { return false }
+                            return self.isLive && self.resetting
+                                && self.generation == removalEpoch && !Task.isCancelled
+                        })
+                }
+                nativeRetirementJoined = true
+                #if DEBUG
+                    FoundationNativeDownloadTransport.traceRetirement(
+                        "boundary=remove-all-returned count=\(retired.count)")
+                #endif
+                guard isLive, resetting, generation == removalEpoch, !Task.isCancelled else {
+                    return false
+                }
+                // A returned identifier alone cannot discard an allocation. Require
+                // its durable, correctly scoped retirement proof before publication.
+                let proved = Set(
+                    pending.filter { identifier in
+                        guard retired.contains(identifier) else { return false }
+                        let store = FoundationNativeAllocationStore(
+                            directory: directory, sessionIdentifier: identifier)
+                        return (try? store.load().hasProvenRetirement) == true
+                    })
+                #if DEBUG
+                    FoundationNativeDownloadTransport.traceRetirement(
+                        "boundary=remove-all-proved count=\(proved.count)")
+                #endif
+                manifest.nativePendingSessions = (manifest.nativePendingSessions ?? [])
+                    .subtracting(proved)
+                try save()
+                inventoryRetiredNativeSessions.formUnion(proved)
+                nativeInventoryRetired(proved)
+                guard isLive, resetting, generation == removalEpoch, !Task.isCancelled else {
+                    return false
+                }
+                guard manifest.nativePendingSessions?.isEmpty ?? true else {
+                    throw FoundationDownloadError.cleanup
+                }
+            }
             try removeNativePackages()
             if FileManager.default.fileExists(atPath: directory.path) {
                 try FileManager.default.removeItem(at: directory)
@@ -2664,6 +4477,7 @@ final class FoundationDownloads: ObservableObject {
             try FoundationDownloadStorage.prepare(directory)
             manifest = FoundationDownloadManifest()
             attemptedArtwork = []
+            artworkDeferredForPlayback = false
             artworkRevision &+= 1
             readyFileIDs = []
             owners = []
@@ -2677,25 +4491,41 @@ final class FoundationDownloads: ObservableObject {
             refreshBytes()
             return true
         } catch {
-            await recoverFailedRemoval(previouslyUsable: previouslyUsable)
+            #if DEBUG
+                FoundationNativeDownloadTransport.traceRetirement(
+                    "boundary=remove-all-failed "
+                        + FoundationNativeDownloadErrorFields.scalars(error))
+
+            #endif
+            guard isLive, generation == removalEpoch, !Task.isCancelled else { return false }
+            await recoverFailedRemoval(
+                previouslyUsable: previouslyUsable,
+                nativeRetirementAlreadyJoined: nativeRetirementJoined)
             return false
         }
     }
 
-    private func recoverFailedRemoval(previouslyUsable: Bool) async {
+    private func recoverFailedRemoval(
+        previouslyUsable: Bool, nativeRetirementAlreadyJoined: Bool = false
+    ) async {
         errorMessage = "Downloaded storage could not be removed. Retry Remove All Downloads."
         refreshBytes()
         guard previouslyUsable, isLive else { return }
         // One existing inventory owner/verification pass. Its generation/live checks
         // and protected save gate availability; unreadable prior storage stays blocked.
-        beginInventory(recoveringRemovalFailure: true)
+        beginInventory(
+            recoveringRemovalFailure: true,
+            nativeRetirementAlreadyJoined: nativeRetirementAlreadyJoined)
         await inventoryTask?.value
     }
 
     /// Joins the owner tasks present after fencing, not native callbacks or other resources.
     func waitForHandoffOwnerTasks(_ token: UUID) async -> Bool {
         guard isLive, handoffAdmission == token, handoffWorkWaiter == nil else { return false }
-        guard worker != nil || artworkTask != nil || syncTask != nil || inventoryTask != nil else {
+        guard
+            originalCheck != nil || worker != nil || artworkTask != nil || syncTask != nil
+                || inventoryTask != nil
+        else {
             return !Task.isCancelled
         }
         let id = UUID()
@@ -2720,7 +4550,8 @@ final class FoundationDownloads: ObservableObject {
     }
 
     private func finishHandoffWorkIfIdle() {
-        guard worker == nil, artworkTask == nil, syncTask == nil, inventoryTask == nil,
+        guard originalCheck == nil, worker == nil, artworkTask == nil, syncTask == nil,
+            inventoryTask == nil,
             let waiter = handoffWorkWaiter
         else { return }
         handoffWorkWaiter = nil
@@ -2840,7 +4671,9 @@ final class FoundationDownloads: ObservableObject {
         invalidate()
         let retirementGeneration = generation
         await artworkTask?.value
+        await originalCheck?.value
         await worker?.value
+        if !retiredOriginals.isEmpty { await joinOriginalDrains() }
         await syncTask?.value
         await inventoryTask?.value
         inventoryTask = nil
@@ -2869,7 +4702,7 @@ final class FoundationDownloads: ObservableObject {
                     manifest.artwork?.values.allSatisfy({ $0.file.nativePackage == nil }) ?? true
                 else { throw FoundationDownloadError.cleanup }
                 if let nativeRecovery,
-                    manifest.files.values.contains(where: { $0.nativePackage != nil })
+                    manifest.allocationEntries.contains(where: { $0.value.nativePackage != nil })
                 {
                     // Recheck even when a prior attempt already consumed the exact
                     // proof. A replacement marker never inherits cached authority.
@@ -2877,7 +4710,7 @@ final class FoundationDownloads: ObservableObject {
                         generation == retirementGeneration, manifestRevision == revision,
                         !isLive, mayContinue()
                     else { throw FoundationDownloadError.cleanup }
-                    let missing = manifest.files.filter { track, file in
+                    let missing = manifest.allocationEntries.filter { track, file in
                         guard let package = file.nativePackage else { return false }
                         let liveProof =
                             finalizedNativeSessions.contains(package.sessionIdentifier)
@@ -2938,7 +4771,7 @@ final class FoundationDownloads: ObservableObject {
                 #if FOUNDATION_ISOLATED_TEST_HOST
                     var allAllocatedAlreadyRetired = true
                 #endif
-                for (track, file) in manifest.files {
+                for (track, file) in manifest.allocationEntries {
                     guard let package = file.nativePackage else { continue }
                     let identifier = package.sessionIdentifier
                     let store = FoundationNativeAllocationStore(
@@ -2974,6 +4807,13 @@ final class FoundationDownloads: ObservableObject {
                     allocated[identifier] = .init(
                         trackID: track, package: package,
                         expectedFinalityProof: recoveredProofs[identifier]?.finality)
+                }
+                for (identifier, proof) in retiredOriginals where required.contains(identifier) {
+                    guard drainedNativeSessions.contains(identifier),
+                        !seenAllocated.contains(identifier), allocated[identifier] == nil,
+                        proof.package.sessionIdentifier == identifier
+                    else { throw FoundationDownloadError.cleanup }
+                    allocated[identifier] = .init(retiredOriginal: proof)
                 }
                 #if FOUNDATION_ISOLATED_TEST_HOST
                     let checkpoint = isolatedNoFactoryCheckpoint
@@ -3030,6 +4870,8 @@ final class FoundationDownloads: ObservableObject {
                     await isolatedAfterAccountRemoval?()
                 #endif
                 knownNativeSessions.removeAll()
+                retiredOriginals.removeAll()
+                originalDrainWrites.removeAll()
                 terminalNativeFinalitySessions.removeAll()
                 consumedNoFactorySessions.removeAll()
                 consumedAllocatedSignOutProofs.removeAll()

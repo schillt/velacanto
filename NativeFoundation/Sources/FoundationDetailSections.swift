@@ -264,8 +264,8 @@ struct FoundationRelatedSection<Card: View>: View {
                     }.foundationCarouselContentPadding()
                 }
                 .onScrollPhaseChange { _, phase in
-                    pageDemand.scrollPhaseChanged(
-                        to: phase, footerVisible: pageDemand.footerVisible,
+                    $pageDemand.requestPageOnScroll(
+                        to: phase,
                         active: isActive && isVisible && scenePhase == .active,
                         allowsNetwork: !connectivity.localOnly,
                         isLoading: model.isLoading, hasError: model.errorMessage != nil)
@@ -361,7 +361,7 @@ struct FoundationArtistSuggestedSongs: View {
     @EnvironmentObject private var connectivity: FoundationConnectivity
     let artist: FoundationItem
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     let navigate: (FoundationItem) -> Void
     @StateObject private var model = FoundationBrowseModel(
@@ -576,7 +576,7 @@ extension View {
 
 #if os(iOS)
     /// Observes activity without winning, cancelling, or delaying any app gesture.
-    private struct FoundationGrabberTouchObserver: UIViewRepresentable {
+    struct FoundationGrabberTouchObserver: UIViewRepresentable {
         let interaction: (Bool) -> Void
 
         func makeUIView(context: Context) -> ObserverView {

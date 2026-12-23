@@ -477,6 +477,41 @@ final class FoundationSearchResolverTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.id), ["fresh"])
     }
 
+    func testRankingKeepsFirstOccurrenceAndBreaksFoldedTitleTiesByKindAndID() {
+        let album = Self.item("same", "CAFÉ!", kind: .album)
+        let artist = Self.item("same", "cafe", kind: .artist)
+        let playlist = Self.item("same", "Café", kind: .playlist)
+        let firstTrack = Self.item("10", "Café")
+        let secondTrack = Self.item("2", "CAFE")
+        let track = Self.item("same", "Cafe\u{301}")
+        let prefix = Self.item("prefix", "Café Noir")
+        let contains = Self.item("contains", "The Café")
+        let typo = Self.item("typo", "Caff")
+        let subtitle = FoundationItem(
+            id: "subtitle", title: "Alpine", subtitle: "Café", kind: .track, duration: nil)
+        let viaArtist = Self.item("artist", "Birch", artist: "Cafe")
+        var viaAlbum = Self.item("album", "Dune")
+        viaAlbum.album = .init(id: "parent", title: "Café Sessions")
+        let original = Self.item("duplicate", "Amber")
+        let later = Self.item("duplicate", "Café", artist: "Revised")
+        let input = [
+            original, track, viaArtist, secondTrack, playlist, typo, viaAlbum, firstTrack,
+            contains, later, prefix, artist, subtitle, album,
+        ]
+
+        // All six exact titles fold identically. The key uses lexical ID order within kind.
+        let exact = [album, artist, playlist, firstTrack, secondTrack, track]
+        let ranked = FoundationSearchResolver.ranked(input, query: "  café\n")
+        XCTAssertEqual(
+            ranked, exact + [prefix, contains, typo, subtitle, viaArtist, viaAlbum, original])
+        XCTAssertEqual(
+            ranked.prefix(6).map { $0.kind.rawValue + ":" + $0.id },
+            ["album:same", "artist:same", "playlist:same", "track:10", "track:2", "track:same"])
+        XCTAssertEqual(
+            FoundationSearchResolver.ranked(input, query: ""),
+            [subtitle, original, viaArtist] + exact + [prefix, typo, viaAlbum, contains])
+    }
+
     func testRankingPreservesProviderMatchesAndPrefersNormalizedTitle() {
         let items = [
             Self.item("other", "Unrelated provider match"),

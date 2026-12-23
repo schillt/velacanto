@@ -116,6 +116,40 @@ enum FoundationSongAlphabetSeek {
         let item: FoundationItem
     }
 
+    /// One mounted index's last user-scrolled position. No disk or shared owner.
+    @MainActor
+    final class FoundationAlphabetScrollPosition {
+        struct Context: Equatable {
+            let metadataScope: String
+            let kind: FoundationItem.Kind
+            let query: String
+            let letter: String?
+            let downloadedOnly: Bool
+            let offline: Bool
+        }
+        struct Snapshot {
+            let context: Context
+            let anchorRevision: Int
+            let rowID: String
+            let offsetFromTop: CGFloat
+            let rowHeight: CGFloat
+            let columns: Int
+            let isCoverGrid: Bool
+        }
+        private(set) var snapshot: Snapshot?
+        private(set) var generation: UInt = 0
+
+        func record(_ snapshot: Snapshot) {
+            generation &+= 1
+            self.snapshot = snapshot
+        }
+
+        func clear() {
+            generation &+= 1
+            snapshot = nil
+        }
+    }
+
     /// Native rows retain normal scrolling while the adjacent rail selects loaded anchors.
     struct FoundationLibraryAlphabetIndex<Row: View>: UIViewRepresentable {
         let contextID: String
@@ -128,6 +162,8 @@ enum FoundationSongAlphabetSeek {
         var nextPageIdentity: String?
         var anchorRowID: String?
         var anchorRevision = 0
+        var retainedPosition: FoundationAlphabetScrollPosition?
+        var positionContext: FoundationAlphabetScrollPosition.Context?
         let onDemandNextPage: () -> Void
         let onRefresh: () -> Void
         @ViewBuilder let row: (FoundationAlphabetRow) -> Row
@@ -197,7 +233,11 @@ enum FoundationSongAlphabetSeek {
                     coordinator.restoreVisibleAnchor(visibleAnchor, in: table)
                 }
             }
-            if coordinator.appliedAnchorRevision != anchorRevision {
+            if let saved = coordinator.takeRetainedPosition() {
+                coordinator.hasScrollDemand = false
+                coordinator.appliedAnchorRevision = anchorRevision
+                coordinator.restoreRetainedPosition(saved, in: table)
+            } else if coordinator.appliedAnchorRevision != anchorRevision {
                 coordinator.hasScrollDemand = false
                 coordinator.appliedAnchorRevision = anchorRevision
                 coordinator.scrollToAnchor(in: table)
@@ -220,6 +260,7 @@ enum FoundationSongAlphabetSeek {
             var hasScrollDemand = false
             var geometryRevision = 0
             var appliedAnchorRevision = 0
+            private var firstPositionUpdate = true
 
             init(parent: FoundationLibraryAlphabetIndex) { self.parent = parent }
 
@@ -273,6 +314,62 @@ enum FoundationSongAlphabetSeek {
             struct VisibleAnchor {
                 let rowID: String
                 let offsetFromTop: CGFloat
+            }
+
+            func takeRetainedPosition() -> FoundationAlphabetScrollPosition.Snapshot? {
+                guard firstPositionUpdate else { return nil }
+                firstPositionUpdate = false
+                guard let saved = parent.retainedPosition?.snapshot,
+                    saved.context == parent.positionContext,
+                    saved.anchorRevision == parent.anchorRevision,
+                    saved.rowHeight == parent.rowHeight,
+                    saved.columns == parent.columnCount,
+                    saved.isCoverGrid == parent.isCoverGrid,
+                    saved.offsetFromTop.isFinite,
+                    parent.sections.contains(where: {
+                        $0.rows.contains(where: { $0.id == saved.rowID })
+                    })
+                else { return nil }
+                return saved
+            }
+
+            private func recordVisiblePosition(in table: UITableView) {
+                guard hasScrollDemand, !parent.isRefreshing,
+                    let context = parent.positionContext,
+                    let position = parent.retainedPosition,
+                    table.window != nil, table.bounds.width > 0, table.bounds.height > 0,
+                    let anchor = visibleAnchor(in: table), anchor.offsetFromTop.isFinite
+                else { return }
+                position.record(
+                    .init(
+                        context: context, anchorRevision: parent.anchorRevision,
+                        rowID: anchor.rowID, offsetFromTop: anchor.offsetFromTop,
+                        rowHeight: parent.rowHeight, columns: parent.columnCount,
+                        isCoverGrid: parent.isCoverGrid))
+            }
+
+            func restoreRetainedPosition(
+                _ saved: FoundationAlphabetScrollPosition.Snapshot, in table: UITableView
+            ) {
+                guard let position = parent.retainedPosition else { return }
+                let generation = position.generation
+                // The same one-turn layout seam as rail landing; a new owner,
+                // query/rail intent, user scroll or explicit clear revokes it.
+                DispatchQueue.main.async { [weak self, weak table, weak position] in
+                    guard let self, let table, let position,
+                        table.delegate === self, self.parent.retainedPosition === position,
+                        position.generation == generation, !self.hasScrollDemand,
+                        self.parent.positionContext == saved.context,
+                        self.parent.anchorRevision == saved.anchorRevision,
+                        self.parent.rowHeight == saved.rowHeight,
+                        self.parent.columnCount == saved.columns,
+                        self.parent.isCoverGrid == saved.isCoverGrid
+                    else { return }
+                    table.layoutIfNeeded()
+                    guard table.bounds.width > 0, table.bounds.height > 0 else { return }
+                    self.restoreVisibleAnchor(
+                        .init(rowID: saved.rowID, offsetFromTop: saved.offsetFromTop), in: table)
+                }
             }
 
             func visibleAnchor(in table: UITableView) -> VisibleAnchor? {
@@ -351,6 +448,7 @@ enum FoundationSongAlphabetSeek {
 
             func scrollViewDidScroll(_ scrollView: UIScrollView) {
                 guard let table = scrollView as? UITableView else { return }
+                recordVisiblePosition(in: table)
                 checkVisibleDemandAfterLayout(in: table)
             }
 

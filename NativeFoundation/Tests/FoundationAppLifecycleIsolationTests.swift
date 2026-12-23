@@ -18,6 +18,263 @@ import XCTest
 #if FOUNDATION_ISOLATED_TEST_HOST
     @MainActor
     final class FoundationAppLifecycleIsolationTests: XCTestCase {
+        #if os(macOS)
+            private final class PagingPanel: NSPanel {
+                override var canBecomeKey: Bool { false }
+                override var canBecomeMain: Bool { false }
+            }
+
+            @MainActor private final class PagingOwner: ObservableObject {
+                @Published var enabled = false
+                @Published var demand = FoundationCatalogPageDemand()
+                let gate = AsyncStream<Void>.makeStream()
+                var reads: [Int] = []
+                var cancelled = 0
+
+                func page(_ offset: Int) async throws -> FoundationPage {
+                    reads.append(offset)
+                    if offset == 100 {
+                        for await _ in gate.stream {}
+                        if Task.isCancelled { cancelled += 1 }
+                        try Task.checkCancellation()
+                    }
+                    let items = (offset..<(offset + 100)).map {
+                        FoundationItem(
+                            id: String($0), title: "Song \($0 + 1)", subtitle: "",
+                            kind: .track, duration: nil)
+                    }
+                    return .init(items: items, nextStartIndex: offset == 200 ? nil : offset + 100)
+                }
+            }
+
+            private struct PagingList: View {
+                @ObservedObject var owner: PagingOwner
+                @ObservedObject var tracks: FoundationBrowseModel
+                let ahead: Bool
+                let filterAppend: Bool
+                var body: some View {
+                    let rows = tracks.collectionOccurrences
+                    List {
+                        ForEach(rows.prefix(filterAppend ? 100 : rows.count)) { row in
+                            Text(row.item.title).frame(height: 44)
+                        }
+                        FoundationTrackList.pagination(
+                            tracks: tracks, demand: $owner.demand, localOnly: false,
+                            searchingPlaylist: false, enabled: owner.enabled
+                        ) {
+                            await tracks.loadNextVisiblePage(
+                                ifActive: { owner.enabled }, using: owner.page)
+                        }
+                    }.listStyle(.plain)
+                        .modifier(
+                            FoundationPlaylistReadAhead(
+                                tracks: tracks, enabled: ahead && owner.enabled, loader: owner.page)
+                        )
+                }
+            }
+
+            func testPlaylistContinuationKeepsVisibleFooterThroughPage100() async throws {
+                try await checkPlaylistPaging(ahead: false)
+            }
+
+            func testPlaylistReadAheadBeforeFooterAndRearm() async throws {
+                try await checkPlaylistPaging(ahead: true)
+            }
+
+            func testPlaylistReadAheadFilteredAppendDoesNotDrain() async throws {
+                try await checkPlaylistPaging(ahead: true, filterAppend: true)
+            }
+
+            func testPlaylistReadAheadCancellationOnRetirement() async throws {
+                try await checkPlaylistPaging(ahead: true, retire: true)
+            }
+
+            private func checkPlaylistPaging(
+                ahead: Bool, filterAppend: Bool = false, retire: Bool = false
+            ) async throws {
+                let owner = PagingOwner()
+                let tracks = FoundationBrowseModel()
+                tracks.configureCollectionOccurrences(
+                    sourceScope: "fixture",
+                    collection: .init(
+                        id: "playlist", title: "Playlist", subtitle: "", kind: .playlist,
+                        duration: nil))
+                await tracks.load(.initial, using: owner.page)
+                let prefix = tracks.collectionOccurrences.map(\.id)
+                XCTAssertEqual(prefix.count, 100)
+                let panel = PagingPanel(
+                    contentRect: CGRect(x: 20, y: 40, width: 720, height: 630),
+                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                let host = NSHostingView(
+                    rootView: PagingList(
+                        owner: owner, tracks: tracks, ahead: ahead, filterAppend: filterAppend))
+                host.sizingOptions = []
+                panel.isReleasedWhenClosed = false
+                panel.hidesOnDeactivate = false
+                panel.ignoresMouseEvents = true
+                panel.level = .normal
+                panel.contentView = host
+                panel.order(.below, relativeTo: 0)
+                defer {
+                    owner.gate.continuation.finish()
+                    panel.orderOut(nil)
+                    panel.contentView = nil
+                    panel.close()
+                }
+                func table(in view: NSView) -> NSTableView? {
+                    if let table = view as? NSTableView { return table }
+                    for child in view.subviews {
+                        if let table = table(in: child) { return table }
+                    }
+                    return nil
+                }
+                func settle(_ condition: () -> Bool) async throws -> Bool {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while !condition(), ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    return condition()
+                }
+                guard try await settle({ table(in: host)?.numberOfRows == 101 }),
+                    let list = table(in: host)
+                else { return XCTFail("Missing mounted 100 tracks and footer") }
+                if ahead {
+                    owner.enabled = true
+                    try await Task.sleep(for: .milliseconds(150))
+                    list.scrollRowToVisible(25)
+                    try await Task.sleep(for: .milliseconds(150))
+                    XCTAssertEqual(owner.reads, [0])
+                    list.scrollRowToVisible(62)
+                    guard try await settle({ owner.reads.count >= 2 }) else {
+                        return XCTFail("No read before reaching the footer")
+                    }
+                    XCTAssertEqual(owner.reads, [0, 100])
+                    XCTAssertFalse(owner.demand.footerVisible)
+                    XCTAssertFalse(list.rect(ofRow: 100).intersects(list.visibleRect))
+                    XCTAssertTrue(tracks.isLoading)
+                    XCTAssertNil(tracks.playlistReadAheadTicket)
+                    if retire {
+                        owner.enabled = false
+                        guard try await settle({ !tracks.isLoading && owner.cancelled == 1 }) else {
+                            return XCTFail("Retiring an active playlist did not cancel read-ahead")
+                        }
+                        list.scrollRowToVisible(10)
+                        try await Task.sleep(for: .milliseconds(150))
+                        list.scrollRowToVisible(62)
+                        try await Task.sleep(for: .milliseconds(150))
+                        XCTAssertEqual(owner.reads, [0, 100])
+                        XCTAssertEqual(tracks.nextStartIndex, 100)
+                        XCTAssertEqual(tracks.collectionOccurrences.map(\.id), prefix)
+                        XCTAssertNil(tracks.errorMessage)
+                        return
+                    }
+                    list.scrollRowToVisible(10)
+                    try await Task.sleep(for: .milliseconds(150))
+                    XCTAssertTrue(tracks.isLoading)
+                    XCTAssertEqual(owner.cancelled, 0)
+                }
+                list.scrollRowToVisible(100)
+                guard try await settle({ owner.demand.footerVisible }) else {
+                    return XCTFail("Footer did not appear")
+                }
+                try await Task.sleep(for: .milliseconds(150))
+                let idle = list.rect(ofRow: 100)
+                let epoch = owner.demand.epoch
+                if !ahead {
+                    XCTAssertEqual(owner.reads, [0])
+                    owner.enabled = true
+                }
+                guard try await settle({ owner.reads.count >= 2 }) else {
+                    return XCTFail("Visible footer did not request page two")
+                }
+                try await Task.sleep(for: .milliseconds(350))
+                let busy = list.rect(ofRow: 100)
+                print(
+                    "playlistPaging idle=\(idle) busy=\(busy) rows=\(list.numberOfRows) reads=\(owner.reads)"
+                )
+                XCTAssertEqual(list.numberOfRows, 101)
+                XCTAssertEqual(busy.height, idle.height, accuracy: 1)
+                XCTAssertTrue(busy.intersects(list.visibleRect))
+                XCTAssertTrue(tracks.isLoading && owner.demand.footerVisible)
+                XCTAssertEqual(owner.reads, [0, 100])
+                XCTAssertEqual(owner.cancelled, 0)
+                owner.gate.continuation.finish()
+                if filterAppend {
+                    guard try await settle({ !tracks.isLoading && tracks.items.count == 200 })
+                    else {
+                        return XCTFail("Held append did not settle")
+                    }
+                    try await Task.sleep(for: .milliseconds(350))
+                    XCTAssertEqual(list.numberOfRows, 101)
+                    XCTAssertTrue(owner.demand.footerVisible)
+                    XCTAssertEqual(owner.reads, [0, 100])
+                    XCTAssertEqual(tracks.nextStartIndex, 200)
+                    owner.demand.request(
+                        active: true, allowsNetwork: true, isLoading: false, hasError: false)
+                    guard try await settle({ tracks.items.count == 300 }) else {
+                        return XCTFail("Explicit footer demand did not advance")
+                    }
+                    XCTAssertEqual(owner.reads, [0, 100, 200])
+                    return
+                }
+                guard try await settle({ !tracks.isLoading && list.numberOfRows == 201 }) else {
+                    return XCTFail("Expected 200 tracks plus the next footer")
+                }
+                try await Task.sleep(for: .milliseconds(350))
+                XCTAssertEqual(tracks.nextStartIndex, 200)
+                XCTAssertEqual(Array(tracks.collectionOccurrences.prefix(100).map(\.id)), prefix)
+                XCTAssertEqual(tracks.collectionOccurrences[100].item.id, "100")
+                XCTAssertEqual(owner.demand.epoch, epoch)
+                XCTAssertFalse(owner.demand.footerVisible)
+                XCTAssertEqual(owner.reads, [0, 100])
+                XCTAssertEqual(owner.cancelled, 0)
+                list.scrollRowToVisible(ahead ? 165 : 200)
+                guard try await settle({ !tracks.isLoading && tracks.items.count == 300 }) else {
+                    return XCTFail("A second approach did not load the final page")
+                }
+                XCTAssertEqual(owner.reads, [0, 100, 200])
+                XCTAssertNil(tracks.nextStartIndex)
+            }
+        #endif
+
+        func testIncompleteOriginalMP3CannotPublishStaticURLFromIsolationHost() async throws {
+            let itemID = "00000000000000000000000000000001"
+            let session = FoundationSession(
+                serverURL: URL(string: "https://example.invalid/proxy/jellyfin/")!,
+                accessToken: "synthetic-token", userID: "00000000000000000000000000000002",
+                deviceID: "00000000-0000-0000-0000-000000000003")
+            let requested = XCTestExpectation(description: "Exact injected metadata GET")
+            requested.assertForOverFulfill = true
+            let data = Data(
+                """
+                {"Id":"\(itemID)","Type":"Audio","MediaSources":[{"Id":"source-a",
+                "Protocol":"File","Container":"mp3","MediaStreams":[]}]}
+                """.utf8)
+            let transport: FoundationJellyfinLibrary.Load = { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.url?.path, "/proxy/jellyfin/Items/\(itemID)")
+                requested.fulfill()
+                return (
+                    data,
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            let library = FoundationJellyfinLibrary(
+                session: session, streamingQuality: { .original }, load: transport)
+            let item = FoundationItem(
+                id: itemID, title: "Synthetic", subtitle: "", kind: .track, duration: nil)
+            do {
+                _ = try await FoundationJellyfinLibrary.$isolatedHLSMetadataLoad.withValue(
+                    transport
+                ) {
+                    try await library.playbackResource(for: item)
+                }
+                XCTFail("Isolation must not publish a normal-account static source URL")
+            } catch { XCTAssertEqual(error as? FoundationLibraryError, .unavailable) }
+            await fulfillment(of: [requested], timeout: 5)
+        }
+
         func testWidgetCommandsRejectForeignAndReplacedOccurrencesInActualAppOwner() async throws {
             try await withLifecycleFixture { fixture, model in
                 try await fixture.open(model, user: "00000000000000000000000000000001")
@@ -4515,6 +4772,68 @@ import XCTest
             }
         }
 
+        func testProductionDownloadFactoryRefreshesExternalOptionsBeforeAdmission() async throws {
+            let fixture = try LifecycleFixture(
+                entered: XCTestExpectation(description: "unused revocation"))
+            let model = fixture.makeModel()
+            defer { fixture.gate.release() }
+            do {
+                var readiness: FoundationAppModel.Readiness?
+                let startup = Task { readiness = await model.ensureReady() }
+                fixture.tasks.append(startup)
+                try await waitForTask(startup, label: "download-options factory startup")
+                XCTAssertEqual(readiness, .signedOut)
+                XCTAssertTrue(
+                    model.playbackPreferences.applyDownloadOptions(
+                        .init(quality: .aac192, systemManaged: true),
+                        systemManagementAvailable: true))
+                try await fixture.open(model, user: "00000000000000000000000000000001")
+                let downloads = try XCTUnwrap(model.downloads)
+                downloads.updateConnectivity(isAllowed: false)
+                let track = FoundationItem(
+                    id: "00000000000000000000000000000010", title: "Synthetic",
+                    subtitle: "Fixture", kind: .track, duration: 1)
+                // Do not yield or manually refresh after this raw Settings write.
+                // The production factory must sample it before capturing either field.
+                fixture.defaults.set(
+                    "original", forKey: FoundationPlaybackPreferences.downloadQualityKey)
+                fixture.defaults.set(
+                    true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
+                XCTAssertEqual(model.playbackPreferences.downloadQuality, .aac192)
+                downloads.download(track)
+                XCTAssertEqual(model.playbackPreferences.downloadQuality, .original)
+                XCTAssertTrue(model.playbackPreferences.systemManagedDownloads)
+                XCTAssertTrue(downloads.owners.isEmpty)
+                let request = try XCTUnwrap(downloads.optionsRequest)
+                XCTAssertEqual(request.initial, .init(quality: .original, systemManaged: true))
+                XCTAssertTrue(
+                    downloads.resolveDownloadOptions(
+                        requestID: request.id, options: .init(quality: .aac128, systemManaged: true)
+                    ) {
+                        model.playbackPreferences.applyDownloadOptions(
+                            $0, systemManagementAvailable: true)
+                    })
+                XCTAssertEqual(downloads.owners.first?.requestedQuality, .aac128)
+                XCTAssertEqual(downloads.owners.first?.systemManaged, true)
+                XCTAssertNil(downloads.optionsRequest)
+                downloads.invalidate()
+                model.handoff.invalidate()
+                model.player?.stop()
+                fixture.gate.release()
+                try await fixture.drain(using: self)
+                fixture.removeData()
+            } catch {
+                model.downloads?.invalidate()
+                model.handoff.invalidate()
+                model.player?.stop()
+                fixture.gate.release()
+                do { try await fixture.drain(using: self) } catch {
+                    XCTFail("Could not drain isolated factory fixture; data retained")
+                }
+                throw error
+            }
+        }
+
         func testRealModelSignsInAndLocallySignsOutWithoutSystemServices() async throws {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -5524,6 +5843,7 @@ import XCTest
                     let pins = try XCTUnwrap(fixture.defaults.data(forKey: pinKey))
                     let playbackStore = FoundationPlaybackSessionStore(
                         scope: scope, root: fixture.storage.playback)
+                    _ = await model.flushPlaybackSession()
                     XCTAssertTrue(playbackStore.save(FoundationPlaybackSnapshot(player: oldPlayer)))
                     let playback = try Data(contentsOf: playbackStore.file)
                     owner.isolatedArtworkReadStarted = { await readGate.hold() }
@@ -5927,6 +6247,14 @@ import XCTest
         }
 
         func testFreshCredentialModelSignOutAdoptsStampedIdentity() async throws {
+            try await verifyStampedSignOut(blockFirstDelete: false)
+        }
+
+        func testDurableCredentialDeleteFailureRetriesWithoutPrematureRevocation() async throws {
+            try await verifyStampedSignOut(blockFirstDelete: true)
+        }
+
+        private func verifyStampedSignOut(blockFirstDelete: Bool) async throws {
             let entered = expectation(description: "sign-out finalization held")
             let cleanupGate = LifecycleGate(entered: entered)
             let fixture = try LifecycleFixture(
@@ -5994,12 +6322,55 @@ import XCTest
                     marker.credentialGeneration == keychain.credentialGeneration,
                     keychain.credentialData == original, keychain.credentialDeletes == 0
                 else { throw CancellationError() }
+                if blockFirstDelete {
+                    keychain.credentialDeleteStatus = errSecInteractionNotAllowed
+                }
                 cleanupGate.release()
                 try await waitForEvents([finished], label: "fresh credential completion")
+                if blockFirstDelete {
+                    let pending = try XCTUnwrap(
+                        FoundationSignOutIntentStore.load(operations: operations))
+                    XCTAssertEqual(pending.operation, marker.operation)
+                    XCTAssertEqual(pending.credentialGeneration, marker.credentialGeneration)
+                    XCTAssertEqual(pending.cleanupComplete, true)
+                    XCTAssertEqual(keychain.credentialData, original)
+                    XCTAssertEqual(keychain.credentialDeletes, 0)
+                    XCTAssertNil(model.library)
+                    XCTAssertNil(model.player)
+                    XCTAssertNil(model.signOutNotice)
+                    XCTAssertTrue(fixture.revocations.isEmpty)
+                    XCTAssertEqual(
+                        model.signOutCleanupError, "Sign-out did not finish. Try cleanup again.")
+                    XCTAssertNotNil(model.accountInspectionMessage)
+                    XCTAssertFalse(model.uncertainSignOutRequiresRestart)
+
+                    let retried = XCTestExpectation(description: "explicit credential retry")
+                    let retryObservation = model.$isFinalizingDurableSignOut.dropFirst()
+                        .filter { !$0 }.first().sink { _ in retried.fulfill() }
+                    defer { retryObservation.cancel() }
+                    keychain.credentialDeleteStatus = errSecSuccess
+                    model.retryAccountInspection()
+                    try await waitForEvents(
+                        [retried, fixture.entered], label: "durable sign-out recovery")
+                    XCTAssertEqual(keychain.credentialDeletes, 1)
+                    XCTAssertEqual(fixture.revocations.count, 1)
+                    XCTAssertTrue(fixture.gate.isHeld)
+                    XCTAssertNil(model.accountInspectionMessage)
+                    XCTAssertNil(model.signOutCleanupError)
+                    XCTAssertNil(model.credentialError)
+                    XCTAssertNil(model.signOutNotice)
+                }
                 XCTAssertNil(try FoundationSignOutIntentStore.load(operations: operations))
                 XCTAssertNil(keychain.credentialData)
                 fixture.gate.release()
                 try await fixture.drain(using: self)
+                if blockFirstDelete {
+                    let notice = try XCTUnwrap(model.signOutNotice)
+                    XCTAssertTrue(notice.contains("Signed out on this device."))
+                    XCTAssertTrue(notice.contains("Downloads removed."))
+                    XCTAssertTrue(notice.contains("Server sign-out unconfirmed."))
+                    XCTAssertEqual(fixture.revocations.count, 1)
+                }
                 fixture.removeData()
             } catch {
                 cleanupGate.release()
@@ -9000,6 +9371,7 @@ import XCTest
                     let pins = try XCTUnwrap(fixture.defaults.data(forKey: pinKey))
                     let store = FoundationPlaybackSessionStore(
                         scope: scope, root: fixture.storage.playback)
+                    _ = await model.flushPlaybackSession()
                     XCTAssertTrue(store.save(FoundationPlaybackSnapshot(player: player)))
                     let savedSession = try Data(contentsOf: store.file)
                     let entered = self.expectation(
@@ -9140,6 +9512,7 @@ import XCTest
                     let initialDeletes = fixture.credentialDeletes
                     let playbackStore = FoundationPlaybackSessionStore(
                         scope: scope, root: fixture.storage.playback)
+                    _ = await model.flushPlaybackSession()
                     XCTAssertTrue(playbackStore.save(FoundationPlaybackSnapshot(player: player)))
                     let playbackBytes = try Data(contentsOf: playbackStore.file)
                     XCTAssertEqual(try Data(contentsOf: downloadFile), bytes)
@@ -10074,7 +10447,16 @@ import XCTest
         }
 
         func testSuccessfulDownloadRetryUpdatesEarlierServerNotice() async throws {
-            try await withLifecycleFixture { fixture, model in
+            try await verifyDownloadRetryNotice(confirmed: false)
+        }
+
+        func testDelayedServerConfirmationPreservesPartialDownloadFailureUntilRetry() async throws {
+            try await verifyDownloadRetryNotice(confirmed: true)
+        }
+
+        private func verifyDownloadRetryNotice(confirmed: Bool) async throws {
+            let server = confirmed ? "Server sign-out confirmed." : "Server sign-out unconfirmed."
+            try await withLifecycleFixture(revocationConfirmed: confirmed) { fixture, model in
                 let session = fixture.session(user: "00000000000000000000000000000001")
                 try await fixture.open(model, user: session.userID)
                 let player = try XCTUnwrap(model.player)
@@ -10091,11 +10473,22 @@ import XCTest
                 model.signOut()
                 fixture.captureStop(player)
                 try await self.waitForEvents([fixture.entered, completed], label: "failed cleanup")
+                XCTAssertTrue(fixture.gate.isHeld)
+                XCTAssertEqual(fixture.revocations.count, 1)
+                XCTAssertNil(model.library)
+                XCTAssertNil(model.signOutNotice)
+                let failure = try XCTUnwrap(model.signOutCleanupError)
+                XCTAssertTrue(failure.contains("Downloaded music could not be removed"))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: receipt.path))
                 fixture.gate.release()
                 try await fixture.drain(using: self)
+                XCTAssertEqual(model.signOutCleanupError, failure)
+                XCTAssertTrue(model.signOutNotice?.contains("Signed out on this device.") == true)
+                XCTAssertTrue(model.signOutNotice?.contains("Pins removed.") == true)
+                XCTAssertFalse(model.signOutNotice?.contains("Downloads removed.") == true)
                 XCTAssertTrue(
                     model.signOutNotice?.contains("Downloads couldn’t be removed.") == true)
-                XCTAssertTrue(model.signOutNotice?.contains("Server sign-out unconfirmed.") == true)
+                XCTAssertTrue(model.signOutNotice?.contains(server) == true)
                 try FileManager.default.removeItem(at: receipt)
                 let retried = self.expectation(description: "download cleanup retry completed")
                 let retryObservation = model.$isCleaningDownloads.dropFirst().filter { !$0 }.first()
@@ -10106,8 +10499,12 @@ import XCTest
                 try await self.waitForTask(attempt, label: "cleanup retry admission")
                 try await self.waitForEvents([retried], label: "download cleanup retry")
                 XCTAssertTrue(model.signOutNotice?.contains("Downloads removed.") == true)
-                XCTAssertTrue(model.signOutNotice?.contains("Server sign-out unconfirmed.") == true)
+                XCTAssertTrue(model.signOutNotice?.contains(server) == true)
                 XCTAssertNil(model.signOutCleanupError)
+                XCTAssertFalse(
+                    model.signOutNotice?.contains("Downloads couldn’t be removed.") == true)
+                XCTAssertEqual(fixture.revocations.count, 1)
+                XCTAssertNil(model.library)
             }
         }
 
@@ -10301,6 +10698,356 @@ import XCTest
                 })
         }
 
+        func testSessionRetirementWaitsForPhysicalWriteBeforeRemovingAccountFilesAndReportsFailure()
+            async throws
+        {
+            try await withSessionWriteFixture(holds: 1) { fixture, model, probe in
+                try await fixture.open(model, user: "00000000000000000000000000000001")
+                let player = try XCTUnwrap(model.player)
+                let scope = try XCTUnwrap(model.library).catalogAccountIdentity
+                let store = FoundationPlaybackSessionStore(
+                    scope: scope, root: fixture.storage.playback)
+                let entry = FoundationQueueEntry(
+                    item: .init(
+                        id: "synthetic", title: "Synthetic session", subtitle: "", kind: .track,
+                        duration: 60))
+                let snapshot = FoundationPlaybackSnapshot(
+                    entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false,
+                    repeatMode: .off)
+                XCTAssertTrue(store.save(snapshot))
+                let savedBytes = try Data(contentsOf: store.file)
+                probe.failQueueWrites(true)
+                player.restoreSession(snapshot)
+                try await self.waitForEvents([probe.entered[0]], label: "held session write")
+                // Server revocation must not be the blocker under test: only the
+                // physical session writer remains held when local cleanup starts.
+                fixture.gate.release()
+                model.signOut()
+                fixture.captureStop(player)
+                XCTAssertNil(model.player)
+                XCTAssertNil(model.library)
+                XCTAssertTrue(model.needsPlaybackTerminationFlush)
+                let cleanup = try XCTUnwrap(model.isolatedSignOutCleanupTask)
+                let unfinished = XCTestExpectation(
+                    description: "sign-out waits for physical session write")
+                let observation = Task {
+                    await cleanup.value
+                    unfinished.fulfill()
+                }
+                fixture.tasks.append(observation)
+                let held = await XCTWaiter.fulfillment(of: [unfinished], timeout: 0.1)
+                XCTAssertEqual(held, .timedOut)
+                XCTAssertEqual(try Data(contentsOf: store.file), savedBytes)
+                probe.releaseAll()
+                try await self.waitForTask(observation, label: "session retirement cleanup")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory.path))
+                // Retired callback publication is suppressed; the joined lifecycle result
+                // still reports that these changes were unsaved before explicit removal.
+                fixture.gate.release()
+                try await fixture.drain(using: self)
+                XCTAssertTrue(
+                    model.signOutNotice?.contains(
+                        "Latest playback changes could not be saved before removal.") == true)
+                let writes = probe.snapshot().requests.count
+                player.restoreSession(snapshot)
+                XCTAssertEqual(probe.snapshot().requests.count, writes)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory.path))
+            }
+        }
+
+        func testSameAccountReauthenticationRetainsPendingSessionAndPausedOccurrence() async throws
+        {
+            try await withSessionWriteFixture(holds: 1) { fixture, model, probe in
+                let user = "00000000000000000000000000000001"
+                try await fixture.open(model, user: user)
+                let player = try XCTUnwrap(model.player)
+                let scope = try XCTUnwrap(model.library).catalogAccountIdentity
+                let store = FoundationPlaybackSessionStore(
+                    scope: scope, root: fixture.storage.playback)
+                let item = FoundationItem(
+                    id: "synthetic", title: "Synthetic duplicate", subtitle: "", kind: .track,
+                    duration: 60)
+                let entries = [FoundationQueueEntry(item: item), FoundationQueueEntry(item: item)]
+                let snapshot = FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: entries[1].id, shuffleEnabled: true,
+                    repeatMode: .all)
+                XCTAssertTrue(player.restoreSavedSession(snapshot, position: 17))
+                player.checkpointPlaybackSession()
+                try await self.waitForEvents(
+                    [probe.entered[0]], label: "pending reauthentication session")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.file.path))
+                #if os(macOS)
+                    model.requireMacSignIn()
+                    XCTAssertTrue(model.requiresSignIn)
+                    XCTAssertFalse(player.wantsPlayback)
+                    XCTAssertEqual(player.savedPlaybackPosition, 0)
+                    // Repeated authentication failures cannot replace the pre-stop
+                    // checkpoint with the stopped native clock's valid zero.
+                    model.requireMacSignIn()
+                    XCTAssertEqual(player.savedPlaybackPosition, 0)
+                    let inactiveEntered = XCTestExpectation(
+                        description: "authentication overlay scene checkpoint boundary")
+                    let inactive = Task {
+                        inactiveEntered.fulfill()
+                        await model.prepareForScene(isActive: false)
+                    }
+                    fixture.tasks.append(inactive)
+                    try await self.waitForEvents(
+                        [inactiveEntered], label: "stopped authentication scene transition")
+                    let terminationEntered = XCTestExpectation(
+                        description: "authentication overlay termination checkpoint boundary")
+                    let termination = Task {
+                        terminationEntered.fulfill()
+                        _ = await model.flushPlaybackSession(forTermination: true)
+                    }
+                    fixture.tasks.append(termination)
+                    try await self.waitForEvents(
+                        [terminationEntered], label: "stopped authentication flush")
+                #endif
+                try await fixture.open(model, user: user)
+                fixture.captureStop(player)
+                let replacement = try XCTUnwrap(model.player)
+                XCTAssertFalse(replacement === player)
+                XCTAssertEqual(replacement.queue.map(\.id), entries.map(\.id))
+                XCTAssertEqual(replacement.selectedEntryID, entries[1].id)
+                XCTAssertEqual(replacement.savedPlaybackPosition, 17)
+                XCTAssertFalse(replacement.wantsPlayback)
+                XCTAssertEqual(replacement.state, .paused)
+                XCTAssertNil(replacement.selectionTask)
+                XCTAssertTrue(replacement.shuffleEnabled)
+                XCTAssertEqual(replacement.repeatMode, .all)
+                probe.releaseAll()
+                var outcome: FoundationPlaybackSessionPersistence.FlushOutcome?
+                let flush = Task { outcome = await model.flushPlaybackSession() }
+                fixture.tasks.append(flush)
+                try await self.waitForTask(flush, label: "retained session durability")
+                XCTAssertEqual(outcome, .saved)
+                XCTAssertEqual(try store.loadRecord()?.snapshot.selectedEntryID, entries[1].id)
+                XCTAssertEqual(try store.loadRecord()?.position, 17)
+            }
+        }
+
+        #if os(macOS)
+            func
+                testFailedFullSaveRetainsNewLiveTimeThroughActualMacReauthenticationWithoutRetryingIO()
+                async throws
+            {
+                try await withSessionWriteFixture(holds: 1) { fixture, model, probe in
+                    let user = "00000000000000000000000000000001"
+                    try await fixture.open(model, user: user)
+                    let player = try XCTUnwrap(model.player)
+                    let scope = try XCTUnwrap(model.library).catalogAccountIdentity
+                    let store = FoundationPlaybackSessionStore(
+                        scope: scope, root: fixture.storage.playback)
+                    let item = FoundationItem(
+                        id: "synthetic", title: "Failed-save duplicate", subtitle: "", kind: .track,
+                        duration: 60)
+                    let entries = [
+                        FoundationQueueEntry(item: item), FoundationQueueEntry(item: item),
+                    ]
+                    let snapshot = FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[1].id, shuffleEnabled: true,
+                        repeatMode: .all)
+                    XCTAssertNotNil(store.saveRecord(snapshot, position: 3))
+                    let durable = try Data(contentsOf: store.file)
+                    probe.failQueueWrites(true)
+                    XCTAssertTrue(player.restoreSavedSession(snapshot, position: 17))
+                    player.checkpointPlaybackSession()
+                    try await self.waitForEvents(
+                        [probe.entered[0]], label: "failed full session write held")
+                    probe.releaseAll()
+                    var failed: FoundationPlaybackSessionPersistence.FlushOutcome?
+                    let failureFlush = Task { failed = await model.flushPlaybackSession() }
+                    fixture.tasks.append(failureFlush)
+                    try await self.waitForTask(failureFlush, label: "full session failure settled")
+                    XCTAssertEqual(failed, .failed(.queue))
+                    XCTAssertEqual(
+                        model.credentialError, "Playback session could not be saved on this device."
+                    )
+                    let writes = probe.snapshot().requests.count
+                    XCTAssertEqual(writes, 1)
+
+                    player.seek(to: 29, entryID: entries[1].id)
+                    XCTAssertEqual(player.savedPlaybackPosition, 29)
+                    XCTAssertEqual(probe.snapshot().requests.count, writes)
+                    model.requireMacSignIn()
+                    XCTAssertTrue(model.requiresSignIn)
+                    XCTAssertEqual(player.savedPlaybackPosition, 0)
+                    try await fixture.open(model, user: user)
+                    fixture.captureStop(player)
+                    let replacement = try XCTUnwrap(model.player)
+                    XCTAssertEqual(replacement.queue.map(\.id), entries.map(\.id))
+                    XCTAssertEqual(replacement.selectedEntryID, entries[1].id)
+                    XCTAssertEqual(replacement.savedPlaybackPosition, 29)
+                    XCTAssertEqual(replacement.state, .paused)
+                    XCTAssertFalse(replacement.wantsPlayback)
+                    XCTAssertNil(replacement.selectionTask)
+                    XCTAssertTrue(replacement.shuffleEnabled)
+                    XCTAssertEqual(replacement.repeatMode, .all)
+                    var stillFailed: FoundationPlaybackSessionPersistence.FlushOutcome?
+                    let retainedFlush = Task { stillFailed = await model.flushPlaybackSession() }
+                    fixture.tasks.append(retainedFlush)
+                    try await self.waitForTask(
+                        retainedFlush, label: "retained unsaved session flush")
+                    XCTAssertEqual(stillFailed, .failed(.queue))
+                    XCTAssertEqual(
+                        model.credentialError, "Playback session could not be saved on this device."
+                    )
+                    XCTAssertEqual(
+                        probe.snapshot().requests.count, writes,
+                        "Remembering newer live time cannot retry failed full persistence")
+                    XCTAssertEqual(try Data(contentsOf: store.file), durable)
+                    XCTAssertEqual(try store.loadRecord()?.position, 3)
+                }
+            }
+        #endif
+
+        func testFailedLocalSignOutKeepsSessionWriteAdmissionAndExplicitFlushFailureVisible()
+            async throws
+        {
+            try await withSessionWriteFixture(holds: 0) { fixture, model, probe in
+                try await fixture.open(model, user: "00000000000000000000000000000001")
+                let player = try XCTUnwrap(model.player)
+                fixture.deleteStatus = errSecAuthFailed
+                model.signOut()
+                fixture.captureStop(player)
+                XCTAssertTrue(model.player === player)
+                XCTAssertNotNil(model.library)
+                let item = FoundationItem(
+                    id: "synthetic", title: "Retained session", subtitle: "", kind: .track,
+                    duration: 60)
+                probe.failQueueWrites(true)
+                player.enqueue([item], position: .last)
+                var failed: FoundationPlaybackSessionPersistence.FlushOutcome?
+                let failureFlush = Task { failed = await model.flushPlaybackSession() }
+                fixture.tasks.append(failureFlush)
+                try await self.waitForTask(failureFlush, label: "visible retained write failure")
+                XCTAssertEqual(failed, .failed(.queue))
+                XCTAssertEqual(
+                    model.credentialError, "Playback session could not be saved on this device.")
+                let count = probe.snapshot().requests.count
+                probe.failQueueWrites(false)
+                player.enqueue([item], position: .last)
+                var saved: FoundationPlaybackSessionPersistence.FlushOutcome?
+                let recoveryFlush = Task { saved = await model.flushPlaybackSession() }
+                fixture.tasks.append(recoveryFlush)
+                try await self.waitForTask(recoveryFlush, label: "retained admission next mutation")
+                XCTAssertEqual(saved, .saved)
+                XCTAssertGreaterThan(probe.snapshot().requests.count, count)
+                XCTAssertTrue(model.player === player)
+                fixture.deleteStatus = errSecSuccess
+            }
+        }
+
+        private func withSessionWriteFixture(
+            holds: Int,
+            _ body: (LifecycleFixture, FoundationAppModel, FoundationPlaybackSessionWriteProbe)
+                async throws -> Void
+        ) async throws {
+            let fixture = try LifecycleFixture(
+                entered: XCTestExpectation(description: "session revocation"))
+            let probe = FoundationPlaybackSessionWriteProbe(
+                root: fixture.storage.playback, holds: holds)
+            let model = fixture.makeModel(
+                playbackSessionWrite: { @Sendable request in probe.write(request) })
+            do {
+                let startup = Task { _ = await model.ensureReady() }
+                try await waitForTask(startup, label: "session persistence startup")
+                try await body(fixture, model, probe)
+                probe.releaseAll()
+                fixture.gate.release()
+                fixture.deleteStatus = errSecSuccess
+                if let player = model.player {
+                    model.signOut()
+                    fixture.captureStop(player)
+                }
+                try await fixture.drain(using: self)
+                XCTAssertFalse(probe.snapshot().timedOut)
+                fixture.removeData()
+            } catch {
+                probe.releaseAll()
+                fixture.gate.release()
+                fixture.deleteStatus = errSecSuccess
+                if let player = model.player {
+                    model.signOut()
+                    fixture.captureStop(player)
+                }
+                try? await fixture.drain(using: self)
+                throw error
+            }
+        }
+
+        func testRetryFailuresPreserveCurrentAccountAndScopedPins() async throws {
+            for failure in [FoundationLibraryError.authentication, .secureConnection, .network] {
+                let fixture = try LifecycleFixture(
+                    entered: XCTestExpectation(description: "retry fixture revocation"))
+                let model = fixture.makeModel(loadOverride: { _ in throw failure })
+                func cleanup() async throws {
+                    fixture.gate.release()
+                    if let player = model.player {
+                        model.signOut()
+                        fixture.captureStop(player)
+                    }
+                    try await fixture.drain(using: self)
+                    fixture.removeData()
+                }
+                do {
+                    var readiness: FoundationAppModel.Readiness?
+                    let startup = Task { readiness = await model.ensureReady() }
+                    try await waitForTask(startup, label: "retry preservation startup")
+                    XCTAssertEqual(readiness, .signedOut)
+                    try await fixture.open(model, user: "00000000000000000000000000000001")
+                    let player = try XCTUnwrap(model.player)
+                    let downloads = try XCTUnwrap(model.downloads)
+                    let actions = try XCTUnwrap(model.actions)
+                    let scope = try XCTUnwrap(model.library).catalogAccountIdentity
+                    actions.togglePin(fixture.album)
+                    let key = FoundationPinStorage.key(for: scope)
+                    let pins = try XCTUnwrap(fixture.defaults.data(forKey: key))
+                    let writes = fixture.credentialWrites
+                    let deletes = fixture.credentialDeletes
+                    let connectivity = try XCTUnwrap(model.connectivity)
+                    connectivity.update(status: .available, wifiOrWired: true, cellular: false)
+                    let retry = Task { await connectivity.retryOnline() }
+                    try await waitForTask(retry, label: "account-scoped failed retry")
+                    XCTAssertTrue(model.player === player)
+                    XCTAssertTrue(model.downloads === downloads)
+                    XCTAssertTrue(model.actions === actions)
+                    XCTAssertEqual(model.library?.catalogAccountIdentity, scope)
+                    XCTAssertTrue(actions.isPinned(fixture.album))
+                    XCTAssertEqual(fixture.defaults.data(forKey: key), pins)
+                    XCTAssertEqual(fixture.credentialWrites, writes)
+                    XCTAssertEqual(fixture.credentialDeletes, deletes)
+                    XCTAssertTrue(fixture.revocations.isEmpty)
+                    XCTAssertNil(model.signOutNotice)
+                    XCTAssertNil(model.signOutCleanupError)
+                    XCTAssertFalse(connectivity.localOnly)
+                    if failure == .authentication {
+                        XCTAssertEqual(
+                            connectivity.statusMessage,
+                            "Sign in again or check your account permissions. Downloaded music is in Library."
+                        )
+                    } else if failure == .secureConnection {
+                        XCTAssertEqual(
+                            connectivity.statusMessage,
+                            "A secure connection could not be established. Check the server address and connection. Downloaded music is in Library."
+                        )
+                    } else {
+                        XCTAssertEqual(
+                            connectivity.statusMessage,
+                            "Server unavailable. Downloaded music is in Library.")
+                    }
+                    try await cleanup()
+                } catch {
+                    let original = error
+                    do { try await cleanup() } catch {
+                        XCTFail("Could not drain the isolated retry fixture; evidence retained")
+                    }
+                    throw original
+                }
+            }
+        }
+
         func testHeldRevocationDoesNotDelayLocalModelSignOut() async throws {
             try await withLifecycleFixture { fixture, model in
                 try await fixture.open(model, user: "00000000000000000000000000000001")
@@ -10451,6 +11198,7 @@ import XCTest
             backgroundReconcile: (@MainActor (String) async -> Bool)? = nil,
             nativeRetirement: FoundationDownloads.NativeRetirement? = nil,
             useModelBackgroundRouting: Bool = false,
+            revocationConfirmed: Bool = false,
             _ body: (LifecycleFixture, FoundationAppModel) async throws -> Void
         ) async throws {
             // Only revocation tests wait on this event; direct creation avoids registering an
@@ -10461,7 +11209,8 @@ import XCTest
                 pageCleanupGate: pageCleanupGate, cleanupReturned: cleanupReturned,
                 leaseWaitStarted: leaseWaitStarted, backgroundReconcile: backgroundReconcile,
                 nativeRetirement: nativeRetirement,
-                useModelBackgroundRouting: useModelBackgroundRouting)
+                useModelBackgroundRouting: useModelBackgroundRouting,
+                revocationConfirmed: revocationConfirmed)
             do {
                 var readiness: FoundationAppModel.Readiness?
                 let startup = Task { readiness = await model.ensureReady() }
@@ -10917,6 +11666,7 @@ import XCTest
             )? = nil,
             nativeRetirement: FoundationDownloads.NativeRetirement? = nil,
             useModelBackgroundRouting: Bool = false,
+            revocationConfirmed: Bool = false,
             inspectSignOutIntent: (@MainActor () async -> FoundationSignOutInspection)? = nil,
             prepareIsolatedCaches: (@MainActor () async -> Bool)? = nil,
             inspectionJoined: (() -> Void)? = nil,
@@ -10925,6 +11675,7 @@ import XCTest
             )? = nil,
             accountTransactions: FoundationAccountTransactions? = nil,
             credentialOperations: FoundationCredentials.Operations? = nil,
+            playbackSessionWrite: FoundationPlaybackSessionPersistence.Write? = nil,
             coldNativeRetirement: (
                 @MainActor (
                     FoundationNativeAllocationStore, UUID,
@@ -10985,12 +11736,13 @@ import XCTest
                 revoke: { [gate] _ in
                     Task {
                         await gate.hold()
-                        return false
+                        return revocationConfirmed
                     }
                 },
                 diagnostic: { [events] in events.append($0) },
                 taskStarted: { [self] in tasks.append($0) },
                 revocationStarted: { [self] in revocations.append($0) },
+                playbackSessionWrite: playbackSessionWrite,
                 retention: pageCleanupGate == nil ? nil : retention,
                 verifyInventoryFiles: inventoryVerifier, leaseWaitStarted: leaseWaitStarted,
                 backgroundReconcile: backgroundReconcile, emptyNativeSession: emptyNativeSession,

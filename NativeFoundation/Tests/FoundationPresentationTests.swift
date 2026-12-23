@@ -13,6 +13,100 @@ import XCTest
 
 @MainActor
 final class FoundationPresentationTests: XCTestCase {
+    #if os(macOS)
+        func testMacPlaybackCueWaitsThreeSecondsAcrossLoadingAndWaiting() throws {
+            let entry = UUID()
+            let start = ContinuousClock.now
+            var cue = FoundationMacPlaybackCue()
+            func text(_ state: FoundationPlayer.State) -> String {
+                cue.text(
+                    state, subtitle: "Artist", wantsPlayback: true, entry: entry, generation: 1)
+            }
+            cue.observe(.loading, wantsPlayback: true, entry: entry, generation: 1, now: start)
+            let first = try XCTUnwrap(cue.window)
+            XCTAssertEqual(first.deadline, start.advanced(by: .seconds(3)))
+            XCTAssertEqual(text(.loading), "Artist")
+            cue.observe(
+                .waiting, wantsPlayback: true, entry: entry, generation: 1,
+                now: start.advanced(by: .seconds(2)))
+            XCTAssertEqual(cue.window, first)
+            cue.reveal(first, now: start.advanced(by: .milliseconds(2999)))
+            XCTAssertEqual(text(.waiting), "Artist")
+            cue.reveal(first, now: first.deadline)
+            XCTAssertEqual(text(.waiting), FoundationPlayer.State.waiting.label)
+            cue.observe(
+                .loading, wantsPlayback: true, entry: entry, generation: 1, now: first.deadline)
+            XCTAssertEqual(text(.loading), FoundationPlayer.State.loading.label)
+            XCTAssertEqual(text(.playing), "Artist")
+            XCTAssertEqual(text(.failed), FoundationPlayer.State.failed.label)
+        }
+
+        func testMacPlaybackCueCancelsOnRecoveryPauseFailureOrLostIntent() throws {
+            let entry = UUID()
+            let start = ContinuousClock.now
+            let stops: [FoundationPlayer.State] = [
+                .playing, .paused, .failed, .ended, .idle, .loading, .waiting,
+            ]
+            for state in stops {
+                var cue = FoundationMacPlaybackCue()
+                cue.observe(.waiting, wantsPlayback: true, entry: entry, generation: 1, now: start)
+                let old = try XCTUnwrap(cue.window)
+                cue.reveal(old, now: old.deadline)
+                let wants = state == .playing
+                cue.observe(
+                    state, wantsPlayback: wants, entry: entry, generation: 1, now: old.deadline)
+                XCTAssertNil(cue.window)
+                let expected =
+                    state == .playing || state == .waiting || state == .loading
+                    ? "Artist" : state.label
+                XCTAssertEqual(
+                    cue.text(
+                        state, subtitle: "Artist", wantsPlayback: wants, entry: entry, generation: 1
+                    ),
+                    expected)
+                cue.observe(
+                    .waiting, wantsPlayback: true, entry: entry, generation: 1, now: old.deadline)
+                let resumed = try XCTUnwrap(cue.window)
+                XCTAssertEqual(resumed.deadline, old.deadline.advanced(by: .seconds(3)))
+                cue.reveal(old, now: resumed.deadline)
+                XCTAssertEqual(
+                    cue.text(
+                        .waiting, subtitle: "Artist", wantsPlayback: true, entry: entry,
+                        generation: 1),
+                    "Artist")
+            }
+        }
+
+        func testMacPlaybackCueRejectsObsoleteTimeoutOnSkipAndSameTrackRetry() throws {
+            let entry = UUID()
+            let start = ContinuousClock.now
+            for (next, generation) in [(UUID(), UInt64(1)), (entry, UInt64(2))] {
+                var cue = FoundationMacPlaybackCue()
+                cue.observe(.waiting, wantsPlayback: true, entry: entry, generation: 1, now: start)
+                let old = try XCTUnwrap(cue.window)
+                cue.reveal(old, now: old.deadline)
+                func text() -> String {
+                    cue.text(
+                        .waiting, subtitle: "Artist", wantsPlayback: true, entry: next,
+                        generation: generation)
+                }
+                XCTAssertEqual(text(), "Artist")
+                cue.observe(
+                    .waiting, wantsPlayback: true, entry: next, generation: generation,
+                    now: old.deadline)
+                let fresh = try XCTUnwrap(cue.window)
+                cue.reveal(old, now: fresh.deadline)
+                XCTAssertEqual(text(), "Artist")
+                cue.reveal(fresh, now: fresh.deadline)
+                XCTAssertEqual(text(), FoundationPlayer.State.waiting.label)
+                cue.observe(
+                    .waiting, wantsPlayback: true, entry: nil, generation: generation,
+                    now: fresh.deadline)
+                XCTAssertNil(cue.window)
+            }
+        }
+    #endif
+
     func testAlbumReadingProfileUsesContentAnchorsAcrossNarrowAndWideViewports() {
         let phone = FoundationAlbumBackdropProfile(
             imageSide: 430, height: 850, controlsBottom: 280, readingTop: 430)
@@ -1062,6 +1156,50 @@ final class FoundationPresentationTests: XCTestCase {
             return .init(items: [], nextStartIndex: nil)
         }
         XCTAssertEqual(reads, [50])
+    }
+
+    func testOnlyEligibleScrollDemandWritesTheSectionBinding() {
+        @MainActor final class Probe {
+            var demand = FoundationCatalogPageDemand()
+            var writes = 0
+        }
+        let probe = Probe()
+        let binding = Binding<FoundationCatalogPageDemand>(
+            get: { probe.demand },
+            set: {
+                probe.writes += 1
+                probe.demand = $0
+            })
+        func scroll(
+            _ phase: ScrollPhase, active: Bool = true, online: Bool = true,
+            loading: Bool = false, failed: Bool = false
+        ) {
+            binding.requestPageOnScroll(
+                to: phase, active: active, allowsNetwork: online,
+                isLoading: loading, hasError: failed)
+        }
+        let initial = probe.demand.epoch
+        scroll(.interacting)
+        probe.demand.footerAppeared()
+        for _ in 0..<100 {
+            scroll(.tracking)
+            scroll(.decelerating)
+            scroll(.idle)
+            scroll(.animating)
+            scroll(.interacting, active: false)
+            scroll(.interacting, online: false)
+            scroll(.interacting, loading: true)
+            scroll(.interacting, failed: true)
+        }
+        XCTAssertEqual(probe.writes, 0)
+        XCTAssertEqual(probe.demand.epoch, initial)
+        scroll(.interacting)
+        XCTAssertEqual(probe.writes, 1)
+        XCTAssertNotEqual(probe.demand.epoch, initial)
+        XCTAssertTrue(probe.demand.footerVisible)
+        probe.demand.footerDisappeared()
+        scroll(.interacting)
+        XCTAssertEqual(probe.writes, 1)
     }
 
     func testMountedPaginationFooterDoesNotDrainAnEmptyPageOnCursorPublication() async {

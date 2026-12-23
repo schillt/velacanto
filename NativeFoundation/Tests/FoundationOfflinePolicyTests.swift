@@ -364,4 +364,141 @@ final class FoundationOfflinePolicyTests: XCTestCase {
         cancelled.invalidate()
     }
 
+    func testRetryDistinguishesAuthenticationSecurityAndTransportFailures() async {
+        let cases: [(any Error, String, String, String)] = [
+            (
+                FoundationLibraryError.authentication,
+                "Sign in again or check your account permissions. Downloaded music is in Library.",
+                "Account Access Needed", "person.crop.circle.badge.exclamationmark"
+            ),
+            (
+                FoundationLibraryError.secureConnection,
+                "A secure connection could not be established. Check the server address and connection. Downloaded music is in Library.",
+                "Secure Connection Failed", "lock.shield"
+            ),
+            (
+                URLError(.serverCertificateUntrusted),
+                "A secure connection could not be established. Check the server address and connection. Downloaded music is in Library.",
+                "Secure Connection Failed", "lock.shield"
+            ),
+            (
+                FoundationLibraryError.unavailable,
+                "Server unavailable. Downloaded music is in Library.", "No Connection",
+                "wifi.exclamationmark"
+            ),
+            (
+                URLError(.timedOut), "Server unavailable. Downloaded music is in Library.",
+                "No Connection", "wifi.exclamationmark"
+            ),
+        ]
+        for (failure, message, title, symbol) in cases {
+            let connectivity = FoundationConnectivity(monitorConnectivity: false) { throw failure }
+            defer { connectivity.invalidate() }
+            connectivity.update(status: .available, wifiOrWired: true, cellular: false)
+            await connectivity.retryOnline()
+            XCTAssertEqual(connectivity.statusMessage, message)
+            XCTAssertEqual(connectivity.retryFailure, FoundationLibraryError.category(failure))
+            XCTAssertEqual(connectivity.recoveryTitle, title)
+            XCTAssertEqual(connectivity.recoverySymbol, symbol)
+            XCTAssertEqual(
+                connectivity.status, .available, "A server response is not a radio disconnection")
+            XCTAssertFalse(connectivity.localOnly)
+            XCTAssertFalse(connectivity.offlineMode)
+            XCTAssertFalse(connectivity.isRetrying)
+            XCTAssertEqual(connectivity.successfulRetryRevision, 0)
+        }
+    }
+
+    func testNormalizedRetryCancellationDoesNotBecomeServerFailure() async {
+        let failures: [any Error] = [
+            CancellationError(), FoundationLibraryError.cancelled, URLError(.cancelled),
+        ]
+        for failure in failures {
+            let connectivity = FoundationConnectivity(monitorConnectivity: false) { throw failure }
+            defer { connectivity.invalidate() }
+            connectivity.update(status: .available, wifiOrWired: true, cellular: false)
+            await connectivity.retryOnline()
+            XCTAssertNil(connectivity.statusMessage)
+            XCTAssertNil(connectivity.retryFailure)
+            XCTAssertFalse(connectivity.hasConnectionIssue)
+            XCTAssertFalse(connectivity.isRetrying)
+            XCTAssertEqual(connectivity.successfulRetryRevision, 0)
+        }
+    }
+
+    func testCancelledRetryCallerRejectsLateSuccessAndFailure() async {
+        let untouched = FoundationConnectivity(monitorConnectivity: false) {
+            XCTFail("An already-cancelled caller must not contact the server")
+        }
+        defer { untouched.invalidate() }
+        let cancelledBeforeEntry = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await untouched.retryOnline()
+        }
+        guard await waitForRetry(cancelledBeforeEntry, connectivity: untouched) else { return }
+        XCTAssertFalse(untouched.isRetrying)
+        XCTAssertNil(untouched.retryFailure)
+        XCTAssertEqual(untouched.successfulRetryRevision, 0)
+        for returnsFailure in [false, true] {
+            let started = XCTestExpectation(description: "cancelled retry entered")
+            let (release, continuation) = AsyncStream<Void>.makeStream()
+            defer { continuation.finish() }
+            let connectivity = FoundationConnectivity(monitorConnectivity: false) {
+                started.fulfill()
+                // A cancellation-aware wait can return normally rather than throw.
+                for await _ in release { break }
+                if returnsFailure { throw FoundationLibraryError.authentication }
+            }
+            defer { connectivity.invalidate() }
+            connectivity.update(status: .available, wifiOrWired: true, cellular: false)
+            let task = Task { await connectivity.retryOnline() }
+            guard await XCTWaiter.fulfillment(of: [started], timeout: 2) == .completed else {
+                task.cancel()
+                continuation.finish()
+                _ = await waitForRetry(task, connectivity: connectivity)
+                XCTFail("Cancelled retry did not enter its bounded wait")
+                return
+            }
+            task.cancel()
+            continuation.yield(())
+            continuation.finish()
+            guard await waitForRetry(task, connectivity: connectivity) else { return }
+            XCTAssertNil(connectivity.statusMessage)
+            XCTAssertNil(connectivity.retryFailure)
+            XCTAssertEqual(connectivity.successfulRetryRevision, 0)
+            XCTAssertFalse(connectivity.isRetrying)
+            XCTAssertFalse(connectivity.localOnly)
+        }
+    }
+
+    func testSuccessfulExplicitRetryClearsTypedFailureAndRestoresNotice() async {
+        let attempts = RetryAttempts()
+        let connectivity = FoundationConnectivity(monitorConnectivity: false) {
+            if await attempts.next() == 1 { throw FoundationLibraryError.authentication }
+        }
+        defer { connectivity.invalidate() }
+        connectivity.update(status: .available, wifiOrWired: true, cellular: false)
+        await connectivity.retryOnline()
+        XCTAssertEqual(connectivity.retryFailure, .authentication)
+        XCTAssertEqual(connectivity.recoveryTitle, "Account Access Needed")
+        XCTAssertEqual(connectivity.successfulRetryRevision, 0)
+        await connectivity.retryOnline()
+        XCTAssertNil(connectivity.retryFailure)
+        XCTAssertNil(connectivity.statusMessage)
+        XCTAssertEqual(connectivity.recoveryTitle, "No Connection")
+        XCTAssertEqual(connectivity.recoverySymbol, "wifi.exclamationmark")
+        XCTAssertFalse(connectivity.hasConnectionIssue)
+        XCTAssertEqual(connectivity.successfulRetryRevision, 1)
+        let count = await attempts.count
+        XCTAssertEqual(count, 2, "Only the two explicit calls may contact the retry seam")
+    }
+
+    private actor RetryAttempts {
+        private(set) var count = 0
+        func next() -> Int {
+            count += 1
+            return count
+        }
+    }
+
 }

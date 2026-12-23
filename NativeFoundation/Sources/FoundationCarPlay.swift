@@ -328,6 +328,8 @@
         private var rootShelfProjection: (() -> Void)?
         private var playbackErrorSubscription: AnyCancellable?
         private var pageTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+        private var pageNavigation: [ObjectIdentifier: FoundationCarPlayCatalog.PageNavigation] =
+            [:]
         private var artworkTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
         private var rowArtwork: [ObjectIdentifier: [ArtworkRequest]] = [:]
         private var pinArtwork: [ObjectIdentifier: [ArtworkRequest]] = [:]
@@ -427,6 +429,7 @@
             for task in pageTasks.values { task.cancel() }
             for task in artworkTasks.values { task.cancel() }
             pageTasks.removeAll()
+            pageNavigation.removeAll()
             artworkTasks.removeAll()
             rowArtwork.removeAll()
             pinArtwork.removeAll()
@@ -1126,7 +1129,9 @@
             let needsMore = remaining > maximum
             let count = min(remaining, max(0, maximum - (needsMore && maximum > 1 ? 1 : 0)))
             let shown = projected(Array(items.dropFirst(offset).prefix(count)), context: context)
-            var rows = shown.map { mediaRow($0, template: template, context: context) }
+            var rows = shown.map {
+                self.mediaRow($0, template: template, projection: projection, context: context)
+            }
             let next = offset + count
             var continuation: (() -> Void)?
             if needsMore, next > offset {
@@ -1170,7 +1175,7 @@
                 }
                 guard let current else {
                     showMessage(
-                        "Build or refresh primary genres on iPhone or Mac, then select the genre again."
+                        "Open Genres on your iPhone when you’re online, then select this genre again."
                     )
                     return
                 }
@@ -1190,7 +1195,7 @@
                         saved, libraryScope: context.library.primaryGenreIndexScope)
                 else {
                     showMessage(
-                        "Build or refresh primary genres on iPhone or Mac. Your saved pin is retained."
+                        "Open Genres on your iPhone when you’re online. Your genre is still pinned."
                     )
                     return
                 }
@@ -1245,12 +1250,18 @@
         }
 
         private func loadPage(
-            _ route: Route, offset: Int, template: CPListTemplate, context: Context
+            _ route: Route, offset: Int, template: CPListTemplate, context: Context,
+            navigation: FoundationCarPlayCatalog.PageNavigation? = nil
         ) {
             let id = ObjectIdentifier(template)
+            let navigation =
+                navigation
+                ?? pageNavigation[id].flatMap { $0.offset == offset ? $0 : nil }
+                ?? FoundationCarPlayCatalog.PageNavigation(offset: offset)
+            let request = UUID()
             if route.isPrimaryGenre { genreRoutes[id] = (route, offset) }
             cachedProjections[id] = nil
-            projectionIDs[id] = nil
+            projectionIDs[id] = request
             setMoreNavigation(nil, in: template, context: context)
             pageTasks[id]?.cancel()
             artworkTasks[id]?.cancel()
@@ -1262,30 +1273,33 @@
                         downloads: context.downloads, localOnly: context.localOnly,
                         primaryGenres: context.primaryGenres)
                     guard let self, let template, !Task.isCancelled, self.isCurrent(context),
-                        self.isRetained(template)
+                        self.isRetained(template), self.projectionIDs[id] == request
                     else { return }
                     context.actions.observeTrackCopies(
                         page.items, albumID: self.albumID(for: route))
+                    self.pageNavigation[id] = navigation
                     self.renderPage(
                         page, route: route, offset: offset, template: template, context: context)
                 } catch {
                     guard let self, let template, !Task.isCancelled, self.isCurrent(context),
-                        self.isRetained(template)
+                        self.isRetained(template), self.projectionIDs[id] == request
                     else { return }
                     let retry = CPListItem(text: "Try Again", detailText: nil)
                     retry.handler = { [weak self, weak template] _, completion in
                         defer { completion() }
                         guard let self, let template, self.isCurrent(context),
-                            self.isRetained(template)
+                            self.isRetained(template), self.projectionIDs[id] == request
                         else { return }
-                        self.loadPage(route, offset: offset, template: template, context: context)
+                        self.loadPage(
+                            route, offset: offset, template: template, context: context,
+                            navigation: navigation)
                     }
                     self.setBodySections(
                         [
                             CPListSection(
                                 items: [retry],
                                 header: route.isPrimaryGenre
-                                    ? "Build or refresh primary genres on iPhone or Mac, then select the genre again."
+                                    ? "Open Genres on your iPhone when you’re online, then select this genre again."
                                     : FoundationLibraryError.category(error).errorDescription,
                                 sectionIndexTitle: nil)
                         ], for: template)
@@ -1308,32 +1322,16 @@
             }
             artworkTasks[id]?.cancel()
             rowArtwork[id] = []
-            let maximum = self.bodyCapacity(template)
-            let needsMore = page.nextStartIndex != nil || page.items.count > maximum
-            let count = min(page.items.count, max(0, maximum - (needsMore && maximum > 1 ? 1 : 0)))
+            let window = FoundationCarPlayCatalog.visiblePage(
+                page, offset: offset, capacity: bodyCapacity(template))
             let shown = projected(
-                Array(page.items.prefix(count)), context: context, albumID: albumID(for: route))
-            var rows = shown.map { self.mediaRow($0, template: template, context: context) }
-            let next = page.items.count > count ? offset + count : page.nextStartIndex
-            var continuation: (() -> Void)?
-            if let next, next > offset {
-                continuation = { [weak self, weak template] in
-                    guard let self, let template, self.isCurrent(context),
-                        self.isRetained(template),
-                        self.projectionIDs[ObjectIdentifier(template)] == projection
-                    else { return }
-                    self.loadPage(route, offset: next, template: template, context: context)
-                }
+                window.items, context: context, albumID: albumID(for: route))
+            let rows = shown.map {
+                self.mediaRow($0, template: template, projection: projection, context: context)
             }
-            if maximum > 1, let continuation {
-                let more = CPListItem(text: "More", detailText: "Next page of music")
-                more.handler = { _, completion in
-                    defer { completion() }
-                    continuation()
-                }
-                rows.append(more)
-            }
-            setMoreNavigation(maximum == 1 ? continuation : nil, in: template, context: context)
+            configurePageNavigation(
+                route: route, window: window, template: template, projection: projection,
+                context: context)
             if route == .favorites {
                 let kinds: [FoundationItem.Kind] = [
                     .playlist, .album, .track, .artist, .genre,
@@ -1348,9 +1346,6 @@
                             CPListSection(
                                 items: entries, header: name, sectionIndexTitle: nil))
                     }
-                }
-                if rows.count > shown.count {
-                    sections.append(CPListSection(items: [rows[rows.count - 1]]))
                 }
                 if sections.count <= CPListTemplate.maximumSectionCount {
                     self.setBodySections(sections, for: template)
@@ -1376,6 +1371,100 @@
             if !isReprojecting { self.startArtwork(template, context: context) }
         }
 
+        /// A native page sheet preserves Play/Shuffle, Search and the ordinary parent
+        /// Back button within CarPlay's two-buttons-per-side limit. No music row is
+        /// replaced by a synthetic Load More action or an unsupported scroll hook.
+        private func configurePageNavigation(
+            route: Route, window: FoundationPage, template: CPListTemplate,
+            projection: UUID, context: Context
+        ) {
+            let id = ObjectIdentifier(template)
+            guard let navigation = pageNavigation[id] else { return }
+            let previous = navigation.previous()
+            let next = window.nextStartIndex.flatMap { navigation.advancing(to: $0) }
+            var buttons = [searchBarButton(context)]
+            if previous != nil || next != nil {
+                let pages = CPBarButton(title: "Pages") { [weak self, weak template] _ in
+                    guard let self, let template, self.isCurrent(context),
+                        self.isRetained(template), self.visibleList === template,
+                        self.projectionIDs[id] == projection,
+                        let controller = self.interfaceController,
+                        controller.presentedTemplate == nil, !self.isNavigating
+                    else { return }
+                    weak var ownedSheet: CPActionSheetTemplate?
+                    let sheet = Self.pageSheet(
+                        navigation: navigation, itemCount: window.items.count,
+                        nextOffset: window.nextStartIndex,
+                        isActive: { [weak self, weak template] in
+                            guard let self, let template else { return false }
+                            return self.isCurrent(context)
+                                && self.interfaceController === controller
+                                && self.visibleList === template
+                                && self.projectionIDs[id] == projection
+                        },
+                        dismiss: { completion in
+                            guard let ownedSheet, controller.presentedTemplate === ownedSheet else {
+                                completion(false)
+                                return
+                            }
+                            controller.dismissTemplate(animated: true) { success, _ in
+                                completion(success)
+                            }
+                        },
+                        load: { [weak self, weak template] target in
+                            guard let self, let template else { return }
+                            self.loadPage(
+                                route, offset: target.offset, template: template,
+                                context: context, navigation: target)
+                        })
+                    ownedSheet = sheet
+                    controller.presentTemplate(sheet, animated: true, completion: nil)
+                }
+                pages.accessibilityLabel = "Browse pages"
+                buttons.append(pages)
+            }
+            template.trailingNavigationBarButtons = buttons
+        }
+
+        /// Native actions revalidate ownership before dismissal and again after its
+        /// asynchronous completion. Cancel never changes the retained page/cursor.
+        static func pageSheet(
+            navigation: FoundationCarPlayCatalog.PageNavigation, itemCount: Int, nextOffset: Int?,
+            isActive: @escaping () -> Bool,
+            dismiss: @escaping (@escaping (Bool) -> Void) -> Void,
+            load: @escaping (FoundationCarPlayCatalog.PageNavigation) -> Void
+        ) -> CPActionSheetTemplate {
+            var actions: [CPAlertAction] = []
+            func action(_ title: String, target: FoundationCarPlayCatalog.PageNavigation) {
+                actions.append(
+                    CPAlertAction(title: title, style: .default) { _ in
+                        guard isActive() else { return }
+                        dismiss { success in
+                            guard success, isActive() else { return }
+                            load(target)
+                        }
+                    })
+            }
+            if let previous = navigation.previous(), let title = navigation.previousTitle {
+                action(title, target: previous)
+            }
+            if let nextOffset, let next = navigation.advancing(to: nextOffset) {
+                action("Next Page", target: next)
+            }
+            actions.append(
+                CPAlertAction(title: "Cancel", style: .cancel) { _ in
+                    guard isActive() else { return }
+                    dismiss { _ in }
+                })
+            let start = navigation.offset.addingReportingOverflow(1)
+            let end = navigation.offset.addingReportingOverflow(max(0, itemCount))
+            let range =
+                itemCount <= 0 || start.overflow || end.overflow
+                ? "No items on this page."
+                : "Items \(start.partialValue)–\(end.partialValue)"
+            return CPActionSheetTemplate(title: "Browse Pages", message: range, actions: actions)
+        }
+
         private func albumID(for route: Route) -> String? {
             if case .collection(let item) = route, item.kind == .album { return item.id }
             return nil
@@ -1389,8 +1478,49 @@
                 isAvailable: { !context.localOnly || context.downloads?.isReady($0) == true })
         }
 
+        /// A retained native callback can outlive both its list and the page shown in that list.
+        @MainActor
+        struct PlaybackRows {
+            weak var template: CPListTemplate?
+            let projection: UUID
+            let isCurrent: () -> Bool
+            let visibleList: () -> CPListTemplate?
+            let currentProjection: (CPListTemplate) -> UUID?
+
+            func bind(_ row: CPListItem, select: @escaping () -> Void) {
+                row.handler = { _, completion in
+                    defer { completion() }
+                    guard self.isCurrent(), let template = self.template,
+                        self.visibleList() === template,
+                        self.currentProjection(template) == self.projection
+                    else { return }
+                    select()
+                }
+            }
+
+            func queueRow(_ entry: FoundationQueueEntry, player: FoundationPlayer) -> CPListItem {
+                let row = CPListItem(text: entry.item.title, detailText: entry.item.subtitle)
+                row.isPlaying = entry.id == player.selectedEntryID
+                bind(row) {
+                    guard player.queue.contains(where: { $0.id == entry.id }) else { return }
+                    player.select(entry.id)
+                }
+                return row
+            }
+        }
+
+        private func playbackRows(
+            _ template: CPListTemplate, projection: UUID, context: Context
+        ) -> PlaybackRows {
+            PlaybackRows(
+                template: template, projection: projection,
+                isCurrent: { [weak self] in self?.isCurrent(context) == true },
+                visibleList: { [weak self] in self?.visibleList },
+                currentProjection: { [weak self] in self?.projectionIDs[ObjectIdentifier($0)] })
+        }
+
         private func mediaRow(
-            _ item: FoundationItem, template: CPListTemplate, context: Context
+            _ item: FoundationItem, template: CPListTemplate, projection: UUID, context: Context
         ) -> CPListItem {
             let row = CPListItem(
                 text: item.title, detailText: item.subtitle,
@@ -1399,10 +1529,9 @@
                 ArtworkRequest(
                     item: item, size: CPListItem.maximumImageSize,
                     apply: { [weak row] image in row?.setImage(image) }))
-            row.handler = { [weak self, weak template] _, completion in
-                defer { completion() }
-                guard let self, let template, self.isCurrent(context), self.isRetained(template)
-                else { return }
+            let rows = playbackRows(template, projection: projection, context: context)
+            rows.bind(row) { [weak self, weak template] in
+                guard let self, let template, self.isRetained(template) else { return }
                 self.open(item, context: context)
             }
             return row
@@ -1498,6 +1627,13 @@
             }
             shuffle.isEnabled = !context.player.queue.isEmpty
             repeatButton.isEnabled = !context.player.queue.isEmpty
+            shuffle.accessibilityLabel =
+                context.player.shuffleEnabled ? "Shuffle on" : "Shuffle off"
+            switch context.player.repeatMode {
+            case .off: repeatButton.accessibilityLabel = "Repeat off"
+            case .all: repeatButton.accessibilityLabel = "Repeat all"
+            case .one: repeatButton.accessibilityLabel = "Repeat one"
+            }
             let queue = CPNowPlayingImageButton(image: symbol("list.bullet")) { [weak self] _ in
                 self?.routeToQueue(context)
             }
@@ -1608,18 +1744,8 @@
             let count = min(remaining, max(0, maximum - (needsMore && maximum > 1 ? 1 : 0)))
             let shown = Array(entries.dropFirst(queueOffset).prefix(count))
             rowArtwork[ObjectIdentifier(template)] = []
-            let rows = shown.map { entry in
-                let row = CPListItem(text: entry.item.title, detailText: entry.item.subtitle)
-                row.isPlaying = entry.id == context.player.selectedEntryID
-                row.handler = { [weak self] _, completion in
-                    defer { completion() }
-                    guard let self, self.isCurrent(context),
-                        context.player.queue.contains(where: { $0.id == entry.id })
-                    else { return }
-                    context.player.select(entry.id)
-                }
-                return row
-            }
+            let owner = playbackRows(template, projection: projection, context: context)
+            let rows = shown.map { owner.queueRow($0, player: context.player) }
             var bounded = rows
             let next = queueOffset + count
             var continuation: (() -> Void)?
@@ -1900,6 +2026,7 @@
             let id = ObjectIdentifier(template)
             pageTasks[id]?.cancel()
             pageTasks[id] = nil
+            pageNavigation[id] = nil
             artworkTasks[id]?.cancel()
             artworkTasks[id] = nil
             rowArtwork[id] = nil

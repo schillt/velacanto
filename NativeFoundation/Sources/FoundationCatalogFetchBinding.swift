@@ -98,7 +98,7 @@ actor FoundationCatalogFetchBinding {
 
     /// Captured library value freezes the selected Jellyfin music folder. The
     /// account scope never derives from catalogScopeID, which describes that filter.
-    func loadJellyfin() async throws {
+    func loadJellyfin(retainedSongs: FoundationPage? = nil) async throws {
         try Task.checkCancellation()
         guard let source = jellyfinSource, let jellyfin, !retired.contains(source) else {
             throw FoundationCatalogComposition.Failure.unavailable
@@ -166,7 +166,11 @@ actor FoundationCatalogFetchBinding {
         try await composition.load(source) { cursor in
             let page: FoundationPage
             switch query {
-            case .songs: page = try await jellyfin.songs(startIndex: cursor)
+            case .songs:
+                if let retainedSongs, cursor == 0 {
+                    return .init(page: retainedSongs, retained: true)
+                }
+                page = try await jellyfin.songs(startIndex: cursor)
             case .search(let text, let kind):
                 page = try await jellyfin.search(
                     query: text, kind: kind, startIndex: cursor, limit: 50)

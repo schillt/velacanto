@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Owns one explicitly selected folder independently of any Jellyfin account.
@@ -50,17 +51,26 @@ actor FoundationLocalSource {
 
     /// Restore authorization identity without accessing music or exposing a path.
     func selection() throws -> Selection? {
-        try validateStorage()
-        let file = selectionURL
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey])
-        guard values.isSymbolicLink != true, let size = values.fileSize,
-            size <= Self.selectionByteLimit
-        else { throw Failure.corruptSelection }
-        let handle = try FileHandle(forReadingFrom: file)
+        guard let directory = try openStorage() else { return nil }
+        defer { close(directory) }
+        guard let entry = try selectionEntry(in: directory) else { return nil }
+        // The name can change after inspection. Never follow a replacement link
+        // or wait for a pipe writer, and read only the inspected regular file.
+        let descriptor = openat(
+            directory, Self.selectionName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw Failure.corruptSelection }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
+        var opened = stat()
+        guard fstat(descriptor, &opened) == 0,
+            opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+            opened.st_dev == entry.st_dev, opened.st_ino == entry.st_ino,
+            opened.st_size >= 0, opened.st_size <= Self.selectionByteLimit
+        else { throw Failure.corruptSelection }
         let data = try handle.read(upToCount: Self.selectionByteLimit + 1) ?? Data()
-        guard data.count <= Self.selectionByteLimit,
+        guard data.count == opened.st_size,
+            let current = try selectionEntry(in: directory),
+            current.st_dev == opened.st_dev, current.st_ino == opened.st_ino,
             let selected = try? JSONDecoder().decode(Selection.self, from: data),
             selected.version == 1, !selected.bookmark.isEmpty
         else { throw Failure.corruptSelection }
@@ -143,11 +153,15 @@ actor FoundationLocalSource {
     /// Removing authorization does not delete any music. Retired cached records
     /// are not returned or associated with a subsequent selection.
     func removeSelection() throws {
-        try validateStorage()
-        do {
-            try FileManager.default.removeItem(at: selectionURL)
-        } catch CocoaError.fileNoSuchFile {
-            // Already absent is success; unreadable or invalid paths must fail.
+        if let directory = try openStorage() {
+            defer { close(directory) }
+            // Explicit Forget also revokes corrupt regular files. Never recurse,
+            // even if a directory replaces the entry after inspection.
+            if try selectionEntry(in: directory) != nil,
+                unlinkat(directory, Self.selectionName, 0) != 0, errno != ENOENT
+            {
+                throw Failure.invalidStorage
+            }
         }
         retireRefresh()
     }
@@ -158,7 +172,30 @@ actor FoundationLocalSource {
         refreshTask = nil
     }
 
-    private var selectionURL: URL { storage.appendingPathComponent("selection.json") }
+    private static let selectionName = "selection.json"
+    private var selectionURL: URL { storage.appendingPathComponent(Self.selectionName) }
+
+    private func openStorage() throws -> Int32? {
+        guard storage.isFileURL else { throw Failure.invalidStorage }
+        let directory = open(storage.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else {
+            if errno == ENOENT { return nil }
+            throw Failure.invalidStorage
+        }
+        return directory
+    }
+
+    private func selectionEntry(in directory: Int32) throws -> stat? {
+        var entry = stat()
+        guard fstatat(directory, Self.selectionName, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw Failure.invalidStorage
+        }
+        guard entry.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw Failure.corruptSelection
+        }
+        return entry
+    }
 
     private func validateStorage() throws {
         guard storage.isFileURL else { throw Failure.invalidStorage }

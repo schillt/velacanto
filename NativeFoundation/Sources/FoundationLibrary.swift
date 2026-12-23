@@ -1,6 +1,53 @@
+import CryptoKit
 import Foundation
 import Get
 import JellyfinAPI
+import Synchronization
+
+/// One response owns its parsers. Non-Sendable formatters never escape this lock's state.
+final class FoundationCatalogDateParser: Sendable {
+    private struct State {
+        var fractional: ISO8601DateFormatter?
+        var ordinary: ISO8601DateFormatter?
+    }
+    private let state = Mutex(State())
+
+    func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { [self] value in
+            // A missing/non-String Date must not allocate either formatter.
+            let text = try value.singleValueContainer().decode(String.self)
+            return try parse(text)
+        }
+        return decoder
+    }
+
+    private func parse(_ text: String) throws -> Date {
+        try state.withLock { state in
+            if state.fractional == nil {
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                state.fractional = formatter
+            }
+            if let date = state.fractional?.date(from: text) { return date }
+            if state.ordinary == nil {
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime]
+                state.ordinary = formatter
+            }
+            guard let date = state.ordinary?.date(from: text) else {
+                throw FoundationLibraryError.invalidResponse
+            }
+            return date
+        }
+    }
+
+    #if DEBUG
+        var formatterCreationCount: Int {
+            state.withLock { ($0.fractional == nil ? 0 : 1) + ($0.ordinary == nil ? 0 : 1) }
+        }
+    #endif
+}
 
 struct FoundationItem: Identifiable, Equatable, Codable, Sendable {
     enum Kind: String, Codable, Hashable, Sendable { case album, artist, track, playlist, genre }
@@ -567,6 +614,7 @@ protocol FoundationLibrary: Sendable {
     func songs(startIndex: Int) async throws -> FoundationPage
     func playlists(startIndex: Int) async throws -> FoundationPage
     func playlistTracks(playlistID: String, startIndex: Int) async throws -> FoundationPage
+    func playlistHeaderTracks(playlistID: String, startIndex: Int) async throws -> FoundationPage
     func playlistsContainingMusic(context: FoundationMusicSearchContext, startIndex: Int)
         async throws -> FoundationPlaylistContentPage
     func playlistsContainingMusic(
@@ -812,6 +860,9 @@ extension FoundationLibrary {
     func playlists(startIndex: Int) async throws -> FoundationPage {
         throw FoundationLibraryError.unavailable
     }
+    func playlistHeaderTracks(playlistID: String, startIndex: Int) async throws -> FoundationPage {
+        try await playlistTracks(playlistID: playlistID, startIndex: startIndex)
+    }
     func playlistTracks(playlistID: String, startIndex: Int) async throws -> FoundationPage {
         throw FoundationLibraryError.unavailable
     }
@@ -930,6 +981,11 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             && ([item.album, item.artist].compactMap { $0 } + item.genres).allSatisfy {
                 accepts($0.catalogSource)
             }
+    }
+
+    func acceptsOriginalOwner(_ item: FoundationItem) -> Bool {
+        catalogAvailable && acceptsCatalogItem(item) && Self.validID(item.id)
+            && [.track, .album, .playlist].contains(item.kind)
     }
 
     var catalogScopeID: String {
@@ -2208,6 +2264,22 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
     }
 
     func playlistTracks(playlistID: String, startIndex: Int = 0) async throws -> FoundationPage {
+        try await playlistTracks(playlistID: playlistID, startIndex: startIndex, limit: 100)
+    }
+
+    #if os(macOS)
+        /// Header Play and Shuffle require the entire playlist before replacing the queue.
+        /// A server can cap the page. mappedPage advances by the actual response count.
+        func playlistHeaderTracks(playlistID: String, startIndex: Int) async throws
+            -> FoundationPage
+        {
+            try await playlistTracks(playlistID: playlistID, startIndex: startIndex, limit: 200)
+        }
+    #endif
+
+    private func playlistTracks(playlistID: String, startIndex: Int, limit: Int) async throws
+        -> FoundationPage
+    {
         guard Self.validID(playlistID), startIndex >= 0 else {
             throw FoundationLibraryError.invalidResponse
         }
@@ -2215,11 +2287,12 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             Paths.getPlaylistItems(
                 playlistID: playlistID,
                 parameters: .init(
-                    userID: session.userID, startIndex: startIndex, limit: 100, fields: [.genres],
+                    userID: session.userID, startIndex: startIndex, limit: limit,
+                    fields: [.genres],
                     enableImages: true, enableUserData: true, imageTypeLimit: 1,
                     enableImageTypes: [.primary])))
         // The playlist endpoint supplies occurrence order. Do not sort or deduplicate.
-        return try mappedPage(result, kinds: [.track], startIndex: startIndex, limit: 100)
+        return try mappedPage(result, kinds: [.track], startIndex: startIndex, limit: limit)
     }
 
     func homeGenres() async throws -> FoundationPage {
@@ -2337,8 +2410,18 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         parameters.enableImageTypes = [.primary]
         parameters.enableUserData = true
         parameters.enableTotalRecordCount = true
-        let result: BaseItemDtoQueryResult = try await send(
-            Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+        #if DEBUG
+            let result: BaseItemDtoQueryResult = try await FoundationLoadTiming.$requestPurpose
+                .withValue(
+                    .primaryGenreSongs
+                ) {
+                    try await send(
+                        Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+                }
+        #else
+            let result: BaseItemDtoQueryResult = try await send(
+                Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+        #endif
         try Task.checkCancellation()
         guard let entries = result.items, result.startIndex == 0,
             result.totalRecordCount == ids.count, entries.count == ids.count
@@ -2371,7 +2454,12 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
     func primaryGenreCanonicalNames(ids: [String], kind: FoundationItem.Kind) async throws
         -> [FoundationItemReference]
     {
-        let entries = try await primaryGenreCollectionEntries(ids: ids, kind: kind, namesOnly: true)
+        let entries: [BaseItemDto]
+        if kind == .genre {
+            entries = try await primaryGenreNameEntries(ids: ids)
+        } else {
+            entries = try await primaryGenreCollectionEntries(ids: ids, kind: kind, namesOnly: true)
+        }
         let source = try FoundationCatalogSource.jellyfin(scope: catalogAccountIdentity)
         let names = try entries.map { entry -> FoundationItemReference in
             guard entry.type == Self.itemType(kind), let id = entry.id, Self.validID(id),
@@ -2384,6 +2472,38 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             throw FoundationLibraryError.invalidResponse
         }
         return names
+    }
+
+    /// Music genres are shared metadata and may be absent from /Items. Use the same
+    /// scoped authority as genre browsing, without images, paging or per-genre fan-out.
+    private func primaryGenreNameEntries(ids: [String]) async throws -> [BaseItemDto] {
+        guard catalogAvailable else { throw FoundationLibraryError.unavailable }
+        let limit = FoundationPrimaryGenreIndex.Limits().genres
+        let requested = Set(ids)
+        guard (1...limit).contains(ids.count), requested.count == ids.count,
+            ids.allSatisfy(Self.validID)
+        else { throw FoundationLibraryError.invalidResponse }
+        var parameters = Paths.GetGenresParameters()
+        parameters.userID = session.userID
+        parameters.parentID = musicLibraryID
+        parameters.startIndex = 0
+        parameters.limit = limit
+        parameters.includeItemTypes = [.musicAlbum, .audio]
+        parameters.enableTotalRecordCount = true
+        parameters.enableImages = false
+        let endpoint = Request<BaseItemDtoQueryResult>(
+            path: "/MusicGenres", method: "GET", query: parameters.asQuery, id: "GetMusicGenres")
+        let result = try await FoundationRequestIntent.$isPlayback.withValue(false) {
+            try await send(endpoint, maximumBytes: 4 * 1_024 * 1_024)
+        }
+        try Task.checkCancellation()
+        guard let entries = result.items, result.startIndex == 0, entries.count <= limit,
+            result.totalRecordCount == entries.count
+        else { throw FoundationLibraryError.invalidResponse }
+        return entries.filter { entry in
+            guard let id = entry.id else { return false }
+            return requested.contains(id)
+        }
     }
 
     /// Album ParentId and user ownership remain scoped. Artists are shared containers whose
@@ -2410,8 +2530,17 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         parameters.enableTotalRecordCount = true
         let result: BaseItemDtoQueryResult = try await FoundationRequestIntent.$isPlayback
             .withValue(false) {
-                try await send(
-                    Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+                #if DEBUG
+                    return try await FoundationLoadTiming.$requestPurpose.withValue(
+                        .primaryGenreCollections
+                    ) {
+                        try await send(
+                            Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+                    }
+                #else
+                    try await send(
+                        Paths.getItems(parameters: parameters), maximumBytes: 4 * 1_024 * 1_024)
+                #endif
             }
         try Task.checkCancellation()
         guard let entries = result.items, result.startIndex == 0,
@@ -2443,12 +2572,22 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         parameters.enableTotalRecordCount = true
         let result: BaseItemDtoQueryResult = try await FoundationRequestIntent.$isPlayback
             .withValue(false) {
-                try await send(Paths.getItems(parameters: parameters), maximumBytes: 1_024 * 1_024)
+                #if DEBUG
+                    return try await FoundationLoadTiming.$requestPurpose.withValue(
+                        .primaryGenreCensus
+                    ) {
+                        try await send(
+                            Paths.getItems(parameters: parameters), maximumBytes: 1_024 * 1_024)
+                    }
+                #else
+                    try await send(
+                        Paths.getItems(parameters: parameters), maximumBytes: 1_024 * 1_024)
+                #endif
             }
         try Task.checkCancellation()
         guard let entries = result.items, entries.count <= 200,
             result.startIndex == startIndex, let total = result.totalRecordCount, total >= 0
-        else { throw FoundationLibraryError.invalidResponse }
+        else { throw FoundationPrimaryGenreIndex.Failure.incomplete }
         let songs = try entries.map { entry -> FoundationPrimaryGenreMetadataPage.Song in
             guard entry.type == .audio, let id = entry.id, Self.validID(id) else {
                 throw FoundationLibraryError.invalidResponse
@@ -2494,7 +2633,7 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         }
         let (end, overflow) = startIndex.addingReportingOverflow(entries.count)
         guard !overflow, end <= total, !entries.isEmpty || end == total else {
-            throw FoundationLibraryError.invalidResponse
+            throw FoundationPrimaryGenreIndex.Failure.incomplete
         }
         return .init(
             startIndex: startIndex, total: total, songs: songs,
@@ -2587,6 +2726,443 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         }
     }
 
+    /// A candidate permits further qualification only. No URL, bearer credential,
+    /// playback lease, persisted approval or download authority is issued here.
+    enum ManagedOriginalEligibility: Equatable, Sendable {
+        enum Refusal: Equatable, Sendable {
+            case scope, account, playback, downloading, remuxing, negotiation
+            case item, itemPermission, sourceCount, sourceType, sourceIdentity
+            case audioStream, duration, size, format, audioMetadata
+        }
+
+        struct Candidate: Equatable, Sendable {
+            let itemID: String
+            let sourceID: String
+            let streamIndex: Int
+            let durationTicks: Int
+            let sourceBytes: Int
+            let container: String
+            let codec: String
+            let bitRate: Int
+            let sampleRate: Int
+            let channels: Int
+            let bitDepth: Int?
+            let profile: String?
+            let itemRevision: Data?
+            let sourceRevision: Data?
+
+            enum Packaging: Sendable, Equatable {
+                case directFLAC, exactPCM, decodedStereo
+            }
+
+            /// Classify only the original server file. Every other case stays an
+            /// explicit choice. Actual stream properties are checked again locally.
+            var decoderContainer: String {
+                Self.isMP3(container: container, codec: codec) ? "mp3" : container
+            }
+
+            static func isMP3(container: String, codec: String) -> Bool {
+                codec == "mp3"
+                    && ["mp3", "mpga", "mpeg", "audio/mpeg", "audio/mp3"].contains(container)
+            }
+
+            var packaging: Packaging? {
+                if codec == "flac" {
+                    do {
+                        try FoundationManagedOriginalFLAC.checkCandidate(self)
+                        return .directFLAC
+                    } catch { return nil }
+                }
+                guard channels == 2, sampleRate == 44_100 || sampleRate == 48_000,
+                    (1...64 * 1024 * 1024).contains(sourceBytes),
+                    (1...12_000_000_000).contains(durationTicks)
+                else { return nil }
+                switch (decoderContainer, codec) {
+                case ("mp3", "mp3"):
+                    return .decodedStereo
+                case ("mp4", "aac"), ("m4a", "aac"):
+                    return profile?.lowercased() == "lc" ? .decodedStereo : nil
+                case ("mp4", "alac"), ("m4a", "alac"), ("wav", "pcm_s16le"),
+                    ("aiff", "pcm_s16be"):
+                    return bitDepth == 16 ? .exactPCM : nil
+                default:
+                    return nil
+                }
+            }
+        }
+
+        case unavailable(Refusal)
+        case candidate(Candidate)
+
+        /// An eligible source still needs byte, timeline, PCM and delivery verification.
+        enum FLACPreflight: Equatable, Sendable {
+            case refused(Refusal)
+            case unsupportedSource
+            case requiresVerification(Candidate)
+        }
+
+        func flacPreflight() throws -> FLACPreflight {
+            switch self {
+            case .unavailable(let reason):
+                return .refused(reason)
+            case .candidate(let candidate):
+                do {
+                    try FoundationManagedOriginalFLAC.checkCandidate(candidate)
+                    return .requiresVerification(candidate)
+                } catch FoundationManagedOriginalFLAC.Failure.candidate {
+                    return .unsupportedSource
+                }
+            }
+        }
+    }
+
+    /// Local evidence only. Every output stays provisional until verification returns.
+    /// No snapshot is reusable for a later phase, even when the candidate is unchanged.
+    enum ManagedOriginalBinding {
+        typealias Candidate = ManagedOriginalEligibility.Candidate
+        typealias Pull = (Int) throws -> Data?
+
+        enum Failure: Error, Equatable {
+            case unauthorized, stale, changed, invalidDigest, invalidRead, stalled
+            case truncated, oversized, incomplete, substituted
+        }
+
+        final class Phase: Sendable {
+            fileprivate init() {}
+        }
+
+        struct Snapshot: Sendable {
+            fileprivate let phase: Phase
+            fileprivate let account: String
+            fileprivate let scope: String
+            fileprivate let candidate: Candidate
+
+            var packaging: Candidate.Packaging? { candidate.packaging }
+
+            /// This local representation is usable only within the exact live source
+            /// decision. A derivative never replaces the server identity on a request.
+            func representation(_ proof: FoundationManagedOriginalFLAC.Derivative) throws
+                -> Snapshot
+            {
+                try requireSameSource(as: proof.original)
+                let c = candidate
+                guard c.packaging == .exactPCM || c.packaging == .decodedStereo,
+                    proof.frames > 0, proof.frames <= 64 * 1024 * 1024,
+                    (1...64 * 1024 * 1024).contains(proof.bytes)
+                else { throw Failure.changed }
+                let ticks = (proof.frames * 10_000_000 + c.sampleRate / 2) / c.sampleRate
+                let encoded = Candidate(
+                    itemID: c.itemID, sourceID: c.sourceID, streamIndex: c.streamIndex,
+                    durationTicks: ticks, sourceBytes: proof.bytes, container: "flac",
+                    codec: "flac",
+                    bitRate: c.bitRate, sampleRate: c.sampleRate, channels: c.channels,
+                    bitDepth: 16,
+                    profile: nil, itemRevision: c.itemRevision, sourceRevision: c.sourceRevision)
+                return Snapshot(phase: phase, account: account, scope: scope, candidate: encoded)
+            }
+
+            func sourceLength(for owner: String, phase: Phase) throws -> Int {
+                guard self.phase === phase else { throw Failure.stale }
+                guard owner == account else { throw Failure.unauthorized }
+                return candidate.sourceBytes
+            }
+
+            func requireSameSource(as other: Snapshot) throws {
+                guard account == other.account, scope == other.scope,
+                    candidate == other.candidate
+                else { throw Failure.changed }
+            }
+        }
+
+        /// The receipt is evidence of a fresh source decision before ingest.
+        /// It cannot satisfy either of the later verification phases.
+        static func preflight(
+            owner: String, snapshot: (Phase) async throws -> Snapshot
+        ) async throws -> (Snapshot, Candidate) {
+            try Task.checkCancellation()
+            let phase = Phase()
+            let receipt = try await snapshot(phase)
+            try Task.checkCancellation()
+            _ = try receipt.sourceLength(for: owner, phase: phase)
+            return (receipt, receipt.candidate)
+        }
+
+        /// The parser can store a pull callback while it runs. Revoke it immediately
+        /// on error or return, including if the parser ignores a failed read.
+        private final class Reader {
+            var source: Pull?
+            var remaining: Int
+            var hash = SHA256()
+            var eof = false
+            private var invalid = false
+
+            init(_ source: @escaping Pull, expected: Int) {
+                self.source = source
+                remaining = expected
+            }
+
+            func read(_ requested: Int) throws -> Data? {
+                guard let source, !eof, (1...262_144).contains(requested) else {
+                    self.source = nil
+                    invalid = true
+                    throw Failure.invalidRead
+                }
+                self.source = nil
+                try Task.checkCancellation()
+                // Allow one byte beyond the declared length only to detect excess.
+                let limit = remaining < requested ? remaining + 1 : requested
+                let bytes = try source(limit)
+                try Task.checkCancellation()
+                guard !invalid else { throw Failure.invalidRead }
+                if let bytes {
+                    guard !bytes.isEmpty else { throw Failure.stalled }
+                    guard bytes.count <= limit, bytes.count <= remaining else {
+                        throw Failure.oversized
+                    }
+                    hash.update(data: bytes)
+                    remaining -= bytes.count
+                } else {
+                    guard remaining == 0 else { throw Failure.truncated }
+                    eof = true
+                }
+                self.source = source
+                return bytes
+            }
+        }
+
+        /// The digest must be computed independently over the complete local source,
+        /// including skipped tags. A positive result never grants download authority.
+        static func verify<Output>(
+            expectedSHA256: Data, snapshot: (Phase) async throws -> Snapshot,
+            validate: (Output) async throws -> Void = { _ in },
+            pull: @escaping Pull, consume: (Candidate, @escaping Pull) throws -> Output
+        ) async throws -> Output {
+            try Task.checkCancellation()
+            guard expectedSHA256.count == SHA256.Digest.byteCount else {
+                throw Failure.invalidDigest
+            }
+            let start = Phase()
+            let initial = try await snapshot(start)
+            try Task.checkCancellation()
+            guard initial.phase === start else { throw Failure.stale }
+            let reader = Reader(pull, expected: initial.candidate.sourceBytes)
+            let result: Output
+            do {
+                defer { reader.source = nil }
+                result = try consume(initial.candidate, reader.read)
+                try Task.checkCancellation()
+                guard reader.source != nil, reader.eof else { throw Failure.incomplete }
+                guard Data(reader.hash.finalize()) == expectedSHA256 else {
+                    throw Failure.substituted
+                }
+            }
+            // Any local comparison runs after revoking the pull and verifying all
+            // source bytes, but still inside the two fresh authorization checks.
+            try await validate(result)
+            try Task.checkCancellation()
+            let end = Phase()
+            let final = try await snapshot(end)
+            try Task.checkCancellation()
+            guard final.phase === end else { throw Failure.stale }
+            try final.requireSameSource(as: initial)
+            return result
+        }
+    }
+
+    /// The caller supplies the currently selected library anew at each boundary.
+    func managedOriginalSnapshot(
+        for item: FoundationItem, phase: ManagedOriginalBinding.Phase, allowsCellular: Bool? = nil
+    ) async throws -> ManagedOriginalBinding.Snapshot {
+        guard
+            case .candidate(let candidate) = try await managedOriginalEligibility(
+                for: item, allowsCellular: allowsCellular)
+        else { throw ManagedOriginalBinding.Failure.unauthorized }
+        return .init(
+            phase: phase, account: catalogAccountIdentity, scope: catalogScopeID,
+            candidate: candidate)
+    }
+
+    /// Use the first exact policy/item pair directly. Later snapshots retain the
+    /// binding check, so a changed source cannot be mistaken for a format refusal.
+    func managedFLACSnapshot(
+        for item: FoundationItem, phase: ManagedOriginalBinding.Phase,
+        allowsCellular: Bool, rechecking previous: ManagedOriginalBinding.Snapshot?,
+        admitMetadata: (@MainActor @Sendable () -> Bool)? = nil
+    ) async throws -> ManagedOriginalBinding.Snapshot {
+        if let previous {
+            guard
+                case .candidate(let candidate) = try await assessManagedOriginal(
+                    for: item, allowsCellular: allowsCellular, reportInitialDenial: false,
+                    admitMetadata: admitMetadata)
+            else { throw ManagedOriginalBinding.Failure.unauthorized }
+            let current = ManagedOriginalBinding.Snapshot(
+                phase: phase, account: catalogAccountIdentity, scope: catalogScopeID,
+                candidate: candidate)
+            try Task.checkCancellation()
+            try current.requireSameSource(as: previous)
+            return current
+        }
+        let eligibility = try await assessManagedOriginal(
+            for: item, allowsCellular: allowsCellular, reportInitialDenial: true,
+            admitMetadata: admitMetadata)
+        try Task.checkCancellation()
+        guard case .candidate(let candidate) = eligibility else {
+            throw ManagedOriginalBinding.Failure.unauthorized
+        }
+        guard candidate.packaging != nil else {
+            throw FoundationDownloadError.unsupportedManagedOriginalSource
+        }
+        return .init(
+            phase: phase, account: catalogAccountIdentity, scope: catalogScopeID,
+            candidate: candidate)
+    }
+
+    /// Pure checks can also classify several exact responses from the same
+    /// bounded evidence run. A listing never supplies download authority.
+    static func managedOriginalPolicyFailure(_ user: UserDto, userID: String)
+        -> ManagedOriginalEligibility.Refusal?
+    {
+        guard validID(userID), user.id == userID, let policy = user.policy,
+            policy.isDisabled == false
+        else { return .account }
+        guard policy.enableMediaPlayback == true else { return .playback }
+        guard policy.enableContentDownloading == true else { return .downloading }
+        guard policy.enablePlaybackRemuxing == true else { return .remuxing }
+        // Existing Jellyfin HLS negotiation sets enableTranscoding even for copy.
+        // Preserve its permission boundary. This is never permission to re-encode.
+        guard policy.enableAudioPlaybackTranscoding == true else { return .negotiation }
+        return nil
+    }
+
+    static func managedOriginalEligibility(
+        user: UserDto, userID: String, exactItem metadata: BaseItemDto, itemID: String
+    ) -> ManagedOriginalEligibility {
+        if let denial = managedOriginalPolicyFailure(user, userID: userID) {
+            return .unavailable(denial)
+        }
+        guard validID(itemID), metadata.id == itemID, metadata.type == .audio else {
+            return .unavailable(.item)
+        }
+        guard metadata.canDownload == true else { return .unavailable(.itemPermission) }
+        guard let sources = metadata.mediaSources, sources.count == 1, let source = sources.first
+        else { return .unavailable(.sourceCount) }
+        guard source.protocol == .file, source.isRemote != true, source.isInfiniteStream != true,
+            source.requiresOpening != true, source.requiresClosing != true,
+            source.requiresLooping != true, (source.requiredHTTPHeaders ?? [:]).isEmpty
+        else { return .unavailable(.sourceType) }
+        guard let id = source.id, FoundationDownloadConversionPlan.safeIdentifier(id)
+        else { return .unavailable(.sourceIdentity) }
+        guard let streams = source.mediaStreams ?? metadata.mediaStreams,
+            streams.filter({ $0.type == .audio }).count == 1,
+            let audio = streams.first(where: { $0.type == .audio }),
+            audio.isExternal != true, let index = audio.index, index >= 0
+        else { return .unavailable(.audioStream) }
+        guard let ticks = source.runTimeTicks ?? metadata.runTimeTicks, ticks > 0
+        else { return .unavailable(.duration) }
+        if let itemTicks = metadata.runTimeTicks,
+            itemTicks <= 0 || abs(Double(ticks) - Double(itemTicks)) > 10_000_000
+        {
+            return .unavailable(.duration)
+        }
+        guard let bytes = source.size, bytes > 0 else { return .unavailable(.size) }
+        guard let container = source.container?.lowercased(), let codec = audio.codec?.lowercased(),
+            FoundationDownloadTransport.supports(container: container, codec: codec)
+                || ManagedOriginalEligibility.Candidate.isMP3(container: container, codec: codec)
+        else { return .unavailable(.format) }
+        // PCM files are local conversion inputs only. Do not widen the streaming
+        // resolver or treat a WAV/AIFF as directly compatible with HLS.
+        guard let bitRate = audio.bitRate, let sampleRate = audio.sampleRate,
+            let channels = audio.channels
+        else { return .unavailable(.audioMetadata) }
+        let pcm =
+            (codec == "pcm_s16le" || codec == "pcm_s16be") && audio.bitDepth == 16
+            && channels == 2 && (sampleRate == 44_100 || sampleRate == 48_000)
+            && bitRate == sampleRate * 32
+        guard pcm || hlsCopyCodec(audio) == codec else { return .unavailable(.audioMetadata) }
+        return .candidate(
+            .init(
+                itemID: itemID, sourceID: id, streamIndex: index, durationTicks: ticks,
+                sourceBytes: bytes, container: container, codec: codec, bitRate: bitRate,
+                sampleRate: sampleRate, channels: channels, bitDepth: audio.bitDepth,
+                profile: audio.profile,
+                itemRevision: metadata.etag.map { Data(SHA256.hash(data: Data($0.utf8))) },
+                sourceRevision: source.eTag.map { Data(SHA256.hash(data: Data($0.utf8))) }))
+    }
+
+    /// Explicit preflight only. Never called by the picker, catalog, playback,
+    /// or existing download paths. Recheck policy and item on every invocation.
+    func managedOriginalEligibility(for item: FoundationItem, allowsCellular: Bool? = nil)
+        async throws
+        -> ManagedOriginalEligibility
+    {
+        try await assessManagedOriginal(
+            for: item, allowsCellular: allowsCellular, reportInitialDenial: false)
+    }
+
+    private func assessManagedOriginal(
+        for item: FoundationItem, allowsCellular: Bool?, reportInitialDenial: Bool,
+        admitMetadata: (@MainActor @Sendable () -> Bool)? = nil
+    ) async throws -> ManagedOriginalEligibility {
+        try Task.checkCancellation()
+        guard catalogAvailable, acceptsCatalogItem(item), item.kind == .track,
+            Self.validID(item.id), Self.validID(session.userID), !session.accessToken.isEmpty
+        else { return .unavailable(.scope) }
+        let fresh: Load = { request in
+            var request = request
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            let result = try await self.admittedLoad(request, admitMetadata: admitMetadata)
+            if allowsCellular != nil {
+                guard let http = result.1 as? HTTPURLResponse,
+                    http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403
+                else { throw FoundationLibraryError.invalidResponse }
+            }
+            return result
+        }
+        let policyData = try await responseData(
+            Paths.getUserByID(userID: session.userID), allowsCellular: allowsCellular,
+            loadOverride: fresh)
+        try Task.checkCancellation()
+        let decoder = FoundationCatalogDateParser().makeDecoder()
+        guard let user = try? decoder.decode(UserDto.self, from: policyData) else {
+            throw FoundationLibraryError.invalidResponse
+        }
+        try Task.checkCancellation()
+        if let denial = Self.managedOriginalPolicyFailure(user, userID: session.userID) {
+            // Refusals also include missing fields. Only an explicit decision
+            // for this identity may be reported as a server denial.
+            if reportInitialDenial, user.id == session.userID, let policy = user.policy {
+                let denied =
+                    switch denial {
+                    case .account: policy.isDisabled == true
+                    case .playback: policy.enableMediaPlayback == false
+                    case .downloading: policy.enableContentDownloading == false
+                    case .remuxing: policy.enablePlaybackRemuxing == false
+                    case .negotiation: policy.enableAudioPlaybackTranscoding == false
+                    default: false
+                    }
+                if denied { throw FoundationDownloadError.permission }
+            }
+            return .unavailable(denial)
+        }
+        let exact = try await responseData(
+            Paths.getItem(itemID: item.id, userID: session.userID), allowsCellular: allowsCellular,
+            loadOverride: fresh)
+        try Task.checkCancellation()
+        guard let metadata = try? decoder.decode(BaseItemDto.self, from: exact) else {
+            throw FoundationLibraryError.invalidResponse
+        }
+        try Task.checkCancellation()
+        let eligibility = Self.managedOriginalEligibility(
+            user: user, userID: session.userID, exactItem: metadata, itemID: item.id)
+        if reportInitialDenial, eligibility == .unavailable(.itemPermission),
+            metadata.canDownload == false
+        {
+            throw FoundationDownloadError.permission
+        }
+        return eligibility
+    }
+
     func downloadSource(for item: FoundationItem) async throws -> FoundationDownloadSource {
         guard acceptsCatalogItem(item) else { throw FoundationLibraryError.unavailable }
         guard item.kind == .track, Self.validID(item.id) else {
@@ -2605,21 +3181,186 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             FoundationDownloadTransport.supports(container: container, codec: codec),
             let size = source.size, size > 0
         else { throw FoundationDownloadError.unsupported }
+        let request = try originalRequest(itemID: item.id)
+        return FoundationDownloadSource(
+            request: request, fileExtension: container == "mp4" ? "m4a" : container,
+            expectedBytes: Int64(size))
+    }
+
+    private func originalRequest(itemID: String) throws -> URLRequest {
+        guard Self.validID(itemID) else { throw FoundationDownloadError.unsupported }
         let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         guard !session.accessToken.isEmpty,
             session.accessToken.unicodeScalars.allSatisfy({ safe.contains($0) }),
             session.deviceID.unicodeScalars.allSatisfy({ safe.contains($0) })
         else { throw FoundationDownloadError.permission }
         var request = URLRequest(
-            url: try Self.url(Paths.getDownload(itemID: item.id), base: session.serverURL))
+            url: try Self.url(Paths.getDownload(itemID: itemID), base: session.serverURL))
         request.httpMethod = "GET"
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.setValue(
             "MediaBrowser Client=\"Velacanto Native\", Device=\"\(deviceName.rawValue)\", DeviceId=\"\(session.deviceID)\", Version=\"1\", Token=\"\(session.accessToken)\"",
             forHTTPHeaderField: "Authorization")
-        return FoundationDownloadSource(
-            request: request, fileExtension: container == "mp4" ? "m4a" : container,
-            expectedBytes: Int64(size))
+        return request
+    }
+
+    func assessOriginalRequest(
+        for item: FoundationItem, owner: String, allowsCellular: Bool,
+        admitMetadata: @escaping @MainActor @Sendable () -> Bool
+    ) async throws -> ManagedOriginalBinding.Snapshot {
+        guard owner == catalogAccountIdentity else {
+            throw ManagedOriginalBinding.Failure.unauthorized
+        }
+        return try await FoundationRequestIntent.$isPlayback.withValue(false) {
+            try await FoundationRequestIntent.$artworkJob.withValue(nil) {
+                let (snapshot, _) = try await ManagedOriginalBinding.preflight(owner: owner) {
+                    phase in
+                    try await managedFLACSnapshot(
+                        for: item, phase: phase, allowsCellular: allowsCellular, rechecking: nil,
+                        admitMetadata: admitMetadata)
+                }
+                return snapshot
+            }
+        }
+    }
+
+    /// The download owner supplies account/transfer liveness and its foreground
+    /// playback gate. No picker route, native acquisition or publication here.
+    func withManagedFLACResources(
+        for item: FoundationItem, owner: String, root: URL? = nil,
+        allowsCellular: Bool, packetsPerSegment: Int,
+        assessed: ManagedOriginalBinding.Snapshot? = nil,
+        admitMetadata: (@MainActor @Sendable () -> Bool)? = nil,
+        isCurrent: @escaping @Sendable () -> Bool,
+        admitTransfer: @MainActor @Sendable () -> Bool,
+        consume: (FoundationManagedOriginalFLAC.VerifiedResources) async throws -> Void
+    ) async throws {
+        guard owner == catalogAccountIdentity, catalogAvailable, acceptsCatalogItem(item),
+            item.kind == .track, Self.validID(item.id)
+        else { throw ManagedOriginalBinding.Failure.unauthorized }
+        try await FoundationRequestIntent.$isPlayback.withValue(false) {
+            try await FoundationRequestIntent.$artworkJob.withValue(nil) {
+                var first: ManagedOriginalBinding.Snapshot?
+                var body: ManagedOriginalBody?
+                defer { body?.cancel() }
+                try await FoundationManagedOriginalFLAC.withIngestedResources(
+                    owner: owner, root: root, packetsPerSegment: packetsPerSegment,
+                    isCurrent: isCurrent,
+                    snapshot: { phase in
+                        guard body == nil, isCurrent() else {
+                            throw FoundationDownloadError.cancelled
+                        }
+                        let receipt = try await managedFLACSnapshot(
+                            for: item, phase: phase, allowsCellular: allowsCellular,
+                            rechecking: first ?? assessed, admitMetadata: admitMetadata)
+                        if first == nil { first = receipt }
+                        return receipt
+                    },
+                    next: { limit in
+                        // 514 calls next only after phase, account, format and
+                        // disk preflight. No catalog permit spans a media read.
+                        if body == nil {
+                            guard let first, first.account == owner, first.scope == catalogScopeID,
+                                first.candidate.itemID == item.id
+                            else { throw ManagedOriginalBinding.Failure.unauthorized }
+                            guard await admitTransfer(), isCurrent() else {
+                                throw FoundationDownloadError.cancelled
+                            }
+                            try Task.checkCancellation()
+                            body = try await openManagedOriginal(
+                                first.candidate, allowsCellular: allowsCellular)
+                        }
+                        guard let active = body, isCurrent() else {
+                            throw FoundationDownloadError.cancelled
+                        }
+                        let bytes = try await active.read(limit)
+                        if bytes == nil {
+                            active.cancel()
+                            body = nil
+                        }
+                        return bytes
+                    }, consume: consume)
+            }
+        }
+    }
+
+    /// The ingestion loop is the only reader. Only cancellation crosses tasks.
+    private struct ManagedOriginalBody {
+        let read: (Int) async throws -> Data?
+        let cancel: @Sendable () -> Void
+    }
+
+    private func openManagedOriginal(
+        _ candidate: ManagedOriginalEligibility.Candidate, allowsCellular: Bool
+    ) async throws -> ManagedOriginalBody {
+        var request = try originalRequest(itemID: candidate.itemID)
+        guard let generated = request.url,
+            var parts = URLComponents(url: generated, resolvingAgainstBaseURL: false),
+            parts.percentEncodedQuery == nil || parts.percentEncodedQuery == ""
+        else { throw FoundationDownloadError.response }
+        // Get's zero query items may serialize as a trailing question mark.
+        parts.percentEncodedQuery = nil
+        guard let url = parts.url, try Self.validatedServerURL(url) == url else {
+            throw FoundationDownloadError.response
+        }
+        request.url = url
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.allowsCellularAccess = allowsCellular
+        request.allowsExpensiveNetworkAccess = allowsCellular
+        request.allowsConstrainedNetworkAccess = false
+        request.timeoutInterval = 60
+        let configuration = FoundationDownloadTransport.configuration(
+            allowsCellular: allowsCellular)
+        configuration.timeoutIntervalForResource = 120
+        let session = URLSession(
+            configuration: configuration, delegate: FoundationNativeDownloadRedirectGuard(),
+            delegateQueue: nil)
+        let cancel: @Sendable () -> Void = { session.invalidateAndCancel() }
+        do {
+            let (bytes, response) = try await withTaskCancellationHandler {
+                try await session.bytes(for: request)
+            } onCancel: {
+                cancel()
+            }
+            try Task.checkCancellation()
+            try FoundationDownloadTransport.checkManagedOriginalResponse(
+                response, url: url, expected: candidate.sourceBytes)
+            var iterator = bytes.makeAsyncIterator()
+            var ended = false
+            return ManagedOriginalBody(
+                read: { limit in
+                    guard (1...65_536).contains(limit) else {
+                        throw FoundationDownloadError.response
+                    }
+                    if ended { return nil }
+                    do {
+                        return try await withTaskCancellationHandler {
+                            var page = Data()
+                            page.reserveCapacity(limit)
+                            while page.count < limit {
+                                if page.count.isMultiple(of: 4_096) { try Task.checkCancellation() }
+                                guard let byte = try await iterator.next() else {
+                                    ended = true
+                                    break
+                                }
+                                page.append(byte)
+                            }
+                            try Task.checkCancellation()
+                            return page.isEmpty ? nil : page
+                        } onCancel: {
+                            cancel()
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        throw FoundationDownloadError.network
+                    }
+                }, cancel: cancel)
+        } catch {
+            cancel()
+            try Task.checkCancellation()
+            throw (error as? FoundationDownloadError) ?? .network
+        }
     }
 
     func downloadPreparation(for item: FoundationItem, quality: FoundationDownloadQuality)
@@ -2763,11 +3504,17 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
                             ?? event.occurrenceID.uuidString,
                         positionTicks: ticks)))
         } else {
+            let playMethod: PlayMethod?
+            switch event.source?.delivery {
+            case .hlsAAC: playMethod = .transcode
+            case .hlsCopy: playMethod = .directStream
+            case .directOriginal: playMethod = .directPlay
+            default: playMethod = nil
+            }
             let body = PlaybackStateInfo(
                 isPaused: event.paused, itemID: event.itemID,
                 mediaSourceID: event.source?.mediaSourceID,
-                playMethod: event.source?.delivery == .hlsAAC
-                    ? .transcode : (event.source?.delivery == .hlsCopy ? .directStream : nil),
+                playMethod: playMethod,
                 playSessionID: event.source?.serverSessionID ?? event.occurrenceID.uuidString,
                 positionTicks: ticks)
             if event.kind == .start {
@@ -2817,7 +3564,8 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
         #endif
         if resolveMetadata {
             let metadataData = try await responseData(
-                Paths.getItem(itemID: item.id, userID: session.userID), loadOverride: metadataLoad)
+                Paths.getItem(itemID: item.id, userID: session.userID), loadOverride: metadataLoad,
+                playbackPreparation: true)
             try Task.checkCancellation()
             let metadata = try Self.decodePlaybackMetadata(metadataData)
             guard metadata.id == item.id, metadata.type == .audio,
@@ -2825,9 +3573,28 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
                 let source = sources.first, let identity = source.id, !identity.isEmpty,
                 source.protocol == .file, source.isRemote != true,
                 source.isInfiniteStream != true, source.requiresOpening != true,
-                source.requiresClosing != true, (source.requiredHTTPHeaders ?? [:]).isEmpty,
-                let streams = source.mediaStreams ?? metadata.mediaStreams
+                source.requiresClosing != true, (source.requiredHTTPHeaders ?? [:]).isEmpty
             else { throw FoundationLibraryError.unavailable }
+            let streams = source.mediaStreams ?? metadata.mediaStreams
+            if streams?.isEmpty ?? true, metadata.mediaStreams?.isEmpty ?? true,
+                quality == .original, source.container?.lowercased() == "mp3",
+                source.type == nil || source.type == .default
+            {
+                #if FOUNDATION_ISOLATED_TEST_HOST
+                    // An injected incomplete item must not publish a live URL from this host.
+                    throw FoundationLibraryError.unavailable
+                #else
+                    // A local MP3 can be natively playable while Jellyfin has no stream
+                    // metadata. Preserve explicit Original intent without inventing a
+                    // codec/index, changing fixed-quality policy, or creating an HLS lease.
+                    try Task.checkCancellation()
+                    return FoundationPlaybackResource(
+                        url: try Self.staticOriginalURL(
+                            itemID: item.id, sourceID: identity, session: session),
+                        source: .init(delivery: .directOriginal, mediaSourceID: identity))
+                #endif
+            }
+            guard let streams else { throw FoundationLibraryError.unavailable }
             let audio = streams.filter { $0.type == .audio }
             guard audio.count == 1, audio[0].isExternal != true,
                 let index = audio[0].index, index >= 0
@@ -2871,7 +3638,8 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
                             enableDirectPlay: false, enableDirectStream: false,
                             enableTranscoding: true,
                             isAutoOpenLiveStream: false, maxStreamingBitrate: bitrate,
-                            mediaSourceID: selectedSource?.id, userID: session.userID)))
+                            mediaSourceID: selectedSource?.id, userID: session.userID)),
+                    playbackPreparation: true)
             } catch {
                 #if DEBUG
                     FoundationJournal.shared.record(
@@ -2980,7 +3748,8 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
                         }.map { ($0.name, $0.value) })
                     // Audio preparation uses the existing transport directly, never optional GET admission.
                     let data = try await responseData(
-                        endpoint, accept: "application/vnd.apple.mpegurl", loadOverride: load)
+                        endpoint, accept: "application/vnd.apple.mpegurl", loadOverride: load,
+                        playbackPreparation: true)
                     try Task.checkCancellation()
                     playbackURL = try Self.hlsCopyURL(
                         data, container: container, audio: expected, codec: copyCodec,
@@ -3056,6 +3825,23 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             return value
         }
         return try decoder.decode(BaseItemDto.self, from: data)
+    }
+
+    private static func staticOriginalURL(
+        itemID: String, sourceID: String, session: FoundationSession
+    ) throws -> URL {
+        guard validID(itemID), !sourceID.isEmpty, sourceID.utf8.count <= 256,
+            sourceID.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+        else { throw FoundationLibraryError.invalidResponse }
+        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard !session.accessToken.isEmpty,
+            session.accessToken.unicodeScalars.allSatisfy({ safe.contains($0) })
+        else { throw FoundationLibraryError.authentication }
+        return try url(
+            Request<Data>(
+                path: "/Audio/\(itemID)/stream", method: "GET",
+                query: [("static", "true"), ("mediaSourceId", sourceID)]),
+            base: session.serverURL, additionalQuery: [("ApiKey", session.accessToken)])
     }
 
     static func hlsCopyReason(_ audio: MediaStream) -> String {
@@ -3539,36 +4325,27 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
     }
 
     private func send<Response: Decodable>(
-        _ endpoint: Request<Response>, maximumBytes: Int? = nil
+        _ endpoint: Request<Response>, maximumBytes: Int? = nil,
+        playbackPreparation: Bool = false
     ) async throws -> Response {
         #if DEBUG
+            let purpose = Self.tracePurpose(endpoint)
             let timing = FoundationLoadTiming.current ?? FoundationLoadTiming(.catalog)
-            timing.record(.requestStarted)
+            timing.record(.requestStarted, purpose: purpose)
         #endif
-        let data = try await responseData(endpoint)
+        let data = try await responseData(endpoint, playbackPreparation: playbackPreparation)
         if let maximumBytes, data.count > maximumBytes {
             throw FoundationPrimaryGenreIndex.Failure.resourceLimit
         }
         #if DEBUG
-            timing.record(.responseReceived)
-            timing.record(.decodeStarted)
+            timing.record(.responseReceived, purpose: purpose)
+            timing.record(.decodeStarted, purpose: purpose)
         #endif
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let text = try decoder.singleValueContainer().decode(String.self)
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = formatter.date(from: text) { return date }
-            formatter.formatOptions = [.withInternetDateTime]
-            guard let date = formatter.date(from: text) else {
-                throw FoundationLibraryError.invalidResponse
-            }
-            return date
-        }
+        let decoder = FoundationCatalogDateParser().makeDecoder()
         do {
             let value = try decoder.decode(Response.self, from: data)
             #if DEBUG
-                timing.record(.decodeFinished)
+                timing.record(.decodeFinished, purpose: purpose)
             #endif
             return value
         } catch {
@@ -3578,45 +4355,49 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
 
     #if DEBUG
         /// Only finite categories leave this function; request values never enter the journal.
-        private static func tracePurpose<Response>(_ endpoint: Request<Response>) -> String {
+        private static func tracePurpose<Response>(_ endpoint: Request<Response>)
+            -> FoundationLoadTiming.Purpose
+        {
+            if let explicit = FoundationLoadTiming.requestPurpose { return explicit }
             switch endpoint.id {
-            case "GetItemImage": return "artwork"
-            case "GetLyrics": return "lyrics"
-            case "GetAlbumArtists": return "artists"
-            case "GetMusicGenres": return "genres"
-            case "GetPlaylistItems": return "playlistTracks"
-            case "GetLatestMedia": return "recentMusicSuggestions"
+            case "GetItemImage": return .artwork
+            case "GetLyrics": return .lyrics
+            case "GetAlbumArtists": return .artists
+            case "GetMusicGenres": return .genres
+            case "GetPlaylistItems": return .playlistTracks
+            case "GetLatestMedia": return .recentMusicSuggestions
             case "GetItems": break
-            default: return "other"
+            default: return .other
             }
             let query = endpoint.query ?? []
             func has(_ key: String) -> Bool { query.contains { $0.0 == key } }
             func matches(_ key: String, _ value: String) -> Bool {
                 query.contains { $0.0 == key && $0.1 == value }
             }
-            if has("searchTerm") { return "search" }
-            if has("albumArtistIds") { return "artistAlbums" }
-            if has("genreIds") { return "genreAlbums" }
-            if matches("isPlayed", "true") { return "homeHistory" }
+            if has("searchTerm") { return .search }
+            if has("albumArtistIds") { return .artistAlbums }
+            if has("genreIds") { return .genreAlbums }
+            if matches("isPlayed", "true") { return .homeHistory }
             let types = query.filter { $0.0 == "includeItemTypes" }.compactMap { $0.1 }
             if types == ["MusicAlbum"] {
-                if matches("isFavorite", "true") { return "homeFavorites" }
-                if matches("sortBy", "DateCreated") { return "recentAlbums" }
-                return "albums"
+                if matches("isFavorite", "true") { return .homeFavorites }
+                if matches("sortBy", "DateCreated") { return .recentAlbums }
+                return .albums
             }
             if types == ["Audio"] {
-                if has("parentId") { return "albumTracks" }
-                if matches("sortBy", "DateCreated") { return "recentTracks" }
-                return "songs"
+                if has("parentId") { return .albumTracks }
+                if matches("sortBy", "DateCreated") { return .recentTracks }
+                return .songs
             }
-            return "other"
+            return .other
         }
     #endif
 
     private func responseData<Response>(
         _ endpoint: Request<Response>, accept: String = "application/json",
         notFoundIsEmpty: Bool = false, allowsCellular: Bool? = nil, loadOverride: Load? = nil,
-        requestTimeout: TimeInterval? = nil, rawBody: Data? = nil, contentType: String? = nil
+        requestTimeout: TimeInterval? = nil, rawBody: Data? = nil, contentType: String? = nil,
+        playbackPreparation: Bool = false
     ) async throws -> Data {
         #if DEBUG
             let operationID = UUID().uuidString
@@ -3626,13 +4407,15 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
                 endpoint.id == "AuthenticateUserByName"
                 ? "auth" : endpoint.id == "GetItemImage" ? "artwork" : "catalog"
             FoundationJournal.shared.record(
-                "api family=\(family) operation=\(operationID) purpose=\(purpose) \(traceFields) outcome=started"
+                "api family=\(family) operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) outcome=started"
             )
         #endif
         do {
             try Task.checkCancellation()
             var request = URLRequest(url: try Self.url(endpoint, base: session.serverURL))
             request.httpMethod = endpoint.method.rawValue
+            // Only the three playback preparation calls opt in. Admission stays independent.
+            if playbackPreparation { request.networkServiceType = .responsiveData }
             if let requestTimeout { request.timeoutInterval = requestTimeout }
             if let allowsCellular {
                 request.allowsCellularAccess = allowsCellular
@@ -3660,18 +4443,18 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             #if DEBUG
                 let (data, response) = try await withTaskCancellationHandler {
                     FoundationJournal.shared.record(
-                        "api operation=\(operationID) purpose=\(purpose) \(traceFields) event=loadInvoked"
+                        "api operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) event=loadInvoked"
                     )
                     defer {
                         FoundationJournal.shared.record(
-                            "api operation=\(operationID) purpose=\(purpose) \(traceFields) event=loadReturned"
+                            "api operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) event=loadReturned"
                         )
                     }
                     if let loadOverride { return try await loadOverride(request) }
                     return try await admittedLoad(request)
                 } onCancel: {
                     FoundationJournal.shared.record(
-                        "api operation=\(operationID) purpose=\(purpose) \(traceFields) event=cancellationRequested"
+                        "api operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) event=cancellationRequested"
                     )
                 }
             #else
@@ -3699,7 +4482,7 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             }
             #if DEBUG
                 FoundationJournal.shared.record(
-                    "api family=\(family) operation=\(operationID) purpose=\(purpose) \(traceFields) outcome=success"
+                    "api family=\(family) operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) outcome=success"
                 )
             #endif
             return response.statusCode == 404 && notFoundIsEmpty ? Data() : data
@@ -3708,7 +4491,7 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
             #if DEBUG
                 let outcome = category == .cancelled ? "cancelled" : "failed"
                 FoundationJournal.shared.record(
-                    "api family=\(family) operation=\(operationID) purpose=\(purpose) \(traceFields) outcome=\(outcome) category=\(category.rawValue)"
+                    "api family=\(family) operation=\(operationID) purpose=\(purpose.rawValue) \(traceFields) outcome=\(outcome) category=\(category.rawValue)"
                 )
             #endif
             throw category
@@ -3753,11 +4536,18 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
     }
 
     /// Only catalog/artwork reads participate. Authentication, writes and native audio do not.
-    private func admittedLoad(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    private func admittedLoad(
+        _ request: URLRequest, admitMetadata: (@MainActor @Sendable () -> Bool)? = nil
+    ) async throws -> (Data, URLResponse) {
         guard request.httpMethod == "GET" else { return try await load(request) }
         let permit = try await networkAdmission.acquire()
         do {
             try Task.checkCancellation()
+            // A queued policy/item GET can outlive the choice that requested it.
+            if let admitMetadata {
+                guard await admitMetadata() else { throw CancellationError() }
+                try Task.checkCancellation()
+            }
             let response = try await load(request)
             await networkAdmission.release(permit)
             return response
@@ -3778,7 +4568,8 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
     }()
 
     static let nativeLoad: Load = { request in
-        try await nativeSession.data(for: request, delegate: RejectRedirects())
+        try await nativeSession.data(
+            for: request, delegate: RejectRedirects(appliesPlaybackPriority: true))
     }
 
     private static let signOutSession: URLSession = {
@@ -3798,6 +4589,19 @@ struct FoundationJellyfinLibrary: FoundationLibrary {
 
 /// Even same-origin redirects are rejected: sign-in POST bodies must not be replayed.
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    private let appliesPlaybackPriority: Bool
+
+    init(appliesPlaybackPriority: Bool = false) {
+        self.appliesPlaybackPriority = appliesPlaybackPriority
+        super.init()
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        guard appliesPlaybackPriority, task.originalRequest?.networkServiceType == .responsiveData
+        else { return }
+        task.priority = URLSessionTask.highPriority
+    }
+
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,

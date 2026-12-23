@@ -95,6 +95,7 @@ nonisolated enum FoundationScopedAccountRemoval {
         data.count = count
         guard let manifest = try? FoundationDownloadStorage.decodeManifest(data),
             manifest.nativePendingSessions?.isEmpty ?? true,
+            manifest.removedOriginals?.isEmpty ?? true,
             manifest.files.values.allSatisfy({ $0.nativePackage == nil }),
             manifest.artwork?.values.allSatisfy({ $0.file.nativePackage == nil }) ?? true
         else { return false }
@@ -105,6 +106,14 @@ nonisolated enum FoundationScopedAccountRemoval {
         let trackID: String
         let package: FoundationNativeDownloadPackage
         let expectedFinalityProof: FoundationNativeAllocationStore.Receipt.ColdSignOutProof?
+        let retiredOriginal: FoundationNativeDownloadTransport.RetiredOriginal?
+
+        init(retiredOriginal proof: FoundationNativeDownloadTransport.RetiredOriginal) {
+            trackID = proof.trackID
+            package = proof.package
+            expectedFinalityProof = nil
+            retiredOriginal = proof
+        }
 
         init(
             trackID: String, package: FoundationNativeDownloadPackage,
@@ -113,6 +122,7 @@ nonisolated enum FoundationScopedAccountRemoval {
             self.trackID = trackID
             self.package = package
             self.expectedFinalityProof = expectedFinalityProof
+            self.retiredOriginal = nil
         }
     }
 
@@ -172,14 +182,14 @@ nonisolated enum FoundationScopedAccountRemoval {
                 manifest.artwork?.values.allSatisfy({ $0.file.nativePackage == nil }) ?? true
             else { return nil }
             var allocated: [String: AuthorizedAllocated] = [:]
-            for (track, file) in manifest.files {
+            for (track, file) in manifest.allocationEntries {
                 guard let package = file.nativePackage else { continue }
                 guard allocated[package.sessionIdentifier] == nil else { return nil }
                 allocated[package.sessionIdentifier] = .init(trackID: track, package: package)
             }
             let directory = root.appendingPathComponent(scope, isDirectory: true)
             let receipts = try readNoFactoryReceipts(
-                target, directory: directory,
+                target, directory: directory, removed: manifest.removedOriginals,
                 authorizedAllocatedSessions: allocated, coldOperation: operation,
                 discoverTerminals: true)
             guard Set(receipts.map(\.identifier)).count == receipts.count,
@@ -245,14 +255,15 @@ nonisolated enum FoundationScopedAccountRemoval {
             guard manifest.artwork?.values.allSatisfy({ $0.file.nativePackage == nil }) ?? true
             else { return nil }
             var authorized: [String: AuthorizedAllocated] = [:]
-            for (track, file) in manifest.files {
+            for (track, file) in manifest.allocationEntries {
                 guard let package = file.nativePackage else { continue }
                 guard authorized[package.sessionIdentifier] == nil else { return nil }
                 authorized[package.sessionIdentifier] = .init(trackID: track, package: package)
             }
             let directory = root.appendingPathComponent(scope, isDirectory: true)
             let receipts = try readNoFactoryReceipts(
-                target, directory: directory, authorizedAllocatedSessions: authorized,
+                target, directory: directory, removed: manifest.removedOriginals,
+                authorizedAllocatedSessions: authorized,
                 coldOperation: operation, discoverTerminals: true)
             let allocated = receipts.filter(\.allocated)
             guard Set(authorized.keys).isSubset(of: Set(allocated.map(\.identifier))),
@@ -271,7 +282,8 @@ nonisolated enum FoundationScopedAccountRemoval {
                         package.namespaceBookmark == expected.package.namespaceBookmark
                     else { return nil }
                 } else {
-                    guard manifest.files[track] == nil, receipt.retired else { return nil }
+                    guard receipt.retired, manifest.files[track] == nil || receipt.consumedOriginal
+                    else { return nil }
                 }
                 result.append(
                     .init(
@@ -332,8 +344,8 @@ nonisolated enum FoundationScopedAccountRemoval {
                     FoundationNativeAllocationStore.Receipt.self, from: receiptFile.data),
                 receipt.taskIdentifier == candidate.taskIdentifier, receipt.hasProvenRetirement,
                 try store.coldTerminalFinalityMatches(operation: operation),
-                !manifest.files.values.contains(where: {
-                    $0.nativePackage?.sessionIdentifier == candidate.identifier
+                !manifest.allocationEntries.contains(where: { entry in
+                    entry.value.nativePackage?.sessionIdentifier == candidate.identifier
                 }),
                 manifest.artwork?.values.allSatisfy({
                     $0.file.nativePackage?.sessionIdentifier != candidate.identifier
@@ -404,7 +416,15 @@ nonisolated enum FoundationScopedAccountRemoval {
                     operation: operation, expectedTrackID: candidate.trackID,
                     expectedPackage: candidate.package)
             else { return false }
-            if let saved = manifest.files[candidate.trackID]?.nativePackage {
+            if let removed = manifest.removedOriginals?[candidate.identifier] {
+                guard removed.matches(receipt) else { return false }
+            }
+            let withdrawn = manifest.removedOriginals?[candidate.identifier] != nil
+            let consumed = !withdrawn && receipt.coldSignOutProof?.removedOriginal == true
+            if !consumed,
+                let saved = manifest.allocationFile(
+                    candidate.trackID, session: candidate.identifier)?.nativePackage
+            {
                 guard saved.sessionIdentifier == candidate.identifier,
                     saved.nativeURL == candidate.package.nativeURL,
                     saved.bookmark == candidate.package.bookmark,
@@ -413,19 +433,20 @@ nonisolated enum FoundationScopedAccountRemoval {
                 else { return false }
                 try store.authorizeColdManifestRemoval(
                     operation: operation,
-                    expectedTrackID: candidate.trackID, expectedPackage: candidate.package)
+                    expectedTrackID: candidate.trackID, expectedPackage: candidate.package,
+                    removedOriginal: withdrawn)
                 if checkpoint == .afterAuthorization { return false }
-                manifest.files.removeValue(forKey: candidate.trackID)
+                manifest.consumeAllocation(candidate.trackID, session: candidate.identifier)
             } else {
-                guard manifest.files[candidate.trackID] == nil,
+                guard consumed || manifest.files[candidate.trackID] == nil,
                     try store.coldFinalityMatches(
                         operation: operation, expectedTrackID: candidate.trackID,
                         expectedPackage: candidate.package, requireManifestAuthorization: true)
                 else { return false }
             }
             guard
-                !manifest.files.values.contains(where: {
-                    $0.nativePackage?.sessionIdentifier == candidate.identifier
+                !manifest.allocationEntries.contains(where: { entry in
+                    entry.value.nativePackage?.sessionIdentifier == candidate.identifier
                 }),
                 !Task<Never, Never>.isCancelled,
                 pinnedDirectory(parent: parent, scope: scope, expected: info)
@@ -521,6 +542,9 @@ nonisolated enum FoundationScopedAccountRemoval {
                     $0.file.nativePackage?.sessionIdentifier == identifier
                 }) ?? false)
             else { return nil }
+            if let removed = manifest.removedOriginals?[identifier] {
+                guard removed.matches(receipt) else { return nil }
+            }
             if let retirementOperation {
                 guard receipt.hasProvenRetirement, let proof = receipt.coldSignOutProof,
                     proof.operation == retirementOperation,
@@ -540,12 +564,20 @@ nonisolated enum FoundationScopedAccountRemoval {
                     guard
                         proof.packageDigest == Data(SHA256.hash(data: try encoder.encode(package)))
                     else { return nil }
-                    if let file = manifest.files[track] {
+                    if proof.removedOriginal == true
+                        && manifest.removedOriginals?[identifier] == nil
+                    {
+                        guard proof.manifestRemovalAuthorized,
+                            !manifest.allocationEntries.contains(where: {
+                                $0.value.nativePackage?.sessionIdentifier == identifier
+                            })
+                        else { return nil }
+                    } else if let file = manifest.allocationFile(track, session: identifier) {
                         guard let persisted = file.nativePackage, samePackage(package, persisted)
                         else { return nil }
                     }
                     guard
-                        !manifest.files.contains(where: {
+                        !manifest.allocationEntries.contains(where: {
                             $0.value.nativePackage?.sessionIdentifier == identifier
                                 && $0.key != track
                         })
@@ -556,8 +588,8 @@ nonisolated enum FoundationScopedAccountRemoval {
                         receipt.nativeURL == nil, receipt.package == nil,
                         receipt.namespaceBookmark == nil, receipt.completionAttempted != true,
                         proof.packageDigest.isEmpty,
-                        !manifest.files.values.contains(where: {
-                            $0.nativePackage?.sessionIdentifier == identifier
+                        !manifest.allocationEntries.contains(where: { entry in
+                            entry.value.nativePackage?.sessionIdentifier == identifier
                         })
                     else { return nil }
                 }
@@ -566,13 +598,14 @@ nonisolated enum FoundationScopedAccountRemoval {
                     receipt.taskIdentifier > 0, receipt.completionAttempted == true,
                     receipt.retired != true, receipt.coldSignOutProof == nil,
                     let track = receipt.trackID, let package = receipt.package,
-                    let persisted = manifest.files[track]?.nativePackage,
+                    let persisted = manifest.allocationFile(track, session: identifier)?
+                        .nativePackage,
                     package.sessionIdentifier == identifier, receipt.nativeURL == package.nativeURL,
                     let namespace = package.namespaceBookmark,
                     receipt.namespaceBookmark == namespace,
                     samePackage(package, persisted),
-                    manifest.files.values.filter({
-                        $0.nativePackage?.sessionIdentifier == identifier
+                    manifest.allocationEntries.filter({
+                        $0.value.nativePackage?.sessionIdentifier == identifier
                     }).count == 1
                 else { return nil }
                 if let expected {
@@ -632,8 +665,8 @@ nonisolated enum FoundationScopedAccountRemoval {
             if let first {
                 let manifest = try FoundationDownloadStorage.decodeManifest(first.data)
                 guard manifest.nativePendingSessions?.contains(identifier) != true,
-                    !manifest.files.values.contains(where: {
-                        $0.nativePackage?.sessionIdentifier == identifier
+                    !manifest.allocationEntries.contains(where: { entry in
+                        entry.value.nativePackage?.sessionIdentifier == identifier
                     }),
                     !(manifest.artwork?.values.contains(where: {
                         $0.file.nativePackage?.sessionIdentifier == identifier
@@ -654,13 +687,360 @@ nonisolated enum FoundationScopedAccountRemoval {
         } catch { return false }
     }
 
+    // A committed marker authorizes removal of one retired receipt only.
+    // It is outside the manifest so a late drain never rewrites a new owner.
+    static let drainPrefix = "original-drain-"
+    static let consumePrefix = "original-unlink-"
+
+    struct DrainPin: Sendable, Equatable {
+        fileprivate let digest: Data
+    }
+
+    private static func identity(_ info: stat) -> String {
+        "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+    }
+
+    private static func regular(_ fd: Int32, _ name: String) throws -> stat {
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+            info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1,
+            info.st_uid == geteuid()
+        else { throw FoundationDownloadError.cleanup }
+        return info
+    }
+
+    // The full content digest includes account scope, session, track, task,
+    // native URL and both bookmarks. Reject copies, rebindings and rewrites.
+    private static func pin(_ fd: Int32, _ name: String, _ file: BoundedFile) throws -> DrainPin {
+        var directory = stat()
+        let info = try regular(fd, name)
+        guard fstat(fd, &directory) == 0, directory.st_uid == geteuid(),
+            info.st_dev == file.device, info.st_ino == file.inode,
+            info.st_size == file.data.count
+        else { throw FoundationDownloadError.cleanup }
+        let revision = "\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+        var hash = SHA256()
+        hash.update(
+            data: Data(
+                "original-v1:\(identity(directory)):\(name):\(identity(info)):\(revision):".utf8))
+        hash.update(data: file.data)
+        return DrainPin(digest: Data(hash.finalize()))
+    }
+
+    static func snapshotRetired(_ store: FoundationNativeAllocationStore) throws
+        -> (FoundationNativeAllocationStore.Receipt, DrainPin)
+    {
+        guard case .directory(let fd) = openRoot(store.directory) else {
+            throw FoundationDownloadError.cleanup
+        }
+        defer { close(fd) }
+        let name = store.receiptURL.lastPathComponent
+        guard
+            let file = try readBoundedFile(
+                fd, name: name, maximum: 1_048_576, completingRetirement: true),
+            let receipt = try? JSONDecoder().decode(
+                FoundationNativeAllocationStore.Receipt.self, from: file.data),
+            receipt.scope == store.scope, receipt.sessionIdentifier == store.sessionIdentifier,
+            receipt.hasProvenRetirement
+        else { throw FoundationDownloadError.cleanup }
+        return (receipt, try pin(fd, name, file))
+    }
+
+    private static func markerData(_ pin: DrainPin, _ file: stat) -> Data {
+        var hash = SHA256()
+        hash.update(data: Data("drained-v1:\(identity(file)):".utf8))
+        hash.update(data: pin.digest)
+        return Data(hash.finalize())
+    }
+
+    private static func verifyMarker(_ fd: Int32, _ marker: String, _ expected: DrainPin) throws {
+        let info = try regular(fd, marker)
+        guard
+            let file = try readBoundedFile(
+                fd, name: marker, maximum: 32, completingRetirement: true),
+            file.device == info.st_dev, file.inode == info.st_ino, info.st_mode & 0o077 == 0,
+            file.data == markerData(expected, info)
+        else { throw FoundationDownloadError.cleanup }
+    }
+
+    // A late invalidation can leave the old pending entry intact. Never
+    // reconnect an already retired Original or infer finality from its flag.
+    @concurrent static func drainedOriginals(
+        _ pending: Set<String>, directory: URL
+    ) async throws -> Set<String> {
+        var result: Set<String> = []
+        for id in pending {
+            try Task.checkCancellation()
+            let store = FoundationNativeAllocationStore(directory: directory, sessionIdentifier: id)
+            let name = store.receiptURL.lastPathComponent
+            let marker = directory.appendingPathComponent(drainPrefix + name)
+            let consumed = directory.appendingPathComponent(consumePrefix + name)
+            if (try? store.load().unpublishedOriginal) == true
+                || FileManager.default.fileExists(atPath: marker.path)
+                || FileManager.default.fileExists(atPath: consumed.path)
+            {
+                guard store.validSession, drainStillBound(store, expected: nil) else {
+                    throw FoundationDownloadError.cleanup
+                }
+                result.insert(id)
+            }
+        }
+        return result
+    }
+
+    static func hasDrainMarker(_ store: FoundationNativeAllocationStore) -> Bool {
+        for prefix in [drainPrefix, consumePrefix] {
+            var info = stat()
+            let path = store.directory.appendingPathComponent(
+                prefix + store.receiptURL.lastPathComponent)
+            if lstat(path.path, &info) == 0 || errno != ENOENT { return true }
+        }
+        return false
+    }
+
+    @concurrent static func boundDrain(
+        _ store: FoundationNativeAllocationStore, synchronize: Bool = false
+    ) async -> DrainPin? {
+        guard !Task.isCancelled,
+            let (receipt, expected) = try? snapshotRetired(store),
+            receipt.unpublishedOriginal == true,
+            !synchronize
+                || FoundationDownloadStorage.synchronizeManifest(directory: store.directory),
+            drainStillBound(store, expected: expected)
+        else { return nil }
+        return expected
+    }
+
+    static func drainStillBound(
+        _ store: FoundationNativeAllocationStore, expected: DrainPin?
+    ) -> Bool {
+        guard case .directory(let fd) = openRoot(store.directory) else { return false }
+        defer { close(fd) }
+        let name = store.receiptURL.lastPathComponent
+        let marker = drainPrefix + name
+        do {
+            var status = stat()
+            guard fstatat(fd, consumePrefix + name, &status, AT_SYMLINK_NOFOLLOW) != 0,
+                errno == ENOENT,
+                let file = try readBoundedFile(fd, name: name, maximum: 1_048_576),
+                let receipt = try? JSONDecoder().decode(
+                    FoundationNativeAllocationStore.Receipt.self, from: file.data),
+                receipt.sessionIdentifier == store.sessionIdentifier, receipt.scope == store.scope,
+                receipt.unpublishedOriginal == true, receipt.hasProvenRetirement
+            else { return false }
+            let current = try pin(fd, name, file)
+            if let expected, expected != current { return false }
+            try checkDrainProtection(fd, directory: store.directory, marker: marker)
+            try verifyMarker(fd, marker, current)
+            return true
+        } catch { return false }
+    }
+
+    static func publishDrain(
+        directory: URL, proof: FoundationNativeDownloadTransport.RetiredOriginal
+    ) throws {
+        let store = FoundationNativeAllocationStore(
+            directory: directory, sessionIdentifier: proof.package.sessionIdentifier,
+            trackID: proof.trackID)
+        guard case .directory(let fd) = openRoot(directory) else {
+            throw FoundationDownloadError.cleanup
+        }
+        defer { close(fd) }
+        let name = store.receiptURL.lastPathComponent
+        let marker = drainPrefix + name
+        var status = stat()
+        guard store.validSession,
+            let file = try readBoundedFile(
+                fd, name: name, maximum: 1_048_576, completingRetirement: true),
+            try pin(fd, name, file) == proof.pin,
+            fstatat(fd, consumePrefix + name, &status, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT
+        else { throw FoundationDownloadError.cleanup }
+        if fstatat(fd, marker, &status, AT_SYMLINK_NOFOLLOW) == 0 {
+            try checkDrainProtection(fd, directory: directory, marker: marker)
+            try verifyMarker(fd, marker, proof.pin)
+            guard fsync(fd) == 0 else { throw FoundationDownloadError.cleanup }
+            return
+        }
+        guard errno == ENOENT else { throw FoundationDownloadError.cleanup }
+        let stage = "stage-drain-" + UUID().uuidString
+        let out = openat(fd, stage, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard out >= 0 else { throw FoundationDownloadError.cleanup }
+        defer { close(out) }
+        var published = false
+        defer { if !published { unlinkat(fd, stage, 0) } }
+        guard fstat(out, &status) == 0 else { throw FoundationDownloadError.cleanup }
+        try checkDrainProtection(fd, directory: directory, marker: stage, fresh: out)
+        let bytes = markerData(proof.pin, status)
+        let written = bytes.withUnsafeBytes { Darwin.write(out, $0.baseAddress!, $0.count) }
+        guard written == bytes.count, fsync(out) == 0 else { throw FoundationDownloadError.cleanup }
+        try verifyMarker(fd, stage, proof.pin)
+        guard renameatx_np(fd, stage, fd, marker, UInt32(RENAME_EXCL)) == 0 else {
+            throw FoundationDownloadError.cleanup
+        }
+        published = true
+        guard fsync(fd) == 0 else { throw FoundationDownloadError.cleanup }
+        try verifyMarker(fd, marker, proof.pin)
+    }
+
+    static func markerPrefix(_ name: String) -> String? {
+        if name.hasPrefix(drainPrefix) { return drainPrefix }
+        if name.hasPrefix(consumePrefix) { return consumePrefix }
+        return nil
+    }
+
+    private static func validReceiptName(_ name: String) -> Bool {
+        guard name.hasPrefix("native-receipt-"), name.hasSuffix(".json") else { return false }
+        let key = name.dropFirst("native-receipt-".count).dropLast(5)
+        return key.utf8.count == 64
+            && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    #if os(iOS)
+        private static func drainLevel(_ url: URL, matching info: stat) throws -> String {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard (attributes[.systemFileNumber] as? NSNumber)?.uint64Value == info.st_ino,
+                let raw = (attributes[.protectionKey] as? FileProtectionType)?.rawValue
+                    ?? attributes[.protectionKey] as? String
+            else { throw FoundationDownloadError.nativeProtection }
+            return raw
+        }
+
+        private static func acceptsDrainLevel(_ raw: String) -> Bool {
+            raw == FileProtectionType.completeUntilFirstUserAuthentication.rawValue
+                || raw == FileProtectionType.complete.rawValue
+        }
+    #endif
+
+    // Existing markers are read only. Only an exclusively created empty file
+    // with explicit no protection may inherit the verified account class.
+    private static func checkDrainProtection(
+        _ fd: Int32, directory: URL, marker: String, fresh: Int32? = nil
+    ) throws {
+        var anchor = stat()
+        guard fstat(fd, &anchor) == 0, case .directory(let check) = openRoot(directory)
+        else { throw FoundationDownloadError.cleanup }
+        defer { close(check) }
+        var current = stat()
+        guard fstat(check, &current) == 0, identity(anchor) == identity(current),
+            try URL(fileURLWithPath: directory.path, isDirectory: true)
+                .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        else { throw FoundationDownloadError.nativeProtection }
+        #if os(iOS)
+            let before = try regular(fd, marker)
+            let url = directory.appendingPathComponent(marker)
+            var level = try drainLevel(url, matching: before)
+            if let fresh {
+                var owned = stat()
+                guard fstat(fresh, &owned) == 0, identity(owned) == identity(before),
+                    owned.st_size == 0, owned.st_nlink == 1, owned.st_uid == geteuid(),
+                    owned.st_mode & 0o077 == 0
+                else { throw FoundationDownloadError.nativeProtection }
+                if level == FileProtectionType.none.rawValue {
+                    // Copy the verified class by descriptor, never by path.
+                    let target = fcntl(fd, F_GETPROTECTIONCLASS)
+                    guard target > 0,
+                        acceptsDrainLevel(try drainLevel(directory, matching: anchor)),
+                        fcntl(fd, F_GETPROTECTIONCLASS) == target,
+                        identity(before) == identity(try regular(fd, marker)),
+                        fcntl(fresh, F_SETPROTECTIONCLASS, target) == 0,
+                        fcntl(fresh, F_GETPROTECTIONCLASS) == target
+                    else { throw FoundationDownloadError.nativeProtection }
+                    level = try drainLevel(url, matching: before)
+                }
+            }
+            guard acceptsDrainLevel(level), identity(before) == identity(try regular(fd, marker))
+            else { throw FoundationDownloadError.nativeProtection }
+        #endif
+    }
+
+    private static func matchDrains(
+        _ fd: Int32, directory: URL, receipts: inout [ValidatedNoFactoryReceipt],
+        markers: [String: String],
+        authority: [String: AuthorizedAllocated],
+        retry: (track: String, pins: [String: DrainPin])? = nil
+    ) throws {
+        var remaining = markers
+        for i in receipts.indices {
+            let entry = receipts[i]
+            let live = authority[entry.identifier]?.retiredOriginal
+            guard let marker = remaining.removeValue(forKey: entry.name) else {
+                // Retry only reads inventory. A different, already retired package
+                // can await its own drain without being reused or removed. Never
+                // infer finality from an unpinned receipt or a previous launch.
+                if let retry, let proof = retry.pins[entry.identifier],
+                    entry.needsDrain, entry.drainEligible, !entry.allocated,
+                    let track = entry.trackID, !track.isEmpty, track != retry.track,
+                    authority[entry.identifier] == nil,
+                    let file = try readBoundedFile(fd, name: entry.name, maximum: 1_048_576),
+                    file.device == entry.device, file.inode == entry.inode,
+                    Data(SHA256.hash(data: file.data)) == entry.digest,
+                    try pin(fd, entry.name, file) == proof
+                {
+                    receipts[i].unrelatedPin = proof
+                    continue
+                }
+                guard !entry.needsDrain, live == nil else { throw FoundationDownloadError.cleanup }
+                continue
+            }
+            // Exclude the session from both cold native candidates and manifest
+            // allocation authority. Later downloads for the track stand alone.
+            guard entry.drainEligible, authority[entry.identifier] == nil || live != nil,
+                let file = try readBoundedFile(fd, name: entry.name, maximum: 1_048_576),
+                file.device == entry.device, file.inode == entry.inode,
+                Data(SHA256.hash(data: file.data)) == entry.digest
+            else { throw FoundationDownloadError.cleanup }
+            let expected = try pin(fd, entry.name, file)
+            if let live, live.pin != expected { throw FoundationDownloadError.cleanup }
+            try checkDrainProtection(fd, directory: directory, marker: marker)
+            try verifyMarker(fd, marker, expected)
+            receipts[i].allocated = false
+            receipts[i].drain = expected
+        }
+        // A crash after unlink can leave only an inert consuming marker.
+        // No normal committed marker may excuse a missing receipt.
+        for (receipt, marker) in remaining {
+            var info = stat()
+            guard marker == consumePrefix + receipt,
+                fstatat(fd, receipt, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT
+            else { throw FoundationDownloadError.cleanup }
+        }
+    }
+
+    private static func beginDrainRemoval(
+        _ fd: Int32, _ entry: ValidatedNoFactoryReceipt, file: BoundedFile, expected: DrainPin
+    ) throws {
+        guard try pin(fd, entry.name, file) == expected else {
+            throw FoundationDownloadError.cleanup
+        }
+        let committed = drainPrefix + entry.name
+        let consuming = consumePrefix + entry.name
+        var info = stat()
+        if fstatat(fd, committed, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            try verifyMarker(fd, committed, expected)
+            guard renameatx_np(fd, committed, fd, consuming, UInt32(RENAME_EXCL)) == 0
+            else { throw FoundationDownloadError.cleanup }
+        } else if errno != ENOENT {
+            throw FoundationDownloadError.cleanup
+        }
+        try verifyMarker(fd, consuming, expected)
+        guard fsync(fd) == 0, try pin(fd, entry.name, file) == expected else {
+            throw FoundationDownloadError.cleanup
+        }
+    }
+
     private struct ValidatedNoFactoryReceipt {
         let identifier: String
         let name: String
         let retired: Bool
-        let allocated: Bool
+        var allocated: Bool
+        let consumedOriginal: Bool
+        let drainEligible: Bool
+        let needsDrain: Bool
+        var drain: DrainPin? = nil
+        var unrelatedPin: DrainPin? = nil
         let terminal: Bool
         let terminalFinalityProved: Bool
+        let inertReservation: Bool
         let taskIdentifier: Int
         let trackID: String?
         let package: FoundationNativeDownloadPackage?
@@ -768,10 +1148,14 @@ nonisolated enum FoundationScopedAccountRemoval {
             else { return result(false) }
             let pending = manifest?.nativePendingSessions ?? []
             let receipts = try readNoFactoryReceipts(
-                target, directory: directory,
+                target, directory: directory, removed: manifest?.removedOriginals,
                 authorizedAllocatedSessions: authorizedAllocatedSessions,
                 authorizedTerminalSessions: authorizedTerminalSessions)
-            let allocated = receipts.filter(\.allocated)
+            // An unpublished retired receipt is checked independently below.
+            // Never include it in active-file authority or track-key removal.
+            let allocated = receipts.filter {
+                $0.allocated && authorizedAllocatedSessions[$0.identifier]?.retiredOriginal == nil
+            }
             guard
                 allocated.allSatisfy({ receipt in
                     guard let track = receipt.trackID, let package = receipt.package,
@@ -790,7 +1174,16 @@ nonisolated enum FoundationScopedAccountRemoval {
                             current.coldSignOutProof == proof
                         else { return false }
                     }
-                    guard let saved = manifest?.files[track]?.nativePackage else {
+                    if receipt.consumedOriginal {
+                        return
+                            !(manifest?.allocationEntries.contains(where: {
+                                $0.value.nativePackage?.sessionIdentifier == receipt.identifier
+                            }) ?? false)
+                    }
+                    guard
+                        let saved = manifest?.allocationFile(track, session: receipt.identifier)?
+                            .nativePackage
+                    else {
                         return receipt.retired
                     }
                     return saved.sessionIdentifier == receipt.identifier
@@ -798,7 +1191,7 @@ nonisolated enum FoundationScopedAccountRemoval {
                         && saved.bookmark == package.bookmark
                         && saved.namespaceBookmark == package.namespaceBookmark
                 }),
-                manifest?.files.allSatisfy({ track, file in
+                manifest?.allocationEntries.allSatisfy({ track, file in
                     guard let package = file.nativePackage else { return true }
                     return allocated.contains {
                         $0.identifier == package.sessionIdentifier && $0.trackID == track
@@ -835,7 +1228,7 @@ nonisolated enum FoundationScopedAccountRemoval {
                 if checkpoint == .afterFirstTombstone { return result(false) }
             }
             let tombstones = try readNoFactoryReceipts(
-                target, directory: directory,
+                target, directory: directory, removed: manifest?.removedOriginals,
                 authorizedAllocatedSessions: authorizedAllocatedSessions,
                 authorizedTerminalSessions: authorizedTerminalSessions)
             guard Set(tombstones.map(\.identifier)) == ids,
@@ -850,7 +1243,9 @@ nonisolated enum FoundationScopedAccountRemoval {
                 current.nativePendingSessions?.subtract(pending)
                 for receipt in allocated {
                     guard let track = receipt.trackID else { return result(false) }
-                    current.files.removeValue(forKey: track)
+                    if !receipt.consumedOriginal {
+                        current.consumeAllocation(track, session: receipt.identifier)
+                    }
                 }
                 try FoundationDownloadStorage.save(current, directory: directory)
                 guard pinnedDirectory(parent: parent, scope: scope, expected: targetInfo) else {
@@ -887,11 +1282,128 @@ nonisolated enum FoundationScopedAccountRemoval {
         } catch { return result(false) }
     }
 
+    /// Read only. Retry cannot retire a task, consume a marker or claim a receipt.
+    /// An unknown or mismatched allocation blocks authorization, even on cold launch.
+    @concurrent static func retryInventoryIsClear(
+        directory: URL, expected: FoundationDownloadManifest, ownerID: String, trackID: String,
+        retiredPins: [String: DrainPin] = [:], finalizedTerminals: Set<String> = [],
+        reacquiringWithdrawal: Bool = false,
+        resolve:
+            @Sendable (FoundationNativeDownloadPackage, String) ->
+            FoundationNativeDownloadPackage.Resolution = { $0.resolution(scope: $1) }
+    ) async -> Bool {
+        let scope = directory.lastPathComponent
+        guard scope.utf8.count == 64, !Task.isCancelled,
+            case .directory(let parent) = openRoot(directory.deletingLastPathComponent())
+        else { return false }
+        defer { close(parent) }
+        let fd = openat(parent, scope, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return false }
+        do {
+            guard
+                let raw = try readBoundedFile(fd, name: "manifest.json", maximum: 16 * 1024 * 1024),
+                let prior = expected.owners.first(where: { $0.id == ownerID })
+            else { return false }
+            let saved = try FoundationDownloadStorage.decodeManifest(raw.data)
+            let matching = saved.owners.filter { $0.id == ownerID }
+            guard matching.count == 1, let retry = matching.first,
+                retry.paused == prior.paused, retry.paused != reacquiringWithdrawal,
+                retry.item == prior.item, retry.item.kind == "track", retry.item.id == trackID,
+                retry.tracks == prior.tracks, retry.expanded == prior.expanded,
+                retry.reacquiresExcludedTracks != true, retry.systemManaged == true,
+                (retry.requestedQuality ?? .original) == .original,
+                saved.files == expected.files, saved.files[trackID] == nil,
+                saved.excludedTrackIDs == expected.excludedTrackIDs,
+                (saved.excludedTrackIDs?.contains(trackID) == true) == reacquiringWithdrawal,
+                saved.removedOriginals == expected.removedOriginals,
+                saved.nativePendingSessions?.isEmpty != false,
+                saved.artwork?.values.allSatisfy({ $0.file.nativePackage == nil }) ?? true
+            else { return false }
+            if reacquiringWithdrawal {
+                guard retry.expanded, retry.tracks.count == 1, retry.tracks.first?.id == trackID,
+                    retry.tracks.first?.kind == "track",
+                    saved.removedOriginals?.values.contains(where: { $0.track == trackID }) == true,
+                    !saved.owners.contains(where: { other in
+                        other.id != ownerID && other.tracks.contains(where: { $0.id == trackID })
+                    })
+                else { return false }
+            }
+            var allocated: [String: AuthorizedAllocated] = [:]
+            for (id, file) in saved.allocationEntries {
+                if id == trackID {
+                    // The previous session stays bound for eventual account
+                    // cleanup. It can never stand in for the new download.
+                    guard reacquiringWithdrawal, let package = file.nativePackage,
+                        saved.removedOriginals?[package.sessionIdentifier]?.file == file
+                    else { return false }
+                    try file.requireOriginalBinding(trackID: trackID, directory: directory)
+                    guard case .provenMissing = resolve(package, scope) else { return false }
+                }
+                if let package = file.nativePackage {
+                    guard allocated[package.sessionIdentifier] == nil else { return false }
+                    allocated[package.sessionIdentifier] = .init(trackID: id, package: package)
+                }
+            }
+            let receipts = try readNoFactoryReceipts(
+                fd, directory: directory, removed: saved.removedOriginals,
+                authorizedAllocatedSessions: allocated,
+                authorizedTerminalSessions: finalizedTerminals,
+                retry: (trackID, retiredPins))
+            var pendingPins = retiredPins
+            for receipt in receipts {
+                if receipt.retired {
+                    // No deletion, adoption, or inference from absence. Require
+                    // an exact drain marker, a proven pre-factory tombstone, or
+                    // a live terminal callback plus completed session drain.
+                    let id = receipt.identifier
+                    guard allocated[id] == nil, !receipt.allocated,
+                        !receipt.consumedOriginal, let track = receipt.trackID, !track.isEmpty
+                    else { return false }
+                    if let held = receipt.unrelatedPin {
+                        guard track != trackID, receipt.drainEligible, receipt.needsDrain,
+                            receipt.drain == nil, pendingPins.removeValue(forKey: id) == held
+                        else { return false }
+                    } else if let drain = receipt.drain {
+                        let store = FoundationNativeAllocationStore(
+                            directory: directory, sessionIdentifier: id, trackID: track)
+                        guard receipt.drainEligible, receipt.needsDrain,
+                            drainStillBound(store, expected: drain)
+                        else { return false }
+                        if let live = pendingPins.removeValue(forKey: id), live != drain {
+                            return false
+                        }
+                    } else {
+                        guard !receipt.needsDrain, receipt.package == nil,
+                            receipt.inertReservation
+                                || (receipt.terminal && finalizedTerminals.contains(id))
+                        else { return false }
+                    }
+                    continue
+                }
+                guard receipt.allocated, !receipt.retired, !receipt.needsDrain,
+                    let known = allocated.removeValue(forKey: receipt.identifier),
+                    known.trackID == receipt.trackID, known.package == receipt.package
+                else { return false }
+            }
+            guard allocated.isEmpty, pendingPins.isEmpty, !Task.isCancelled,
+                let current = try readBoundedFile(
+                    fd, name: "manifest.json", maximum: 16 * 1024 * 1024),
+                raw.device == current.device, raw.inode == current.inode, raw.data == current.data
+            else { return false }
+            return pinnedDirectory(parent: parent, scope: scope, expected: info)
+        } catch { return false }
+    }
+
     private static func readNoFactoryReceipts(
         _ directoryFD: Int32, directory: URL,
+        removed: [String: FoundationDownloadManifest.RemovedOriginal]?,
         authorizedAllocatedSessions: [String: AuthorizedAllocated] = [:],
         authorizedTerminalSessions: Set<String> = [], coldOperation: UUID? = nil,
-        discoverTerminals: Bool = false
+        discoverTerminals: Bool = false,
+        retry: (track: String, pins: [String: DrainPin])? = nil
     ) throws -> [ValidatedNoFactoryReceipt] {
         let duplicate = openat(directoryFD, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard duplicate >= 0, let stream = fdopendir(duplicate) else {
@@ -900,12 +1412,21 @@ nonisolated enum FoundationScopedAccountRemoval {
         }
         defer { closedir(stream) }
         var result: [ValidatedNoFactoryReceipt] = []
+        var markers: [String: String] = [:]
         var count = 0
+        guard (removed?.count ?? 0) <= 10_000 else { throw FoundationDownloadError.cleanup }
+        var remaining = removed ?? [:]
         var receiptBytes = 0
         while true {
             errno = 0
             guard let entry = readdir(stream) else {
                 guard errno == 0 else { throw CocoaError(.fileReadUnknown) }
+                guard remaining.isEmpty else { throw FoundationDownloadError.cleanup }
+                if !markers.isEmpty || result.contains(where: { $0.needsDrain }) {
+                    try matchDrains(
+                        directoryFD, directory: directory, receipts: &result, markers: markers,
+                        authority: authorizedAllocatedSessions, retry: retry)
+                }
                 return result
             }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
@@ -917,6 +1438,13 @@ nonisolated enum FoundationScopedAccountRemoval {
             count += 1
             guard count <= 200_000, !Task<Never, Never>.isCancelled else {
                 throw CocoaError(.fileReadUnknown)
+            }
+            if let prefix = markerPrefix(name) {
+                let receiptName = String(name.dropFirst(prefix.count))
+                guard markers.count < 10_000, validReceiptName(receiptName),
+                    markers.updateValue(name, forKey: receiptName) == nil
+                else { throw FoundationDownloadError.cleanup }
+                continue
             }
             guard name.hasPrefix("native-receipt-") else { continue }
             guard let file = try readBoundedFile(directoryFD, name: name, maximum: 1_048_576),
@@ -932,6 +1460,11 @@ nonisolated enum FoundationScopedAccountRemoval {
             guard store.validSession, store.receiptURL.lastPathComponent == name,
                 receipt.scope == directory.lastPathComponent
             else { throw CocoaError(.fileReadCorruptFile) }
+            if let saved = remaining.removeValue(forKey: receipt.sessionIdentifier) {
+                guard saved.matches(receipt),
+                    authorizedAllocatedSessions[receipt.sessionIdentifier] != nil
+                else { throw FoundationDownloadError.cleanup }
+            }
             let noFactory =
                 receipt.phase == .reserved && receipt.creationVersion == 1
                 && receipt.taskIdentifier == 0 && receipt.nativeURL == nil && receipt.package == nil
@@ -946,6 +1479,16 @@ nonisolated enum FoundationScopedAccountRemoval {
                         expectedPackage: package, requireManifestAuthorization: true)) == true
             } else {
                 coldAuthorized = false
+            }
+            var consumedOriginal = false
+            if let proof = receipt.coldSignOutProof, proof.removedOriginal == true {
+                guard receipt.hasProvenRetirement, let track = receipt.trackID,
+                    let package = receipt.package,
+                    try store.coldFinalityMatches(
+                        operation: coldOperation ?? proof.operation, expectedTrackID: track,
+                        expectedPackage: package, requireManifestAuthorization: true)
+                else { throw FoundationDownloadError.cleanup }
+                consumedOriginal = removed?[receipt.sessionIdentifier] == nil
             }
             let allocated =
                 (authorizedAllocatedSessions[receipt.sessionIdentifier] != nil || coldAuthorized)
@@ -969,14 +1512,32 @@ nonisolated enum FoundationScopedAccountRemoval {
             } else {
                 terminalFinalityProved = false
             }
-            guard noFactory || allocated || terminalAuthorized else {
+            if let proof = authorizedAllocatedSessions[receipt.sessionIdentifier]?.retiredOriginal {
+                guard allocated, proof.matches(receipt) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            }
+            let drainEligible =
+                receipt.unpublishedOriginal == true && receipt.phase == .allocated
+                && receipt.hasProvenRetirement
+                && receipt.coldSignOutProof == nil && receipt.completionAttempted == true
+                && receipt.package?.nativeURL == receipt.nativeURL
+                && receipt.package?.sessionIdentifier == receipt.sessionIdentifier
+                && receipt.trackID != nil
+            let needsDrain = receipt.unpublishedOriginal == true
+            guard !needsDrain || drainEligible else { throw FoundationDownloadError.cleanup }
+            guard noFactory || allocated || terminalAuthorized || needsDrain else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             result.append(
                 .init(
                     identifier: receipt.sessionIdentifier, name: name,
-                    retired: receipt.retired == true, allocated: allocated, terminal: terminal,
+                    retired: receipt.retired == true, allocated: allocated,
+                    consumedOriginal: consumedOriginal,
+                    drainEligible: drainEligible, needsDrain: needsDrain, terminal: terminal,
                     terminalFinalityProved: terminalFinalityProved,
+                    inertReservation: noFactory && receipt.hasProvenRetirement
+                        && receipt.coldSignOutProof == nil && receipt.unpublishedOriginal != true,
                     taskIdentifier: receipt.taskIdentifier,
                     trackID: receipt.trackID, package: receipt.package, device: file.device,
                     inode: file.inode,
@@ -992,7 +1553,9 @@ nonisolated enum FoundationScopedAccountRemoval {
     }
 
     /// `nil` means a genuinely absent file; all other lookup or decoding errors fail closed.
-    private static func readBoundedFile(_ directory: Int32, name: String, maximum: Int) throws
+    private static func readBoundedFile(
+        _ directory: Int32, name: String, maximum: Int, completingRetirement: Bool = false
+    ) throws
         -> BoundedFile?
     {
         let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
@@ -1010,7 +1573,7 @@ nonisolated enum FoundationScopedAccountRemoval {
             guard let base = buffer.baseAddress else { return -1 }
             var total = 0
             while total < buffer.count {
-                guard !Task<Never, Never>.isCancelled else { return -1 }
+                guard completingRetirement || !Task<Never, Never>.isCancelled else { return -1 }
                 let n = Darwin.read(fd, base.advanced(by: total), buffer.count - total)
                 if n == 0 { break }
                 if n < 0 {
@@ -1143,6 +1706,17 @@ nonisolated enum FoundationScopedAccountRemoval {
             }
             if name == "." || name == ".." { continue }
             count += 1
+            // Paired markers are consumed with their receipt, independently
+            // of directory enumeration order. Never process them as native URLs.
+            if depth == 0, let prefix = markerPrefix(name) {
+                let paired = String(name.dropFirst(prefix.count))
+                if allowedNoFactoryReceipts[paired]?.drain != nil { continue }
+                var missing = stat()
+                guard prefix == consumePrefix, validReceiptName(paired),
+                    fstatat(directory, paired, &missing, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT,
+                    (try? regular(directory, name)) != nil
+                else { return false }
+            }
             guard count <= limit, !name.hasPrefix("stage-native-"),
                 !name.lowercased().hasSuffix(".movpkg"),
                 !Task<Never, Never>.isCancelled
@@ -1159,6 +1733,11 @@ nonisolated enum FoundationScopedAccountRemoval {
                     file.device == expected.device, file.inode == expected.inode,
                     Data(SHA256.hash(data: file.data)) == expected.digest
                 else { return false }
+                if deleting, let pin = expected.drain {
+                    do {
+                        try beginDrainRemoval(directory, expected, file: file, expected: pin)
+                    } catch { return false }
+                }
             }
             switch info.st_mode & mode_t(S_IFMT) {
             case mode_t(S_IFREG):
@@ -1168,6 +1747,11 @@ nonisolated enum FoundationScopedAccountRemoval {
                         !onNoFactoryReceiptUnlinked(receipt)
                     {
                         return false
+                    }
+                    if allowedNoFactoryReceipts[name]?.drain != nil {
+                        guard fsync(directory) == 0,
+                            unlinkat(directory, consumePrefix + name, 0) == 0
+                        else { return false }
                     }
                 }
             case mode_t(S_IFDIR):
@@ -1260,7 +1844,7 @@ nonisolated struct FoundationDownloadManifest: Codable, Sendable {
         var requestedQuality: FoundationDownloadQuality? = nil
         var systemManaged: Bool? = nil
     }
-    struct File: Codable, Sendable {
+    struct File: Codable, Equatable, Sendable {
         let name: String
         let bytes: Int64
         let digest: String
@@ -1269,6 +1853,115 @@ nonisolated struct FoundationDownloadManifest: Codable, Sendable {
         var nativePackage: FoundationNativeDownloadPackage? = nil
         // Native HLS records declaration/intent, never fabricated file-reader measurements.
         var nativeRendition: FoundationNativeDownloadRendition? = nil
+        var original: Original? = nil
+
+        // Keep incomplete Original records out of the legacy native cache path,
+        // including a record stripped of both optional metadata fields.
+        var requiresOriginalCheck: Bool {
+            original != nil || nativeRendition?.requestedQuality == .original
+                || nativeRendition?.declaredAudioCodec.lowercased() == "flac"
+                || (name.hasPrefix("original-") && name.hasSuffix(".movpkg"))
+        }
+
+        struct Original: Codable, Equatable, Sendable {
+            typealias Timeline = FoundationManagedOriginalFLAC.VerifiedResources.Timeline
+
+            struct Record: Codable, Equatable, Sendable {
+                let timeline: Timeline
+                let task: Int
+                let binding: Data
+                // Older records have no delivery evidence. Never infer it.
+                let deliveryV1: Data?
+            }
+            let record: Record?
+
+            // A damaged optional proof blocks only its own package. Persist
+            // the rejection rather than decoding it as a legacy file.
+            init(from decoder: Decoder) throws {
+                record = try? Record(from: decoder)
+            }
+
+            func encode(to encoder: Encoder) throws {
+                if let record {
+                    try record.encode(to: encoder)
+                } else {
+                    var container = encoder.singleValueContainer()
+                    try container.encode(false)
+                }
+            }
+
+            // Local consistency only. This digest is not source fidelity or
+            // authorization to publish, resume a transfer or delete a package.
+            private struct Context: Encodable {
+                let timeline: Timeline
+                let name: String
+                let bytes: Int64
+                let receipt: FoundationNativeAllocationStore.Receipt
+                let deliveryV1: Data?
+            }
+
+            init(
+                timeline: Timeline, name: String, bytes: Int64,
+                receipt: FoundationNativeAllocationStore.Receipt, deliveryV1: Data? = nil
+            ) throws {
+                if let deliveryV1, deliveryV1.count != 32 {
+                    throw FoundationDownloadError.incomplete
+                }
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let context = Context(
+                    timeline: timeline, name: name, bytes: bytes, receipt: receipt,
+                    deliveryV1: deliveryV1)
+                record = Record(
+                    timeline: timeline, task: receipt.taskIdentifier,
+                    binding: Data(SHA256.hash(data: try encoder.encode(context))),
+                    deliveryV1: deliveryV1)
+            }
+        }
+
+        // Scoped to the current file and its still-active allocation. Neither
+        // a stored digest alone nor a successful cache lookup supplies this proof.
+        struct BoundDelivery {
+            let timeline: Original.Timeline
+            fileprivate init(_ timeline: Original.Timeline) { self.timeline = timeline }
+        }
+
+        func requireOriginalBinding(trackID: String, directory: URL) throws {
+            guard let record = original?.record else {
+                throw FoundationDownloadError.incomplete
+            }
+            let receipt = try originalReceipt(trackID: trackID, directory: directory)
+            let expected = try Original(
+                timeline: record.timeline, name: name, bytes: bytes, receipt: receipt,
+                deliveryV1: record.deliveryV1)
+            guard original == expected else { throw FoundationDownloadError.incomplete }
+        }
+
+        func revalidateOriginal(trackID: String, directory: URL, before: Int64, after: Int64) throws
+            -> BoundDelivery?
+        {
+            try requireOriginalBinding(trackID: trackID, directory: directory)
+            guard before > 0, after > 0 else { throw FoundationDownloadError.incomplete }
+            guard let record = original?.record, record.deliveryV1 != nil,
+                before == bytes, after == bytes
+            else { return nil }
+            return BoundDelivery(record.timeline)
+        }
+
+        func originalReceipt(trackID: String, directory: URL) throws
+            -> FoundationNativeAllocationStore.Receipt
+        {
+            guard let record = original?.record, let package = nativePackage,
+                convertedRendition == nil, digest.isEmpty, bytes > 0,
+                let rendition = nativeRendition, rendition.requestedQuality == .original,
+                rendition.declaredAudioCodec == "flac", rendition.container == "hls",
+                record.timeline.isSupported, rendition.duration == record.timeline.duration
+            else { throw FoundationDownloadError.incomplete }
+            let store = FoundationNativeAllocationStore(
+                directory: directory, sessionIdentifier: package.sessionIdentifier, trackID: trackID
+            )
+            return try store.activeOriginal(package, task: record.task)
+        }
     }
     struct Artwork: Codable, Sendable {
         let item: FoundationStoredDownloadItem
@@ -1290,6 +1983,76 @@ nonisolated struct FoundationDownloadManifest: Codable, Sendable {
     var allowsCellular = false
     var owners: [Owner] = []
     var files: [String: File] = [:]
+
+    // Removal withdraws playback immediately. Keep the exact published file separately
+    // until the original session reaches the normal sign-out finality and drain gates.
+    // A new download can reuse a track ID, never the previous session's authority.
+    struct RemovedOriginal: Codable, Equatable, Sendable {
+        let track: String
+        let file: File
+
+        func matches(_ receipt: FoundationNativeAllocationStore.Receipt) -> Bool {
+            guard let record = file.original?.record, let package = file.nativePackage,
+                receipt.trackID == track, !track.isEmpty, receipt.taskIdentifier == record.task,
+                receipt.phase == .allocated, receipt.isRetirementEligible,
+                receipt.completionAttempted == true, receipt.unpublishedOriginal != true,
+                receipt.package == package, package.sessionIdentifier == receipt.sessionIdentifier,
+                package.nativeURL == receipt.nativeURL, !package.bookmark.isEmpty,
+                package.namespaceBookmark?.isEmpty == false,
+                file.convertedRendition == nil, file.digest.isEmpty, file.bytes > 0,
+                let rendition = file.nativeRendition, rendition.requestedQuality == .original,
+                rendition.declaredAudioCodec == "flac", rendition.container == "hls",
+                record.timeline.isSupported, rendition.duration == record.timeline.duration
+            else { return false }
+            // Compare the immutable publication snapshot. The sign-out code independently
+            // proves the retirement fields, which can change after a cleanup checkpoint.
+            var active = receipt
+            active.retired = nil
+            active.coldSignOutProof = nil
+            guard
+                let expected = try? File.Original(
+                    timeline: record.timeline, name: file.name, bytes: file.bytes,
+                    receipt: active, deliveryV1: record.deliveryV1)
+            else { return false }
+            return expected == file.original
+        }
+    }
+
+    var removedOriginals: [String: RemovedOriginal]? = nil
+
+    var allocationEntries: [(key: String, value: File)] {
+        files.map { ($0.key, $0.value) }
+            + (removedOriginals?.values.map { ($0.track, $0.file) } ?? [])
+    }
+
+    func allocationFile(_ track: String, session: String) -> File? {
+        if let removed = removedOriginals?[session] {
+            guard removed.track == track, removed.file.nativePackage?.sessionIdentifier == session
+            else { return nil }
+            return removed.file
+        }
+        return files[track]
+    }
+
+    mutating func withdraw(_ track: String, file: File, directory: URL) throws {
+        if file.requiresOriginalCheck {
+            try file.requireOriginalBinding(trackID: track, directory: directory)
+            guard let session = file.nativePackage?.sessionIdentifier,
+                removedOriginals?[session] == nil, (removedOriginals?.count ?? 0) < 10_000,
+                nativePendingSessions?.contains(session) != true
+            else { throw FoundationDownloadError.cleanup }
+            if removedOriginals == nil { removedOriginals = [:] }
+            removedOriginals?[session] = .init(track: track, file: file)
+        }
+        files.removeValue(forKey: track)
+    }
+
+    mutating func consumeAllocation(_ track: String, session: String) {
+        if removedOriginals?.removeValue(forKey: session) == nil {
+            files.removeValue(forKey: track)
+        }
+        if removedOriginals?.isEmpty == true { removedOriginals = nil }
+    }
 }
 
 /// All filesystem operations stay within one opaque account directory.
@@ -1350,6 +2113,31 @@ nonisolated enum FoundationDownloadStorage {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// The caller is the detached inventory worker. No task, listener, player
+    /// or source transfer may be created when verifying an existing package.
+    static func verifyOriginal(
+        _ file: FoundationDownloadManifest.File, trackID: String, directory: URL
+    ) async throws {
+        try Task.checkCancellation()
+        guard let package = file.nativePackage, let timeline = file.original?.record?.timeline
+        else { throw FoundationDownloadError.incomplete }
+        try file.requireOriginalBinding(trackID: trackID, directory: directory)
+        guard let owned = package.resolveOwnedURL(scope: directory.lastPathComponent) else {
+            throw FoundationDownloadError.incomplete
+        }
+        let before = try verifiedNativeBytes(package, directory: directory)
+        let observation = try await FoundationNativeDownloadTransport.OfflineFLAC.inspect(owned)
+        try Task.checkCancellation()
+        guard package.resolveOwnedURL(scope: directory.lastPathComponent) == owned else {
+            throw FoundationDownloadError.incomplete
+        }
+        let after = try verifiedNativeBytes(package, directory: directory)
+        let delivery = try file.revalidateOriginal(
+            trackID: trackID, directory: directory, before: before, after: after)
+        try observation.requireMatch(timeline, delivery: delivery)
+        try Task.checkCancellation()
+    }
+
     static func verifiedFiles(
         _ files: [String: FoundationDownloadManifest.File], directory: URL
     ) async throws -> [String: FoundationDownloadManifest.File] {
@@ -1357,7 +2145,17 @@ nonisolated enum FoundationDownloadStorage {
             var verified: [String: FoundationDownloadManifest.File] = [:]
             for (id, file) in files {
                 try Task.checkCancellation()
-                if valid(file, directory: directory) { verified[id] = file }
+                if file.requiresOriginalCheck {
+                    do {
+                        try await verifyOriginal(file, trackID: id, directory: directory)
+                        verified[id] = file
+                    } catch {
+                        // Absent evidence is local to this record; never infer deletion.
+                        try Task.checkCancellation()
+                    }
+                } else if valid(file, directory: directory) {
+                    verified[id] = file
+                }
             }
             try Task.checkCancellation()
             return verified
@@ -1378,25 +2176,34 @@ nonisolated enum FoundationDownloadStorage {
         }
     }
 
+    static func verifiedNativeBytes(_ package: FoundationNativeDownloadPackage, directory: URL)
+        throws -> Int64
+    {
+        guard let url = package.resolveOwnedURL(scope: directory.lastPathComponent) else {
+            throw FoundationDownloadError.incomplete
+        }
+        // Never query native cache until bookmark/resource ownership is established.
+        let asset = AVURLAsset(
+            url: url,
+            options: [
+                AVURLAssetReferenceRestrictionsKey:
+                    NSNumber(
+                        value: AVAssetReferenceRestrictions.forbidLocalReferenceToRemote.rawValue),
+                AVURLAssetAllowsCellularAccessKey: false,
+                AVURLAssetAllowsExpensiveNetworkAccessKey: false,
+                AVURLAssetAllowsConstrainedNetworkAccessKey: false,
+            ])
+        guard asset.assetCache?.isPlayableOffline == true else {
+            throw FoundationDownloadError.incomplete
+        }
+        return try FoundationNativeDownloadTransport.protectedAllocationBytes(url)
+    }
+
     static func valid(_ file: FoundationDownloadManifest.File, directory: URL) -> Bool {
+        guard !file.requiresOriginalCheck else { return false }
         if let package = file.nativePackage {
-            guard file.bytes > 0,
-                let url = package.resolveOwnedURL(scope: directory.lastPathComponent)
-            else { return false }
-            // Never query native cache until bookmark/resource ownership is established.
-            return AVURLAsset(
-                url: url,
-                options: [
-                    AVURLAssetReferenceRestrictionsKey:
-                        NSNumber(
-                            value: AVAssetReferenceRestrictions.forbidLocalReferenceToRemote
-                                .rawValue),
-                    AVURLAssetAllowsCellularAccessKey: false,
-                    AVURLAssetAllowsExpensiveNetworkAccessKey: false,
-                    AVURLAssetAllowsConstrainedNetworkAccessKey: false,
-                ]
-            ).assetCache?.isPlayableOffline == true
-                && (try? FoundationNativeDownloadTransport.protectedAllocationBytes(url)) != nil
+            return file.bytes > 0
+                && (try? verifiedNativeBytes(package, directory: directory)) != nil
         }
         guard let url = fileURL(file, directory: directory), file.bytes > 0,
             let values = try? url.resourceValues(forKeys: [
@@ -1418,7 +2225,8 @@ nonisolated enum FoundationDownloadStorage {
             }
         }
         var persisted = manifest
-        if manifest.files.values.contains(where: { $0.nativePackage != nil })
+        if !(manifest.removedOriginals?.isEmpty ?? true)
+            || manifest.files.values.contains(where: { $0.nativePackage != nil })
             || manifest.owners.contains(where: { $0.systemManaged == true })
             || !(manifest.nativePendingSessions?.isEmpty ?? true)
         {
@@ -1482,6 +2290,11 @@ nonisolated enum FoundationDownloadStorage {
         var manifest = try JSONDecoder().decode(FoundationDownloadManifest.self, from: data)
         guard (1...3).contains(manifest.version), manifest.owners.count <= 10_000,
             (manifest.nativePendingSessions?.count ?? 0) <= 10_000,
+            (manifest.removedOriginals?.count ?? 0) <= 10_000,
+            manifest.removedOriginals?.allSatisfy({ id, saved in
+                saved.file.nativePackage?.sessionIdentifier == id
+                    && manifest.nativePendingSessions?.contains(id) != true
+            }) ?? true,
             (manifest.excludedTrackIDs?.count ?? 0) <= 100_000,
             (manifest.artwork?.count ?? 0) <= 100_000,
             Set(manifest.owners.map(\.id)).count == manifest.owners.count,
@@ -1500,7 +2313,7 @@ nonisolated enum FoundationDownloadStorage {
 }
 
 /// A completed OS-owned allocation, never a source URL or private package layout.
-nonisolated struct FoundationNativeDownloadPackage: Codable, Sendable {
+nonisolated struct FoundationNativeDownloadPackage: Codable, Equatable, Sendable {
     let nativeURL: URL
     let bookmark: Data
     let sessionIdentifier: String
@@ -1537,20 +2350,281 @@ nonisolated struct FoundationNativeDownloadPackage: Codable, Sendable {
                 .init(nativeURL: nativeURL, canonicalURL: nativeURL, completedBookmark: bookmark),
                 home: home, initial: report)
         if let url = result.resolvedURL { return .available(url) }
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                FoundationJournal.shared.record(
+                    FoundationManagedPackageMetadata.diagnosticEvent(result.report))
+            }
+        #endif
         // Bookmark failure, stale identity, denied metadata or an unreadable package
         // NEVER imply deletion. Confirm ENOENT twice under a pinned, owned namespace.
-        if missing?(self) ?? provesMissing(home: home) { return .provenMissing }
+        let provedMissing = missing?(self) ?? provesMissing(home: home)
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                FoundationJournal.shared.record(
+                    "download.native stage=absence completedSnapshot=\(!bookmark.isEmpty) "
+                        + "namespaceSnapshot=\(namespaceBookmark != nil) provedMissing=\(provedMissing)"
+                )
+            }
+        #endif
+        if provedMissing { return .provenMissing }
         return .unverifiable
     }
 
     func resolveOwnedURL(scope: String? = nil) -> URL? { resolution(scope: scope).url }
 
-    func removeOwnedPackage(scope: String? = nil) throws {
-        switch resolution(scope: scope) {
-        case .available(let url): try FileManager.default.removeItem(at: url)
+    func removeOwnedPackage(
+        scope: String? = nil, resolved: Resolution? = nil,
+        remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
+        resources: (URL) throws -> [URLResourceKey: Any] = FoundationManagedPackageMetadata
+            .resources,
+        absent: ((URL) -> Bool)? = nil
+    ) throws {
+        let absent = absent ?? Self.isAbsent
+        switch resolved ?? resolution(scope: scope) {
+        case .available(let url):
+            // Preserve the already-proved URL. A successful API return alone must not
+            // discard authority if the managed asset still exists or reappears.
+            let namespace = url.deletingLastPathComponent()
+            let before = try resources(namespace)
+            guard before[.isDirectoryKey] as? Bool == true,
+                before[.isSymbolicLinkKey] as? Bool == false
+            else { throw FoundationDownloadError.cleanup }
+            try remove(url)
+            let after = try resources(namespace)
+            let delta = FoundationManagedPackageMetadata.comparison(before, after)
+            guard after[.isDirectoryKey] as? Bool == true,
+                after[.isSymbolicLinkKey] as? Bool == false,
+                delta.file == .equal, delta.volume == .equal,
+                Self.confirmsAbsence(url, resources: resources, absent: absent)
+            else { throw FoundationDownloadError.cleanup }
+            let repeated = try resources(namespace)
+            let stable = FoundationManagedPackageMetadata.comparison(after, repeated)
+            guard repeated[.isDirectoryKey] as? Bool == true,
+                repeated[.isSymbolicLinkKey] as? Bool == false,
+                stable.file == .equal, stable.volume == .equal, stable.generation == .equal
+            else { throw FoundationDownloadError.cleanup }
         case .provenMissing: return
         case .unverifiable: throw FoundationDownloadError.cleanup
         }
+    }
+
+    private static func isAbsent(_ url: URL) -> Bool {
+        var status = stat()
+        let result = url.path.withCString { lstat($0, &status) }
+        let code = result == -1 ? errno : 0
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                if result == 0 {
+                    FoundationJournal.shared.record(
+                        "download.native stage=absenceLookup lookup=present")
+                } else {
+                    FoundationJournal.shared.record(
+                        "download.native stage=absenceLookup lookup=error domain=posix code=\(code)"
+                    )
+                }
+            }
+        #endif
+        return result == -1 && code == ENOENT
+    }
+
+    /// Deletion-only authority from a native allocation announcement, after its
+    /// session has ended. It never creates a completed snapshot or a playable URL.
+    func removeInterruptedAllocation(
+        home: URL,
+        resources: (URL) throws -> [URLResourceKey: Any], remove: (URL) throws -> Void
+    ) throws {
+        typealias Metadata = FoundationManagedPackageMetadata
+        #if DEBUG
+            var diagnosticBoundary = "eligibility-and-original-namespace"
+            var diagnosticSucceeded = false
+            defer {
+                FoundationNativeDownloadTransport.traceRetirement(
+                    "boundary=partial-exit last=\(diagnosticBoundary) result=\(diagnosticSucceeded)"
+                )
+            }
+        #endif
+        guard bookmark.isEmpty, Metadata.plain(nativeURL), let namespaceBookmark,
+            let saved = NSURL.resourceValues(
+                forKeys: Metadata.keys + [.nameKey], fromBookmarkData: namespaceBookmark),
+            let savedName = saved[.nameKey] as? String,
+            savedName == nativeURL.deletingLastPathComponent().lastPathComponent
+        else { throw FoundationDownloadError.cleanup }
+        let leaf = nativeURL.lastPathComponent
+        guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
+            throw FoundationDownloadError.cleanup
+        }
+        #if DEBUG
+            diagnosticBoundary = "pinned-namespace-resolution"
+        #endif
+        let namespace = try Self.resolveBookmark(namespaceBookmark)
+        guard Metadata.plain(namespace), namespace.lastPathComponent == savedName else {
+            throw FoundationDownloadError.cleanup
+        }
+        // Finality permits deletion of this exact announced leaf inside its pinned
+        // namespace. The original system alias need not still address this container.
+        // This is not completed/readiness authority or a refreshed package snapshot.
+        let target = namespace.appendingPathComponent(leaf)
+        #if DEBUG
+            diagnosticBoundary = "pinned-namespace-owner"
+        #endif
+        guard Metadata.plain(target), Self.ownsNamespace(target, home: home, resources: resources)
+        else {
+            throw FoundationDownloadError.cleanup
+        }
+        func directory(_ values: [URLResourceKey: Any]) -> Bool {
+            values[.isDirectoryKey] as? Bool == true && values[.isSymbolicLinkKey] as? Bool == false
+        }
+        #if DEBUG
+            diagnosticBoundary = "parent-read"
+        #endif
+        let parent = try resources(namespace)
+        let binding = Metadata.comparison(saved, parent)
+        #if DEBUG
+            diagnosticBoundary = "saved-parent-binding"
+        #endif
+        guard directory(parent), binding.file == .equal, binding.volume == .equal else {
+            throw FoundationDownloadError.cleanup
+        }
+        // The immutable issued leaf and saved namespace identity bind this target.
+        // Fresh file/volume identity must remain stable within this deletion attempt.
+        #if DEBUG
+            diagnosticBoundary = "target-read"
+        #endif
+        let first = try resources(target)
+        #if DEBUG
+            diagnosticBoundary = "target-directory"
+        #endif
+        guard directory(first) else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "repeat-read"
+        #endif
+        let repeatParent = try resources(namespace)
+        let repeated = try resources(target)
+        let parentDelta = Metadata.comparison(parent, repeatParent)
+        let targetDelta = Metadata.comparison(first, repeated)
+        #if DEBUG
+            diagnosticBoundary = "repeat-identity-and-owner"
+        #endif
+        guard directory(repeatParent), directory(repeated),
+            parentDelta.file == .equal, parentDelta.volume == .equal,
+            parentDelta.generation == .equal,
+            targetDelta.file == .equal, targetDelta.volume == .equal,
+            targetDelta.generation == .equal,
+            Self.ownsNamespace(target, home: home, resources: resources)
+        else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "guarded-unlink"
+        #endif
+        try removeOwnedPackage(
+            resolved: .available(target),
+            remove: { target in
+                // Carry the captured identities through the helper handoff. Its own
+                // namespace read must not adopt a replacement as a fresh baseline.
+                #if DEBUG
+                    diagnosticBoundary = "handoff-read"
+                #endif
+                let finalParent = try resources(namespace)
+                let finalTarget = try resources(target)
+                let parentIdentity = Metadata.comparison(parent, finalParent)
+                let targetIdentity = Metadata.comparison(first, finalTarget)
+                #if DEBUG
+                    diagnosticBoundary = "handoff-identity"
+                #endif
+                guard directory(finalParent), directory(finalTarget),
+                    parentIdentity.file == .equal, parentIdentity.volume == .equal,
+                    parentIdentity.generation == .equal,
+                    targetIdentity.file == .equal, targetIdentity.volume == .equal,
+                    targetIdentity.generation == .equal
+                else { throw FoundationDownloadError.cleanup }
+                #if DEBUG
+                    diagnosticBoundary = "unlink"
+                #endif
+                try remove(target)
+                #if DEBUG
+                    diagnosticBoundary = "unlink-postcondition"
+                #endif
+            }, resources: resources)
+        #if DEBUG
+            diagnosticSucceeded = true
+        #endif
+    }
+
+    private static func confirmsAbsence(
+        _ url: URL, resources: (URL) throws -> [URLResourceKey: Any], absent: (URL) -> Bool
+    ) -> Bool {
+        guard absent(url) else {
+            #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                    do {
+                        // One opt-in metadata read of the already-bound target distinguishes
+                        // a remaining partial allocation from a POSIX access failure.
+                        let values = try resources(url)
+                        let directory =
+                            (values[.isDirectoryKey] as? Bool)
+                            .map { $0 ? "yes" : "no" } ?? "unavailable"
+                        let symlink =
+                            (values[.isSymbolicLinkKey] as? Bool)
+                            .map { $0 ? "yes" : "no" } ?? "unavailable"
+                        FoundationJournal.shared.record(
+                            "download.native stage=absenceLookup foundation=present "
+                                + "directory=\(directory) symlink=\(symlink)")
+                    } catch {
+                        traceAbsenceError("posix-first-foundation", error)
+                    }
+                }
+            #endif
+            return absenceOutcome("posix-first", false)
+        }
+        guard absent(url) else { return absenceOutcome("posix-second", false) }
+        do {
+            // Some issued system URL aliases are readable through Foundation even
+            // when raw POSIX lookup says ENOENT. Such an alias is not absent.
+            _ = try resources(url)
+            return absenceOutcome("foundation-present", false)
+        } catch {
+            traceAbsenceError("foundation-read", error)
+            return absenceOutcome("foundation-not-found", Self.isNotFound(error))
+        }
+    }
+
+    private static func absenceOutcome(_ boundary: String, _ result: Bool) -> Bool {
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                FoundationJournal.shared.record(
+                    "download.native stage=absenceProof boundary=\(boundary) result=\(result)")
+            }
+        #endif
+        return result
+    }
+
+    private static func traceAbsenceError(_ boundary: String, _ error: Error) {
+        #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload") {
+                let error = error as NSError
+                let domain =
+                    error.domain == NSCocoaErrorDomain
+                    ? "cocoa" : (error.domain == NSPOSIXErrorDomain ? "posix" : "other")
+                FoundationJournal.shared.record(
+                    "download.native stage=absenceProof boundary=\(boundary) "
+                        + "domain=\(domain) code=\(error.code)")
+            }
+        #endif
+    }
+
+    private static func isNotFound(_ error: Error) -> Bool {
+        let error = error as NSError
+        return (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
+            || (error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError))
+    }
+
+    private static func resolveBookmark(_ data: Data) throws -> URL {
+        var stale = false
+        return try URL(
+            resolvingBookmarkData: data,
+            options: [.withoutUI, .withoutMounting, .withoutImplicitStartAccessing],
+            relativeTo: nil, bookmarkDataIsStale: &stale)
     }
 
     static func ownsNamespace(
@@ -1597,25 +2671,56 @@ nonisolated struct FoundationNativeDownloadPackage: Codable, Sendable {
         home: URL,
         resources: (URL) throws -> [URLResourceKey: Any] = FoundationManagedPackageMetadata
             .resources,
-        absent: (URL) -> Bool = { url in
-            var status = stat()
-            return url.path.withCString { lstat($0, &status) } == -1 && errno == ENOENT
-        }
+        absent: ((URL) -> Bool)? = nil,
+        resolveBookmark: ((Data) throws -> URL)? = nil
     ) -> Bool {
         typealias Metadata = FoundationManagedPackageMetadata
+        let absent = absent ?? Self.isAbsent
+        let resolveBookmark = resolveBookmark ?? Self.resolveBookmark
         guard Metadata.plain(nativeURL), Metadata.plain(home), let namespaceBookmark,
             let saved = NSURL.resourceValues(
                 forKeys: Metadata.keys, fromBookmarkData: namespaceBookmark)
-        else { return false }
-        // The exact issued URL is retained, including /.nofollow. No prefix stripping,
-        // basename guessing, path reconstitution or native cache getter is involved.
-        let namespace = nativeURL.deletingLastPathComponent()
-        let library = namespace.deletingLastPathComponent()
-        let owner = library.deletingLastPathComponent()
-        guard Metadata.validNamespace(namespace.lastPathComponent),
-            library.lastPathComponent == "Library"
-        else { return false }
+        else { return Self.absenceOutcome("snapshot-binding", false) }
+        var boundary = "namespace-resolution"
         do {
+            let target: URL
+            if bookmark.isEmpty {
+                // An interrupted allocation has no completed package snapshot. The
+                // pinned namespace and exact issued leaf authorize ONLY this absence
+                // probe, never payload access, a fresh package snapshot or deletion.
+                let leaf = nativeURL.lastPathComponent
+                guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
+                    return Self.absenceOutcome("issued-leaf", false)
+                }
+                target = try resolveBookmark(namespaceBookmark).appendingPathComponent(leaf)
+            } else {
+                // A raw /.nofollow alias returning ENOENT is not proof that its
+                // bookmark-resolved managed asset disappeared.
+                do {
+                    boundary = "completed-resolution"
+                    target = try resolveBookmark(bookmark)
+                } catch {
+                    // Resolving a genuinely deleted completed asset can fail with
+                    // not-found. Its archived name plus the pinned parent authorize
+                    // an absence probe only, not a reconstructed playable/deletable URL.
+                    guard Self.isNotFound(error),
+                        let values = NSURL.resourceValues(
+                            forKeys: [.nameKey], fromBookmarkData: bookmark),
+                        let leaf = values[.nameKey] as? String, !leaf.isEmpty,
+                        leaf == nativeURL.lastPathComponent, leaf != ".", leaf != ".."
+                    else { return Self.absenceOutcome("completed-fallback-binding", false) }
+                    boundary = "completed-parent-resolution"
+                    target = try resolveBookmark(namespaceBookmark).appendingPathComponent(leaf)
+                }
+            }
+            guard Metadata.plain(target) else { return Self.absenceOutcome("target-plain", false) }
+            let namespace = target.deletingLastPathComponent()
+            let library = namespace.deletingLastPathComponent()
+            let owner = library.deletingLastPathComponent()
+            guard Metadata.validNamespace(namespace.lastPathComponent),
+                library.lastPathComponent == "Library"
+            else { return Self.absenceOutcome("namespace-shape", false) }
+            boundary = "namespace-first-read"
             let first = try resources(namespace)
             func directory(_ data: [URLResourceKey: Any]) -> Bool {
                 data[.isDirectoryKey] as? Bool == true && data[.isSymbolicLinkKey] as? Bool == false
@@ -1624,24 +2729,47 @@ nonisolated struct FoundationNativeDownloadPackage: Codable, Sendable {
                 let delta = Metadata.comparison(a, b)
                 return directory(b) && delta.file == .equal && delta.volume == .equal
             }
+            boundary = "home-first-read"
             let homeFirst = try resources(home)
+            boundary = "owner-first-read"
             let ownerFirst = try resources(owner)
+            boundary = "library-first-read"
             let libraryFirst = try resources(home.appendingPathComponent("Library"))
+            boundary = "resolved-library-first-read"
             let resolvedLibraryFirst = try resources(library)
-            guard directory(first), same(saved, first), same(homeFirst, ownerFirst),
-                same(libraryFirst, resolvedLibraryFirst), absent(nativeURL), absent(nativeURL)
-            else { return false }
+            guard directory(first) else { return Self.absenceOutcome("namespace-directory", false) }
+            guard same(saved, first) else {
+                return Self.absenceOutcome("namespace-identity", false)
+            }
+            guard same(homeFirst, ownerFirst) else {
+                return Self.absenceOutcome("home-identity", false)
+            }
+            guard same(libraryFirst, resolvedLibraryFirst) else {
+                return Self.absenceOutcome("library-identity", false)
+            }
+            guard Self.confirmsAbsence(target, resources: resources, absent: absent) else {
+                return Self.absenceOutcome("target-absence", false)
+            }
+            boundary = "namespace-repeat-read"
             let last = try resources(namespace)
             let delta = Metadata.comparison(first, last)
-            guard same(first, last), delta.generation == .equal else { return false }
+            guard same(first, last), delta.generation == .equal else {
+                return Self.absenceOutcome("namespace-repeat-identity", false)
+            }
+            boundary = "owner-repeat-read"
             let repeatHome = try resources(home)
             let repeatOwner = try resources(owner)
             let repeatLibrary = try resources(home.appendingPathComponent("Library"))
             let repeatResolvedLibrary = try resources(library)
-            return same(homeFirst, repeatHome) && same(ownerFirst, repeatOwner)
+            let result =
+                same(homeFirst, repeatHome) && same(ownerFirst, repeatOwner)
                 && same(libraryFirst, repeatLibrary)
                 && same(resolvedLibraryFirst, repeatResolvedLibrary)
-        } catch { return false }
+            return Self.absenceOutcome("owner-final-identity", result)
+        } catch {
+            Self.traceAbsenceError(boundary, error)
+            return Self.absenceOutcome(boundary, false)
+        }
     }
 
 }
@@ -1707,6 +2835,19 @@ nonisolated enum FoundationManagedPackageMetadata {
         let nativeCacheQueried = false
         let receiptWritten = false
     }
+    #if DEBUG
+        /// This entry point accepts only fixed metadata flags, enums and numeric codes.
+        /// Allocation URLs, bookmarks and account/session identities cannot be encoded.
+        static func diagnosticEvent(_ report: Report) -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(report), data.count <= 8192,
+                let text = String(data: data, encoding: .utf8)
+            else { return "download.native stage=metadata encoding=failed" }
+            return "download.native stage=metadata report=" + text
+        }
+    #endif
+
     struct Allocation: Codable {
         let nativeURL: URL
         let canonicalURL: URL
@@ -1971,8 +3112,14 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
             let trackID: String
             let packageDigest: Data
             var manifestRemovalAuthorized: Bool
+            // A withdrawn Original is independent of a later download for the same song.
+            // Set only when publishing its own exact, session-keyed retirement.
+            var removedOriginal: Bool? = nil
         }
         var coldSignOutProof: ColdSignOutProof? = nil
+        // Denial only. This tombstone cannot use legacy receipt-only
+        // reconciliation, regardless of the presence of a live owner.
+        var unpublishedOriginal: Bool? = nil
 
         var isRetirementEligible: Bool {
             if nativeURL == nil {
@@ -2585,7 +3732,8 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
 
     /// The caller must first validate the exact entry in a descriptor-pinned manifest.
     fileprivate func authorizeColdManifestRemoval(
-        operation: UUID, expectedTrackID: String, expectedPackage: FoundationNativeDownloadPackage
+        operation: UUID, expectedTrackID: String, expectedPackage: FoundationNativeDownloadPackage,
+        removedOriginal: Bool
     ) throws {
         var receipt = try load()
         guard receipt.hasProvenRetirement, var proof = receipt.coldSignOutProof,
@@ -2593,7 +3741,13 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
                 proof, receipt: receipt, operation: operation,
                 expectedTrackID: expectedTrackID, expectedPackage: expectedPackage)
         else { throw FoundationDownloadError.cleanup }
-        if proof.manifestRemovalAuthorized { return }
+        if proof.manifestRemovalAuthorized {
+            guard (proof.removedOriginal == true) == removedOriginal else {
+                throw FoundationDownloadError.cleanup
+            }
+            return
+        }
+        if removedOriginal { proof.removedOriginal = true }
         proof.manifestRemovalAuthorized = true
         receipt.coldSignOutProof = proof
         try write(receipt)
@@ -2653,6 +3807,20 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
         guard try load().coldSignOutProof == proof else { throw FoundationDownloadError.cleanup }
     }
 
+    func activeOriginal(_ package: FoundationNativeDownloadPackage, task: Int) throws -> Receipt {
+        let receipt = try load()
+        guard let trackID, !trackID.isEmpty, receipt.trackID == trackID,
+            task > 0, receipt.taskIdentifier == task,
+            receipt.retired != true, receipt.phase == .allocated,
+            receipt.isRetirementEligible, receipt.completionAttempted == true,
+            receipt.coldSignOutProof == nil, receipt.unpublishedOriginal != true,
+            !package.bookmark.isEmpty, let namespace = package.namespaceBookmark,
+            !namespace.isEmpty,
+            receipt.package == package
+        else { throw FoundationDownloadError.cleanup }
+        return receipt
+    }
+
     func completedPackage(taskIdentifier: Int) throws -> FoundationNativeDownloadPackage {
         let receipt = try load()
         guard receipt.taskIdentifier == taskIdentifier, receipt.retired != true,
@@ -2665,12 +3833,22 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
 
     /// Absence of a pending receipt is not absence of an OS allocation.
     func retire(
+        unpublishedOriginal: Bool = false,
+        allowPartialAllocation: Bool = false,
+        home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
+        resources: (URL) throws -> [URLResourceKey: Any] = FoundationManagedPackageMetadata
+            .resources,
         resolve: (FoundationNativeDownloadPackage) -> FoundationNativeDownloadPackage.Resolution = {
             $0.resolution()
         },
         remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
     ) throws {
         var receipt = try load()
+        #if DEBUG
+            FoundationNativeDownloadTransport.traceRetirement(
+                "boundary=allocation-enter allowPartial=\(allowPartialAllocation) eligible=\(receipt.isRetirementEligible) completed=\(receipt.package != nil) completionAttempted=\(receipt.completionAttempted == true) retired=\(receipt.retired == true)"
+            )
+        #endif
         // Ambiguous legacy allocations are retained before any resolution or deletion.
         guard receipt.isRetirementEligible else { throw FoundationDownloadError.cleanup }
         if receipt.nativeURL == nil {
@@ -2701,14 +3879,21 @@ nonisolated struct FoundationNativeAllocationStore: Sendable {
                 nativeURL: nativeURL,
                 bookmark: Data(), sessionIdentifier: sessionIdentifier,
                 namespaceBookmark: receipt.namespaceBookmark)
-        switch resolve(package) {
-        case .available(let url): try remove(url)
-        case .provenMissing: break
-        case .unverifiable: throw FoundationDownloadError.cleanup
+        let resolved = resolve(package)
+        if case .unverifiable = resolved, allowPartialAllocation, receipt.package == nil,
+            receipt.completionAttempted != true
+        {
+            // Only callers which joined native finality and rechecked their scoped
+            // owner may opt in. Cold/unknown or failed-completion callers stay closed.
+            try package.removeInterruptedAllocation(
+                home: home, resources: resources, remove: remove)
+        } else {
+            try package.removeOwnedPackage(resolved: resolved, remove: remove, resources: resources)
         }
         // Retain a durable tombstone until the account manifest no longer needs the
         // receipt. A crash between package deletion and manifest publication is safe.
         receipt.retired = true
+        if unpublishedOriginal { receipt.unpublishedOriginal = true }
         try write(receipt)
     }
 

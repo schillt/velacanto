@@ -9,6 +9,7 @@ struct FoundationComposedSongsView<NativeIndex: View>: View {
     @EnvironmentObject private var downloads: FoundationDownloads
     @EnvironmentObject private var connectivity: FoundationConnectivity
     let query: FoundationCatalogQuery
+    let nativeSongs: FoundationBrowseModel?
     let library: any FoundationLibrary
     let player: FoundationPlayer
     let isActive: Bool
@@ -27,6 +28,7 @@ struct FoundationComposedSongsView<NativeIndex: View>: View {
     init(
         query: FoundationCatalogQuery, library: any FoundationLibrary, player: FoundationPlayer,
         isActive: Bool, initialFilter: FoundationComposedCatalogModel.Filter,
+        nativeSongs: FoundationBrowseModel? = nil,
         openLocalLibrary: @escaping () -> Void,
         isCurrent: @escaping @MainActor (FoundationComposedCatalogModel.Context) -> Bool,
         initialSearchSeed: FoundationCatalogSearchSeed? = nil,
@@ -34,6 +36,7 @@ struct FoundationComposedSongsView<NativeIndex: View>: View {
         @ViewBuilder nativeIndex: @escaping (Bool, Bool) -> NativeIndex
     ) {
         self.query = query
+        self.nativeSongs = nativeSongs
         self.library = library
         self.player = player
         self.isActive = isActive
@@ -94,7 +97,7 @@ struct FoundationComposedSongsView<NativeIndex: View>: View {
                 let next = try FoundationComposedCatalogModel(
                     ownerID: ownerID, query: query,
                     jellyfin: jellyfin, localLibrary: localLibrary,
-                    actions: actions, initialSearchSeed: seed,
+                    actions: actions, initialSearchSeed: seed, nativeSongs: nativeSongs,
                     allowsNetwork: { !connectivity.localOnly },
                     offlineJellyfinItems: {
                         switch currentQuery {
@@ -170,23 +173,40 @@ struct FoundationComposedCatalogView<NativeIndex: View>: View {
 
     private var composedIsActive: Bool { isActive && model.filter != .jellyfin }
 
+    private var sourcePicker: some View {
+        Picker(
+            "Sources",
+            selection: Binding(
+                get: { model.filter },
+                set: {
+                    model.setFilter($0, activate: isActive && $0 != .jellyfin)
+                    selectionChanged($0)
+                })
+        ) {
+            ForEach(FoundationComposedCatalogModel.Filter.allCases, id: \.self) { filter in
+                Text(filter.rawValue).tag(filter)
+            }
+        }
+        .accessibilityLabel("Catalog sources")
+    }
+
+    @ViewBuilder private var sourceControl: some View {
+        #if os(macOS)
+            // The pushed Mac search destination can reenter segmented control
+            // measurement during layout. Keep the same selection binding and tags.
+            if case .search = model.context.query {
+                sourcePicker.pickerStyle(.radioGroup).horizontalRadioGroupLayout()
+            } else {
+                sourcePicker.pickerStyle(.segmented)
+            }
+        #else
+            sourcePicker.pickerStyle(.segmented)
+        #endif
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Picker(
-                "Sources",
-                selection: Binding(
-                    get: { model.filter },
-                    set: {
-                        model.setFilter($0, activate: isActive && $0 != .jellyfin)
-                        selectionChanged($0)
-                    })
-            ) {
-                ForEach(FoundationComposedCatalogModel.Filter.allCases, id: \.self) { filter in
-                    Text(filter.rawValue).tag(filter)
-                }
-            }
-            .pickerStyle(.segmented).accessibilityLabel("Catalog sources")
-            .padding(.horizontal).padding(.vertical, 8)
+            sourceControl.padding(.horizontal).padding(.vertical, 8)
             ZStack {
                 nativeIndex(isActive && model.filter == .jellyfin, model.filter == .jellyfin)
                 if model.filter != .jellyfin { composedList }
@@ -256,14 +276,15 @@ struct FoundationComposedCatalogView<NativeIndex: View>: View {
 
     private var composedList: some View {
         List {
-            if let searchCoverageMessage = FoundationSearchResolver.continuationCoverageMessage(
-                searchCoverageMessage, hasFallback: model.hasSearchFallback)
+            if model.filter != .local,
+                let searchCoverageMessage = FoundationSearchResolver.continuationCoverageMessage(
+                    searchCoverageMessage, hasFallback: model.hasSearchFallback)
             {
                 Section {
                     Text(searchCoverageMessage).font(.caption).foregroundStyle(.secondary)
                     if let returnToSearch { Button("Return to Search", action: returnToSearch) }
                 }
-            } else if model.searchRelatedCoverageIncomplete {
+            } else if model.filter != .local, model.searchRelatedCoverageIncomplete {
                 Section {
                     Text(
                         "Some close or related matches may be missing. Return to Search and narrow or adjust the query to reload them."
@@ -332,17 +353,17 @@ struct FoundationComposedCatalogView<NativeIndex: View>: View {
             }
         }
         .onScrollPhaseChange { _, phase in
+            guard phase == .interacting else { return }
             for section in model.sections where section.hasMore {
-                var demand = pageDemand(for: section.id.kind).wrappedValue
-                demand.scrollPhaseChanged(
-                    to: phase, footerVisible: demand.footerVisible,
+                pageDemand(for: section.id.kind).requestPageOnScroll(
+                    to: phase,
                     active: composedIsActive && scenePhase == .active,
                     allowsNetwork: section.id.kind == .local || !connectivity.localOnly,
                     isLoading: section.state == .loading, hasError: section.failed)
-                pageDemand(for: section.id.kind).wrappedValue = demand
             }
         }
         .foundationBottomChromeListClearance()
+        .accessibilityIdentifier("composed-catalog-list")
         .foundationCatalogHeader(title)
         .refreshable { await model.refresh() }
     }

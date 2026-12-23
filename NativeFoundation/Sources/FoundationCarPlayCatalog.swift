@@ -38,6 +38,54 @@ enum FoundationCarPlayCatalog {
 
     static let pageSize = 40
 
+    /// Native templates expose no scroll-end callback. Keep manual page navigation
+    /// separate from music rows, with exact provider offsets and bounded history.
+    struct PageNavigation: Equatable {
+        static let historyLimit = 128
+        let offset: Int
+        private(set) var previousOffsets: [Int] = []
+
+        init(offset: Int = 0) { self.offset = max(0, offset) }
+
+        var previousTitle: String? {
+            if !previousOffsets.isEmpty { return "Previous Page" }
+            return offset > 0 ? "First Page" : nil
+        }
+
+        func advancing(to next: Int) -> Self? {
+            guard next > offset else { return nil }
+            var result = Self(offset: next)
+            result.previousOffsets = previousOffsets + [offset]
+            if result.previousOffsets.count > Self.historyLimit {
+                result.previousOffsets.removeFirst()
+            }
+            return result
+        }
+
+        func previous() -> Self? {
+            guard let offset = previousOffsets.last else {
+                return self.offset > 0 ? Self() : nil
+            }
+            var result = Self(offset: offset)
+            result.previousOffsets = Array(previousOffsets.dropLast())
+            return result
+        }
+    }
+
+    /// Use every available music row; pagination controls do not consume catalog slots.
+    static func visiblePage(_ page: FoundationPage, offset: Int, capacity: Int) -> FoundationPage {
+        guard offset >= 0, capacity > 0 else { return .init(items: [], nextStartIndex: nil) }
+        let count = min(page.items.count, min(capacity, pageSize))
+        let next: Int?
+        if page.items.count > count {
+            let sum = offset.addingReportingOverflow(count)
+            next = sum.overflow || sum.partialValue <= offset ? nil : sum.partialValue
+        } else {
+            next = page.nextStartIndex.flatMap { $0 > offset ? $0 : nil }
+        }
+        return .init(items: Array(page.items.prefix(count)), nextStartIndex: next)
+    }
+
     static func page(
         route: Route, startIndex: Int, library: any FoundationLibrary,
         downloads: FoundationDownloads?, localOnly: Bool,

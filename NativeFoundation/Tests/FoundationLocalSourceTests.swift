@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -10,6 +11,126 @@ final class FoundationLocalSourceTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
+
+    func testSelectionDirectoryReplacementCannotBeReadOrRecursivelyForgotten() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = FoundationLocalSource(storage: root)
+        let file = root.appendingPathComponent("selection.json")
+        let retained = root.appendingPathComponent("retained.json")
+        let selected = FoundationLocalSource.Selection(
+            version: 1, sourceID: UUID(), bookmark: Data([1]))
+        let original = try JSONEncoder().encode(selected)
+        try original.write(to: file)
+        let initial = try await owner.selection()
+        XCTAssertEqual(initial, selected)
+        try FileManager.default.moveItem(at: file, to: retained)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        let other = file.appendingPathComponent("selection.json")
+        let unrelated = try JSONEncoder().encode(
+            FoundationLocalSource.Selection(version: 1, sourceID: UUID(), bookmark: Data([2])))
+        try unrelated.write(to: other)
+        let child = file.appendingPathComponent("unrelated.bin")
+        try Data([3, 4]).write(to: child)
+
+        do {
+            _ = try await owner.selection()
+            XCTFail("A replacement directory must fail restoration")
+        } catch FoundationLocalSource.Failure.corruptSelection {
+        } catch {
+            XCTFail("Expected the replacement directory to be diagnosed as corrupt")
+        }
+        do {
+            try await owner.removeSelection()
+            XCTFail("Forget must refuse a replacement directory")
+        } catch FoundationLocalSource.Failure.corruptSelection {}
+        XCTAssertEqual(try Data(contentsOf: retained), original)
+        XCTAssertEqual(try Data(contentsOf: other), unrelated)
+        XCTAssertEqual(try Data(contentsOf: child), Data([3, 4]))
+        let preserved = root.appendingPathComponent("preserved")
+        try FileManager.default.moveItem(at: file, to: preserved)
+        try FileManager.default.moveItem(at: retained, to: file)
+        let recovered = try await owner.selection()
+        XCTAssertEqual(recovered, selected)
+        try await owner.removeSelection()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(
+            try Data(contentsOf: preserved.appendingPathComponent("selection.json")), unrelated)
+        XCTAssertEqual(
+            try Data(contentsOf: preserved.appendingPathComponent("unrelated.bin")), Data([3, 4]))
+    }
+
+    func testSelectionRejectsDanglingAndLiveLinksWithoutRemovingThem() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = FoundationLocalSource(storage: root)
+        let file = root.appendingPathComponent("selection.json")
+        let target = root.appendingPathComponent("other.json")
+        let bytes = try JSONEncoder().encode(
+            FoundationLocalSource.Selection(version: 1, sourceID: UUID(), bookmark: Data([9])))
+        for live in [false, true] {
+            if live { try bytes.write(to: target) }
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: target)
+            do {
+                _ = try await owner.selection()
+                XCTFail("A redirected selection is neither absent nor authorized")
+            } catch FoundationLocalSource.Failure.corruptSelection {}
+            do {
+                try await owner.removeSelection()
+                XCTFail("Forget must not unlink a redirected selection")
+            } catch FoundationLocalSource.Failure.corruptSelection {}
+            XCTAssertEqual(
+                try FileManager.default.destinationOfSymbolicLink(atPath: file.path), target.path)
+            if live {
+                XCTAssertEqual(try Data(contentsOf: target), bytes)
+            } else {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+            }
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) != nil {
+                try FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    func testExplicitForgetAllowsCorruptRegularSelectionAndRemainsIdempotent() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = FoundationLocalSource(storage: root)
+        let file = root.appendingPathComponent("selection.json")
+        for bytes in [Data([255]), Data(count: FoundationLocalSource.selectionByteLimit + 1)] {
+            try bytes.write(to: file)
+            do {
+                _ = try await owner.selection()
+                XCTFail("Corrupt regular selections must be reported")
+            } catch FoundationLocalSource.Failure.corruptSelection {}
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            try await owner.removeSelection()
+            try await owner.removeSelection()
+            let empty = try await owner.selection()
+            XCTAssertNil(empty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        }
+    }
+
+    #if os(macOS)
+        func testForgetRejectsNamedPipeWithoutOpeningIt() async throws {
+            let root = try fixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let file = root.appendingPathComponent("selection.json")
+            let owner = FoundationLocalSource(storage: root)
+            guard mkfifo(file.path, 0o600) == 0 else {
+                return XCTFail("Could not create the private pipe fixture")
+            }
+            // Never call selection() on a pipe in the unfixed implementation.
+            do {
+                try await owner.removeSelection()
+                XCTFail("Forget must not unlink a pipe")
+            } catch FoundationLocalSource.Failure.corruptSelection {}
+            var status = stat()
+            XCTAssertEqual(lstat(file.path, &status), 0)
+            XCTAssertEqual(status.st_mode & mode_t(S_IFMT), mode_t(S_IFIFO))
+        }
+    #endif
 
     func testSelectionRestoresIdentityWithoutOpeningFolder() async throws {
         let root = try fixture()

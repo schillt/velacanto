@@ -139,14 +139,6 @@ struct FoundationOfflineSurfacePreferenceKey: PreferenceKey {
     }
 }
 
-extension FoundationDownloads {
-    /// Filter presentation only; cached metadata and saved download intent stay intact.
-    /// Availability includes partial collections and preserves repeated track occurrences.
-    func itemsWithDownloadedMusic(in items: [FoundationItem]) -> [FoundationItem] {
-        items.filter { availability(for: $0) != .unavailable }
-    }
-}
-
 /// Expected offline browsing uses the title banner; recovery is for online failures.
 struct FoundationOfflineNotice: View {
     @EnvironmentObject private var connectivity: FoundationConnectivity
@@ -158,7 +150,7 @@ struct FoundationOfflineNotice: View {
 
     private var recoveryNotice: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("No Connection", systemImage: "wifi.exclamationmark")
+            Label(connectivity.recoveryTitle, systemImage: connectivity.recoverySymbol)
                 .font(.subheadline.weight(.semibold))
             Text(
                 connectivity.statusMessage

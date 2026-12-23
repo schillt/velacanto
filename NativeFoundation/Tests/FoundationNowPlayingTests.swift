@@ -10,6 +10,777 @@ final class FoundationNowPlayingTests: XCTestCase {
     private let track = FoundationItem(
         id: "synthetic", title: "Test title", subtitle: "Test artist", kind: .track, duration: 8)
 
+    func testNativeTransportPausedSkipsPreserveIntentAcrossDuplicateOccurrencesAndModes()
+        async throws
+    {
+        let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+        for shuffled in [false, true] {
+            for repeatMode in FoundationPlayer.RepeatMode.allCases {
+                for forward in [false, true] {
+                    let source = NowPlayingSourceProbe()
+                    var activations = 0
+                    var starts = 0
+                    let player = FoundationPlayer(
+                        resolve: { _ in await source.resolve() },
+                        makeItem: { _ in AVPlayerItem(asset: AVMutableComposition()) },
+                        activateSession: { activations += 1 }, deactivateSession: {},
+                        startPlayback: { _ in starts += 1 })
+                    let snapshot = FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[1].id,
+                        shuffleEnabled: shuffled, repeatMode: repeatMode)
+                    XCTAssertTrue(player.restoreSavedSession(snapshot, position: 0))
+                    let bridge = FoundationNowPlaying(player: player)
+                    defer {
+                        bridge.invalidate()
+                        player.stop()
+                    }
+                    let old = try XCTUnwrap(bridge.entryID)
+                    try bridge.perform(forward ? .next : .previous, entryID: old)
+                    let expected = entries[forward ? 2 : 0].id
+                    XCTAssertEqual(player.selectedEntryID, expected)
+                    XCTAssertFalse(
+                        player.wantsPlayback, "A paused native skip is not a Play command")
+                    XCTAssertThrowsError(try bridge.perform(.next, entryID: old))
+                    guard await finishTransportTasks(player, bridge: bridge) else { return }
+                    XCTAssertFalse(player.wantsPlayback)
+                    XCTAssertEqual(player.state, .paused)
+                    XCTAssertEqual(activations, 0)
+                    XCTAssertEqual(starts, 0)
+                    XCTAssertEqual(bridge.entryID, expected)
+                    XCTAssertTrue(bridge.availability.play)
+                    XCTAssertFalse(bridge.availability.pause)
+                    XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+                    XCTAssertEqual(player.shuffleEnabled, shuffled)
+                    XCTAssertEqual(player.repeatMode, repeatMode)
+                }
+            }
+        }
+    }
+
+    func testNativeRepeatedPreviousDuringHeldRestartUsesDuplicateHistory() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        try FoundationPlayerTests.silentWAV(seconds: 12).write(to: file, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: file) }
+        for playing in [false, true] {
+            let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+            let current = entries[1].id
+            let seeks = UserSeekProbe()
+            let player = FoundationPlayer(
+                resolve: { _ in file }, activateSession: {}, deactivateSession: {},
+                seekForUser: { seeks.calls.append(($0, $1, $2)) })
+            let bridge = FoundationNowPlaying(player: player)
+            defer {
+                bridge.invalidate()
+                player.stop()
+            }
+            let mode: FoundationPlayer.RepeatMode = playing ? .one : .all
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: current, shuffleEnabled: true,
+                        repeatMode: mode), position: 4))
+            try bridge.perform(.play, entryID: current)
+            await waitForPlayback(player)
+            if !playing { try bridge.perform(.pause, entryID: current) }
+            XCTAssertGreaterThan(player.nativePlayer.currentTime().seconds, 3)
+            try bridge.perform(.previous, entryID: current)
+            XCTAssertEqual(player.selectedEntryID, current)
+            XCTAssertEqual(player.pendingSeekPosition, 0)
+            XCTAssertEqual(try XCTUnwrap(seeks.calls.first).1.seconds, 0)
+            try bridge.perform(.previous, entryID: current)
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            XCTAssertEqual(seeks.calls.count, 1)
+            XCTAssertNil(player.pendingSeekPosition)
+            XCTAssertThrowsError(try bridge.perform(.next, entryID: current))
+            seeks.complete(0, finished: true)
+            guard await finishTransportTasks(player, bridge: bridge) else { return }
+            XCTAssertEqual(bridge.entryID, entries[0].id)
+            XCTAssertEqual(player.wantsPlayback, playing)
+            XCTAssertEqual(player.repeatMode, mode)
+            XCTAssertTrue(player.shuffleEnabled)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+    }
+
+    func testNativePreviousHonorsPendingScrubAndFirstOccurrenceBoundary() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        try FoundationPlayerTests.silentWAV().write(to: file, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: file) }
+        for index in [0, 1] {
+            let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+            let current = entries[index].id
+            let seeks = UserSeekProbe()
+            let player = FoundationPlayer(
+                resolve: { _ in file }, activateSession: {}, deactivateSession: {},
+                seekForUser: { seeks.calls.append(($0, $1, $2)) })
+            let bridge = FoundationNowPlaying(player: player)
+            defer {
+                bridge.invalidate()
+                player.stop()
+            }
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: current, shuffleEnabled: false,
+                        repeatMode: .off), position: 0))
+            player.play()
+            await waitForPlayback(player)
+            player.pause()
+            XCTAssertLessThan(player.nativePlayer.currentTime().seconds, 3)
+            try bridge.perform(.seek(4), entryID: current)
+            try bridge.perform(.previous, entryID: current)
+            XCTAssertEqual(player.selectedEntryID, current)
+            XCTAssertEqual(seeks.calls.map { $0.1.seconds }, [4, 0])
+            guard seeks.calls.count == 2 else { continue }
+            seeks.complete(0, finished: false)
+            await bridge.updateTask?.value
+            XCTAssertEqual(player.pendingSeekPosition, 0)
+            XCTAssertEqual(bridge.availability.previous, index > 0)
+            if index == 0 {
+                XCTAssertThrowsError(try bridge.perform(.previous, entryID: current))
+            } else {
+                try bridge.perform(.previous, entryID: current)
+                XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            }
+            seeks.complete(1, finished: false)
+            XCTAssertFalse(player.wantsPlayback)
+        }
+    }
+
+    func testNativePreviousInstalledContinuationUsesClampedTarget() async throws {
+        for seconds: UInt32 in [2, 6] {
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+            try FoundationPlayerTests.silentWAV(seconds: seconds).write(to: file, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: file) }
+            for saved in [false, true] {
+                let entries = [
+                    FoundationQueueEntry(item: track), FoundationQueueEntry(item: track),
+                ]
+                let current = entries[1].id
+                let snapshot = FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: current, shuffleEnabled: true,
+                    repeatMode: .all)
+                let issued = expectation(description: "Initial continuation seek issued")
+                let seeks = UserSeekProbe()
+                let player = FoundationPlayer(
+                    resolve: { _ in file },
+                    activateSession: { XCTFail("Unwanted activation") }, deactivateSession: {},
+                    startPlayback: { _ in XCTFail("Unexpected autoplay") },
+                    seekForContinuation: { native, time, completion in
+                        seeks.calls.append((native, time, completion))
+                        if seeks.calls.count == 1 { issued.fulfill() }
+                    })
+                let bridge = FoundationNowPlaying(player: player)
+                defer {
+                    bridge.invalidate()
+                    player.stop()
+                }
+                if saved {
+                    XCTAssertTrue(player.restoreSavedSession(snapshot, position: 7))
+                } else {
+                    XCTAssertTrue(player.continueSession(snapshot, position: 7, wasPlaying: false))
+                }
+                try bridge.perform(.play, entryID: current)
+                let result = await XCTWaiter.fulfillment(of: [issued], timeout: 5)
+                guard result == .completed else { return XCTFail("Initial seek never issued") }
+                try bridge.perform(.pause, entryID: current)
+                let target = Double(seconds) - (saved ? 0.5 : 0)
+                XCTAssertEqual(seeks.calls[0].1.seconds, target, accuracy: 0.01)
+                XCTAssertEqual(
+                    try XCTUnwrap(player.continuationPresentationPosition), target,
+                    accuracy: 0.01)
+                XCTAssertEqual(player.nativePlayer.currentTime().seconds, 0, accuracy: 0.01)
+                try bridge.perform(.previous, entryID: current)
+                if target > 3 {
+                    XCTAssertEqual(player.selectedEntryID, current)
+                    XCTAssertEqual(seeks.calls.map { $0.1.seconds }, [target, 0])
+                    guard player.selectedEntryID == current else { continue }
+                    try bridge.perform(.previous, entryID: current)
+                }
+                XCTAssertEqual(player.selectedEntryID, entries[0].id)
+                XCTAssertFalse(player.wantsPlayback)
+                for i in seeks.calls.indices { seeks.complete(i, finished: true) }
+                guard await finishTransportTasks(player, bridge: bridge) else { return }
+                XCTAssertFalse(player.wantsPlayback)
+                XCTAssertEqual(bridge.entryID, entries[0].id)
+                XCTAssertNil(player.continuationPresentationPosition)
+            }
+        }
+    }
+
+    func testNativeBurstSkipsUnresolvedRestorationAndRejectsStaleCommands() async throws {
+        for shuffled in [false, true] {
+            for mode in FoundationPlayer.RepeatMode.allCases {
+                let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+                let ids = entries.map(\.id)
+                let file = try XCTUnwrap(FoundationTestTones.resolve(FoundationTestTones.items[0]))
+                let player = FoundationPlayer(
+                    resolve: { _ in file }, activateSession: { XCTFail("Unwanted activation") },
+                    deactivateSession: {}, startPlayback: { _ in XCTFail("Unexpected autoplay") })
+                let bridge = FoundationNowPlaying(player: player)
+                defer {
+                    bridge.invalidate()
+                    player.stop()
+                }
+                XCTAssertTrue(
+                    player.restoreSavedSession(
+                        FoundationPlaybackSnapshot(
+                            entries: entries, selectedEntryID: ids[1], shuffleEnabled: shuffled,
+                            repeatMode: mode), position: 5))
+                try bridge.perform(.play, entryID: ids[1])
+                try bridge.perform(.pause, entryID: ids[1])
+                XCTAssertNotNil(player.selectionTask)
+                XCTAssertNil(player.nativePlayer.currentItem)
+                // Unresolved selection intentionally navigates queue history immediately.
+                try bridge.perform(.previous, entryID: ids[1])
+                XCTAssertEqual(player.selectedEntryID, ids[0])
+                XCTAssertThrowsError(try bridge.perform(.previous, entryID: ids[1]))
+                XCTAssertThrowsError(try bridge.perform(.previous, entryID: ids[0]))
+                try bridge.perform(.next, entryID: ids[0])
+                XCTAssertThrowsError(try bridge.perform(.next, entryID: ids[0]))
+                try bridge.perform(.next, entryID: ids[1])
+                XCTAssertEqual(player.selectedEntryID, ids[2])
+                if mode == .all {
+                    try bridge.perform(.next, entryID: ids[2])
+                    XCTAssertEqual(player.selectedEntryID, ids[0])
+                } else {
+                    XCTAssertThrowsError(try bridge.perform(.next, entryID: ids[2]))
+                    try bridge.perform(.previous, entryID: ids[2])
+                    try bridge.perform(.previous, entryID: ids[1])
+                }
+                guard await finishTransportTasks(player, bridge: bridge) else { return }
+                XCTAssertEqual(bridge.entryID, ids[0])
+                XCTAssertEqual(player.persistedQueue.map(\.id), ids)
+                XCTAssertEqual(player.repeatMode, mode)
+                XCTAssertEqual(player.shuffleEnabled, shuffled)
+                XCTAssertFalse(player.wantsPlayback)
+                XCTAssertTrue(bridge.availability.play)
+                bridge.invalidate()
+                XCTAssertThrowsError(try bridge.perform(.next, entryID: ids[0]))
+            }
+        }
+    }
+
+    func testNativePreviousAdmitsOnlyActionableFirstDeferredOccurrence() async {
+        let unknown = FoundationItem(
+            id: "synthetic", title: "Test title", subtitle: "Test artist", kind: .track,
+            duration: nil)
+        for item in [unknown, track] {
+            let entries = (0..<2).map { _ in FoundationQueueEntry(item: item) }
+            let first = entries[0].id
+            let snapshot = FoundationPlaybackSnapshot(
+                entries: entries, selectedEntryID: first, shuffleEnabled: false, repeatMode: .all)
+            for handoff in [false, true] {
+                for position in [3.0, 3.001] {
+                    let player = FoundationPlayer(
+                        resolve: { _ in
+                            XCTFail("Deferred restart must not resolve media")
+                            throw CancellationError()
+                        },
+                        activateSession: { XCTFail("Deferred restart must not activate audio") },
+                        deactivateSession: {},
+                        startPlayback: { _ in XCTFail("Deferred restart must stay paused") })
+                    let bridge = FoundationNowPlaying(player: player)
+                    defer {
+                        bridge.invalidate()
+                        player.stop()
+                    }
+                    XCTAssertFalse(player.restoreSavedSession(snapshot, position: .nan))
+                    XCTAssertFalse(bridge.availability.previous)
+                    XCTAssertThrowsError(try bridge.perform(.previous, entryID: first))
+                    if handoff {
+                        XCTAssertTrue(
+                            player.continueSession(snapshot, position: position, wasPlaying: false))
+                    } else {
+                        XCTAssertTrue(player.restoreSavedSession(snapshot, position: position))
+                    }
+                    bridge.refresh()
+                    XCTAssertEqual(bridge.availability.previous, position > 3)
+                    XCTAssertFalse(bridge.availability.seek)
+                    XCTAssertThrowsError(try bridge.perform(.previous, entryID: entries[1].id))
+                    XCTAssertEqual(player.savedPlaybackPosition, position)
+                    if position > 3 {
+                        XCTAssertNoThrow(try bridge.perform(.previous, entryID: first))
+                    }
+                    // Reject a queued second press even before the next bridge refresh.
+                    XCTAssertThrowsError(try bridge.perform(.previous, entryID: first))
+                    guard await finishTransportTasks(player, bridge: bridge) else { return }
+                    XCTAssertFalse(bridge.availability.previous)
+                    XCTAssertEqual(player.savedPlaybackPosition, position > 3 ? 0 : position)
+                    XCTAssertEqual(player.elapsed, position > 3 ? 0 : position)
+                    XCTAssertEqual(player.selectedEntryID, first)
+                    XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+                    XCTAssertEqual(player.repeatMode, .all)
+                    XCTAssertEqual(player.state, .paused)
+                    XCTAssertFalse(player.wantsPlayback)
+                    XCTAssertNil(player.selectionTask)
+                    XCTAssertNil(player.nativePlayer.currentItem)
+                }
+            }
+        }
+    }
+
+    func testNativeNextWrapAndBoundaryRemainPausedWithoutReplacingQueue() async throws {
+        let entries = (0..<2).map { _ in FoundationQueueEntry(item: track) }
+        for repeatMode in FoundationPlayer.RepeatMode.allCases {
+            let player = FoundationPlayer(
+                resolve: { _ in URL(fileURLWithPath: "/synthetic") },
+                makeItem: { _ in AVPlayerItem(asset: AVMutableComposition()) },
+                activateSession: {}, deactivateSession: {}, startPlayback: { _ in })
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[1].id,
+                        shuffleEnabled: false, repeatMode: repeatMode), position: 0))
+            let bridge = FoundationNowPlaying(player: player)
+            defer {
+                bridge.invalidate()
+                player.stop()
+            }
+            if repeatMode == .all {
+                try bridge.perform(.next, entryID: entries[1].id)
+                XCTAssertEqual(player.selectedEntryID, entries[0].id)
+                guard await finishTransportTasks(player, bridge: bridge) else { return }
+            } else {
+                XCTAssertThrowsError(try bridge.perform(.next, entryID: entries[1].id))
+                XCTAssertEqual(player.selectedEntryID, entries[1].id)
+                XCTAssertNil(player.selectionTask)
+            }
+            XCTAssertFalse(player.wantsPlayback)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+    }
+
+    func testNativeSkipsRetainPlayingIntentWhileSourceResolutionIsPending() async throws {
+        let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+        for forward in [false, true] {
+            var activations = 0
+            var starts = 0
+            let player = FoundationPlayer(
+                resolve: { _ in URL(fileURLWithPath: "/synthetic") },
+                makeItem: { _ in AVPlayerItem(asset: AVMutableComposition()) },
+                activateSession: { activations += 1 }, deactivateSession: {},
+                startPlayback: { _ in starts += 1 })
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[1].id,
+                        shuffleEnabled: false, repeatMode: .off), position: 0))
+            player.play()
+            XCTAssertNotNil(player.selectionTask)
+            XCTAssertTrue(player.wantsPlayback)
+            let bridge = FoundationNowPlaying(player: player)
+            defer {
+                bridge.invalidate()
+                player.stop()
+            }
+            try bridge.perform(forward ? .next : .previous, entryID: entries[1].id)
+            XCTAssertEqual(player.selectedEntryID, entries[forward ? 2 : 0].id)
+            XCTAssertTrue(player.wantsPlayback, "Pending playback intent must survive a skip")
+            guard await finishTransportTasks(player, bridge: bridge) else { return }
+            XCTAssertTrue(player.wantsPlayback)
+            XCTAssertEqual(activations, 1)
+            XCTAssertEqual(starts, 1)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+    }
+
+    private func finishTransportTasks(
+        _ player: FoundationPlayer, bridge: FoundationNowPlaying
+    ) async -> Bool {
+        let finished = XCTestExpectation(description: "Native transport tasks settle")
+        let observer = Task {
+            await player.selectionTask?.value
+            await player.playTask?.value
+            await bridge.updateTask?.value
+            finished.fulfill()
+        }
+        guard await XCTWaiter.fulfillment(of: [finished], timeout: 5) == .completed else {
+            player.stop()
+            bridge.invalidate()
+            observer.cancel()
+            XCTFail("Native transport tasks did not settle within 5 seconds")
+            return false
+        }
+        return true
+    }
+
+    private func transportClock(
+        _ bridge: FoundationNowPlaying, _ state: MediaPlaybackSnapshot.PlaybackState,
+        _ seconds: Double, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        await bridge.updateTask?.value
+        XCTAssertEqual(
+            bridge.playbackSnapshot,
+            MediaPlaybackSnapshot(
+                state: state, elapsedTime: seconds, timestamp: Date(timeIntervalSince1970: 100)),
+            file: file, line: line)
+    }
+
+    func testTransportClockPausedHandoffPlayPauseAndPendingNext() async throws {
+        let file = try XCTUnwrap(FoundationTestTones.resolve(FoundationTestTones.items[0]))
+        let source = NowPlayingHandoffProbe(file: file)
+        _ = try await source.resolve()
+        let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+        let player = FoundationPlayer(
+            resolve: { _ in try await source.resolve() },
+            activateSession: { XCTFail("Activation") },
+            deactivateSession: {}, startPlayback: { _ in XCTFail("Unexpected start") })
+        let bridge = FoundationNowPlaying(
+            player: player, snapshotClock: { Date(timeIntervalSince1970: 100) })
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        XCTAssertTrue(
+            player.continueSession(
+                FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: entries[0].id,
+                    shuffleEnabled: false, repeatMode: .off), position: 3, wasPlaying: false))
+        await transportClock(bridge, .paused, 3)
+        try bridge.perform(.play, entryID: entries[0].id)
+        let pending = await source.waitForPending()
+        XCTAssertEqual(pending, .completed)
+        await transportClock(bridge, .buffering, 3)
+        XCTAssertTrue(bridge.availability.pause)
+        try bridge.perform(.pause, entryID: entries[0].id)
+        await transportClock(bridge, .paused, 3)
+        XCTAssertTrue(bridge.availability.play)
+        XCTAssertFalse(bridge.availability.seek)
+        try bridge.perform(.next, entryID: entries[0].id)
+        XCTAssertFalse(player.wantsPlayback)
+        XCTAssertThrowsError(try bridge.perform(.play, entryID: entries[0].id))
+        await source.complete()
+        await player.selectionTask?.value
+        await transportClock(bridge, .paused, 0)
+        XCTAssertEqual(bridge.entryID, entries[1].id)
+        XCTAssertFalse(player.wantsPlayback)
+        XCTAssertTrue(bridge.availability.play)
+    }
+
+    func testTransportClockScheduledFinalCorrectionAndClamp() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        try FoundationPlayerTests.silentWAV().write(to: file, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: file) }
+        for corrected in [4.0, 10.0] {
+            let source = NowPlayingHandoffProbe(file: file)
+            let issued = expectation(description: "Corrected seek issued")
+            let probe = UserSeekProbe()
+            let player = FoundationPlayer(
+                resolve: { _ in try await source.resolve() },
+                activateSession: { XCTFail("Activation") }, deactivateSession: {},
+                startPlayback: { _ in XCTFail("Unexpected start") },
+                seekForContinuation: { native, time, completion in
+                    probe.calls.append((native, time, completion))
+                    issued.fulfill()
+                })
+            let bridge = FoundationNowPlaying(
+                player: player, snapshotClock: { Date(timeIntervalSince1970: 100) })
+            let entry = FoundationQueueEntry(item: track)
+            var changes = 0
+            var writes = 0
+            let position = player.playbackPositionChanged.sink { changes += 1 }
+            let checkpoint = player.sessionCheckpointRequested.sink { writes += 1 }
+            defer {
+                position.cancel()
+                checkpoint.cancel()
+                bridge.invalidate()
+                player.stop()
+            }
+            XCTAssertTrue(
+                player.continueSession(
+                    FoundationPlaybackSnapshot(
+                        entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false,
+                        repeatMode: .off), position: 1, wasPlaying: true,
+                    finalPosition: {
+                        _ = try await source.resolve()
+                        return corrected
+                    }))
+            let pending = await source.waitForPending()
+            XCTAssertEqual(pending, .completed)
+            await transportClock(bridge, .buffering, 1)
+            let priorWrites = writes
+            await source.complete()
+            let result = await XCTWaiter.fulfillment(of: [issued], timeout: 5)
+            XCTAssertEqual(result, .completed)
+            let target = min(6, corrected)
+            XCTAssertEqual(try XCTUnwrap(probe.calls.first).1.seconds, target, accuracy: 0.001)
+            await transportClock(bridge, .buffering, target)
+            XCTAssertEqual(probe.calls.count, 1)
+            XCTAssertEqual(changes, 0)
+            XCTAssertEqual(writes, priorWrites)
+            XCTAssertEqual(player.savedPlaybackPosition, 1)
+            player.pause()
+            await transportClock(bridge, .paused, 0)
+            probe.complete(0, finished: true)
+            await Task.yield()
+            await transportClock(bridge, .paused, 0)
+            XCTAssertFalse(player.wantsPlayback)
+        }
+    }
+
+    func testTransportClockScheduledSupersedingPausedSeekAndCompletion() async throws {
+        let file = try XCTUnwrap(FoundationTestTones.resolve(FoundationTestTones.items[0]))
+        let issued = expectation(description: "Deferred seek issued")
+        let probe = UserSeekProbe()
+        let player = FoundationPlayer(
+            resolve: { _ in file }, activateSession: { XCTFail("Activation") },
+            deactivateSession: {}, startPlayback: { _ in XCTFail("Unexpected start") },
+            seekForContinuation: { native, time, completion in
+                probe.calls.append((native, time, completion))
+                if probe.calls.count == 1 { issued.fulfill() }
+            })
+        let bridge = FoundationNowPlaying(
+            player: player, snapshotClock: { Date(timeIntervalSince1970: 100) })
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        let entry = FoundationQueueEntry(item: track)
+        XCTAssertTrue(
+            player.continueSession(
+                FoundationPlaybackSnapshot(
+                    entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false,
+                    repeatMode: .off), position: 3, wasPlaying: false))
+        player.play()
+        let result = await XCTWaiter.fulfillment(of: [issued], timeout: 5)
+        XCTAssertEqual(result, .completed)
+        player.pause()
+        await transportClock(bridge, .paused, 3)
+        player.seek(to: 4, entryID: entry.id)
+        guard probe.calls.count == 2 else { return XCTFail("Superseding seek missing") }
+        await transportClock(bridge, .paused, 4)
+        probe.complete(0, finished: true)
+        await Task.yield()
+        await transportClock(bridge, .paused, 4)
+        // The synthetic seek completes without moving the native clock. No transport
+        // state changes occur, so the bridge must explicitly retire the target.
+        var changes = 0
+        var writes = 0
+        let committed = expectation(description: "Existing completion checkpoint")
+        let position = player.playbackPositionChanged.sink { changes += 1 }
+        let checkpoint = player.sessionCheckpointRequested.sink {
+            writes += 1
+            committed.fulfill()
+        }
+        defer {
+            position.cancel()
+            checkpoint.cancel()
+        }
+        probe.complete(1, finished: true)
+        let landed = await XCTWaiter.fulfillment(of: [committed], timeout: 5)
+        XCTAssertEqual(landed, .completed)
+        await transportClock(bridge, .paused, 0)
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(probe.calls.count, 2)
+        XCTAssertFalse(player.wantsPlayback)
+    }
+
+    func testTransportClockRepeatOneRetainedItemNeverLeaksIntoPendingPause() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        try FoundationPlayerTests.silentWAV().write(to: file, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = NowPlayingHandoffProbe(file: file)
+        let player = FoundationPlayer(
+            resolve: { _ in try await source.resolve() }, activateSession: {},
+            deactivateSession: {})
+        let bridge = FoundationNowPlaying(
+            player: player, snapshotClock: { Date(timeIntervalSince1970: 100) })
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        let entry = FoundationQueueEntry(item: track)
+        XCTAssertTrue(
+            player.restoreSavedSession(
+                FoundationPlaybackSnapshot(
+                    entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false,
+                    repeatMode: .one), position: 2))
+        player.play()
+        await waitForPlayback(player)
+        let old = try XCTUnwrap(player.nativePlayer.currentItem)
+        player.didReachEnd(old)
+        let pending = await source.waitForPending()
+        XCTAssertEqual(pending, .completed)
+        await transportClock(bridge, .buffering, 0)
+        XCTAssertTrue(player.nativePlayer.currentItem === old)
+        XCTAssertEqual(bridge.entryID, entry.id)
+        XCTAssertThrowsError(try bridge.perform(.seek(1), entryID: entry.id))
+        try bridge.perform(.pause, entryID: entry.id)
+        await transportClock(bridge, .paused, 0)
+        XCTAssertTrue(bridge.availability.play)
+        XCTAssertFalse(bridge.availability.seek)
+        await source.complete()
+        await player.selectionTask?.value
+        await transportClock(bridge, .paused, 0)
+        XCTAssertFalse(player.wantsPlayback)
+    }
+
+    func testPausedHandoffPublishesDeferredClockAndRetiresItOnReplacement() {
+        let entries = (0..<2).map { _ in FoundationQueueEntry(item: track) }
+        let first = entries[0].id
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: first, shuffleEnabled: false, repeatMode: .off)
+        let player = FoundationPlayer(
+            resolve: { _ in
+                XCTFail("Paused Handoff must not resolve media")
+                throw CancellationError()
+            },
+            activateSession: { XCTFail("Paused Handoff must not activate audio") },
+            deactivateSession: {},
+            startPlayback: { _ in XCTFail("Paused Handoff must stay paused") })
+        let bridge = FoundationNowPlaying(player: player)
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        let timestamp = Date(timeIntervalSince1970: 100)
+        func assertClock(_ expected: Double, occurrence: UUID) {
+            bridge.refresh(timestamp: timestamp)
+            XCTAssertNil(player.nativePlayer.currentItem)
+            XCTAssertNil(player.selectionTask)
+            XCTAssertNil(player.restoredSessionPresentationPosition)
+            XCTAssertEqual(player.elapsed, expected)
+            XCTAssertFalse(player.wantsPlayback)
+            XCTAssertEqual(bridge.entryID, occurrence)
+            XCTAssertEqual(
+                bridge.playbackSnapshot,
+                MediaPlaybackSnapshot(state: .paused, elapsedTime: expected, timestamp: timestamp),
+                "Unloaded native clock: \(player.nativePlayer.currentTime().seconds)")
+        }
+        XCTAssertTrue(player.continueSession(snapshot, position: 3, wasPlaying: false))
+        assertClock(3, occurrence: first)
+        player.seek(to: 5, entryID: first)
+        assertClock(5, occurrence: first)
+        player.restoreSession(
+            FoundationPlaybackSnapshot(
+                entries: entries, selectedEntryID: entries[1].id,
+                shuffleEnabled: false, repeatMode: .off))
+        assertClock(0, occurrence: entries[1].id)
+    }
+
+    func testSavedSessionMetadataKeepsPausedTimeAndRetiresItForANewerSelection() {
+        let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[1].id,
+            shuffleEnabled: false, repeatMode: .off)
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        let bridge = FoundationNowPlaying(player: player)
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        let timestamp = Date(timeIntervalSince1970: 100)
+        bridge.refresh(timestamp: timestamp)
+        XCTAssertEqual(
+            bridge.playbackSnapshot,
+            MediaPlaybackSnapshot(state: .paused, elapsedTime: 3, timestamp: timestamp))
+        XCTAssertEqual(bridge.entryID, entries[1].id)
+        XCTAssertEqual((bridge.content as? MusicContent)?.id, entries[1].id.uuidString)
+        XCTAssertNil(player.nativePlayer.currentItem)
+        XCTAssertNil(player.selectionTask)
+        player.setQueue([track], selectedIndex: 0)
+        bridge.refresh(timestamp: timestamp)
+        XCTAssertNil(player.restoredSessionPresentationPosition)
+        XCTAssertNotEqual(bridge.entryID, entries[1].id)
+        XCTAssertEqual(
+            bridge.playbackSnapshot,
+            MediaPlaybackSnapshot(state: .buffering, elapsedTime: 0, timestamp: timestamp))
+    }
+
+    func testSavedSessionMetadataUsesActualClockAfterNativeResumeReadiness() async throws {
+        let file = try XCTUnwrap(FoundationTestTones.resolve(FoundationTestTones.items[0]))
+        let entry = FoundationQueueEntry(item: track)
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false, repeatMode: .off)
+        let player = FoundationPlayer(
+            resolve: { _ in file }, activateSession: {}, deactivateSession: {})
+        player.nativePlayer.volume = 0
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        let bridge = FoundationNowPlaying(player: player)
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        player.play()
+        await waitForPlayback(player)
+        player.pause()
+        await bridge.updateTask?.value
+        let timestamp = Date(timeIntervalSince1970: 100)
+        bridge.refresh(timestamp: timestamp)
+        let nativeTime = player.nativePlayer.currentTime().seconds
+        XCTAssertEqual(nativeTime, 3, accuracy: 0.5)
+        XCTAssertNil(player.restoredSessionPresentationPosition)
+        XCTAssertEqual(bridge.entryID, entry.id)
+        XCTAssertEqual(
+            bridge.playbackSnapshot,
+            MediaPlaybackSnapshot(state: .paused, elapsedTime: nativeTime, timestamp: timestamp))
+    }
+
+    func testSystemModesFollowPhoneChangesAndPreserveQueueOccurrence() async throws {
+        let source = NowPlayingSourceProbe()
+        let player = FoundationPlayer(
+            resolve: { _ in await source.resolve() },
+            makeItem: { _ in AVPlayerItem(asset: AVMutableComposition()) },
+            activateSession: {}, deactivateSession: {}, startPlayback: { _ in })
+        let bridge = FoundationNowPlaying(player: player)
+        defer {
+            bridge.invalidate()
+            player.stop()
+        }
+        player.setQueue([track, track, track], selectedIndex: 0)
+        await player.selectionTask?.value
+        await player.playTask?.value
+        await bridge.updateTask?.value
+        let occurrence = try XCTUnwrap(bridge.entryID)
+        let occurrences = Set(player.queue.map(\.id))
+        XCTAssertEqual(bridge.shuffleMode, .off)
+        XCTAssertEqual(bridge.repeatMode, .off)
+
+        player.setShuffle(true)
+        await bridge.updateTask?.value
+        XCTAssertEqual(bridge.shuffleMode, .items)
+        XCTAssertEqual(player.selectedEntryID, occurrence)
+        XCTAssertEqual(Set(player.queue.map(\.id)), occurrences)
+        for (phone, system) in [
+            (FoundationPlayer.RepeatMode.all, MediaCommand.RepeatMode.all),
+            (.one, .one), (.off, .off),
+        ] {
+            player.setRepeat(phone)
+            await bridge.updateTask?.value
+            XCTAssertEqual(bridge.repeatMode, system)
+        }
+        try bridge.perform(.shuffle(.off), entryID: occurrence)
+        try bridge.perform(.repeatMode(.one), entryID: occurrence)
+        await bridge.updateTask?.value
+        XCTAssertFalse(player.shuffleEnabled)
+        XCTAssertEqual(bridge.shuffleMode, .off)
+        XCTAssertEqual(player.repeatMode, .one)
+        XCTAssertEqual(bridge.repeatMode, .one)
+        XCTAssertEqual(player.selectedEntryID, occurrence)
+        XCTAssertEqual(Set(player.queue.map(\.id)), occurrences)
+        XCTAssertThrowsError(try bridge.perform(.shuffle(.collections), entryID: occurrence))
+        XCTAssertFalse(player.shuffleEnabled)
+
+        try bridge.perform(.next, entryID: occurrence)
+        XCTAssertNotEqual(player.selectedEntryID, occurrence)
+        XCTAssertThrowsError(try bridge.perform(.shuffle(.items), entryID: occurrence))
+        XCTAssertThrowsError(try bridge.perform(.repeatMode(.all), entryID: occurrence))
+        let selected = try XCTUnwrap(player.selectedEntryID)
+        bridge.invalidate()
+        XCTAssertThrowsError(try bridge.perform(.shuffle(.items), entryID: selected))
+        XCTAssertThrowsError(try bridge.perform(.repeatMode(.all), entryID: selected))
+        XCTAssertFalse(player.shuffleEnabled)
+        XCTAssertEqual(player.repeatMode, .one)
+    }
+
     func testPendingSeekHoldsBothPresentationsWhileActualClockStillAdvances() async throws {
         let seeks = UserSeekProbe()
         let player = try await readySeekPlayer(seeks)
@@ -143,6 +914,20 @@ final class FoundationNowPlayingTests: XCTestCase {
         let token = "synthetic-metadata-credential-25"
         let sourceID = "synthetic-private-source-25"
         let sessionID = "synthetic-private-session-25"
+        #if DEBUG
+            #if FOUNDATION_ISOLATED_TEST_HOST
+                let journalFile = FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "now-playing-metadata-journal-" + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: journalFile) }
+                let journalOwner = FoundationJournal(file: journalFile)
+                let diagnostic: (@Sendable (String) -> Void)? = { journalOwner.record($0) }
+            #else
+                let journalOwner = FoundationJournal.shared
+                let diagnostic: (@Sendable (String) -> Void)? = nil
+            #endif
+        #else
+            let diagnostic: (@Sendable (String) -> Void)? = nil
+        #endif
         for delivery in [FoundationPlaybackSource.Delivery.hlsCopy, .hlsAAC] {
             let url = try XCTUnwrap(
                 URL(
@@ -166,7 +951,7 @@ final class FoundationNowPlayingTests: XCTestCase {
                     // Exercise real native playback without allowing a synthetic remote request.
                     return AVPlayerItem(url: file)
                 },
-                activateSession: {}, deactivateSession: {})
+                activateSession: {}, deactivateSession: {}, diagnostic: diagnostic)
             player.nativePlayer.volume = 0
             let bridge = FoundationNowPlaying(player: player)
             defer {
@@ -199,8 +984,12 @@ final class FoundationNowPlayingTests: XCTestCase {
                 XCTAssertFalse(metadata.contains(sentinel))
             }
             #if DEBUG
-                XCTAssertTrue(FoundationJournal.shared.isEnabled)
-                let journal = FoundationJournal.shared.snapshot()
+                #if FOUNDATION_ISOLATED_TEST_HOST
+                    XCTAssertFalse(FoundationJournal.shared.isEnabled)
+                    XCTAssertEqual(FoundationJournal.shared.snapshot(), "")
+                #endif
+                XCTAssertTrue(journalOwner.isEnabled)
+                let journal = journalOwner.snapshot()
                 XCTAssertTrue(journal.contains("requestedDelivery=" + delivery.rawValue))
                 for sentinel in [
                     token, url.absoluteString, "playback-metadata.invalid", sourceID, sessionID,
@@ -371,10 +1160,12 @@ final class FoundationNowPlayingTests: XCTestCase {
         player.setQueue([track, track], selectedIndex: 0)
         await waitForPlayback(player)
         var requests = 0
-        let bridge = FoundationNowPlaying(player: player) {
-            requests += 1
-            throw MediaSessionError.invalidState
-        }
+        let bridge = FoundationNowPlaying(
+            player: player,
+            applicationPrimacyRequest: {
+                requests += 1
+                throw MediaSessionError.invalidState
+            })
         defer {
             bridge.invalidate()
             player.stop()
@@ -477,7 +1268,8 @@ final class FoundationNowPlayingTests: XCTestCase {
         player.setQueue([track], selectedIndex: 0)
         await waitForPlayback(player)
         var requests = 0
-        let bridge = FoundationNowPlaying(player: player) { requests += 1 }
+        let bridge = FoundationNowPlaying(
+            player: player, applicationPrimacyRequest: { requests += 1 })
         defer {
             bridge.invalidate()
             player.stop()

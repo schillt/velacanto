@@ -10,23 +10,51 @@ struct FoundationPrimaryGenreDestination: View {
     let player: FoundationPlayer
     let isActive: Bool
 
+    @State private var openingScope: FoundationPrimaryGenreIndex.Scope?
+    @State private var admitted = false
+
+    init(
+        genre: FoundationItem, library: any FoundationLibrary, player: FoundationPlayer,
+        isActive: Bool
+    ) {
+        self.genre = genre
+        self.library = library
+        self.player = player
+        self.isActive = isActive
+        _openingScope = State(initialValue: library.primaryGenreIndexScope)
+    }
+
     var body: some View {
-        if let record = genres.canonicalRecord(
-            for: genre, libraryScope: library.primaryGenreIndexScope)
-        {
-            FoundationPrimaryGenreContentView(
-                genre: genre, record: record, library: library, player: player, isActive: isActive
-            ).id(
-                FoundationGenreIdentity(
-                    source: record.snapshot.scope.source, itemID: genre.id,
-                    censusID: record.snapshot.censusID))
-        } else {
-            ContentUnavailableView(
-                "Genre unavailable", systemImage: "music.note.list",
-                description: Text(
-                    "Return to Genres and select it again."
-                ))
+        let scope = library.primaryGenreIndexScope
+        let validScope =
+            scope != nil && scope == openingScope
+            && (genre.catalogSource == nil || genre.catalogSource == scope?.source)
+        let exact = validScope && genres.canonicalRecord(for: genre, libraryScope: scope) != nil
+        // A saved pin or a route admitted under its original census may follow a replacement.
+        // An unrecognized census-stamped route cannot adopt a new scope or bypass admission.
+        let canResolve = validScope && (genre.primaryGenreCensusID == nil || admitted || exact)
+        Group {
+            if canResolve, let current = genres.resolvePinnedGenre(genre, libraryScope: scope),
+                let record = genres.completedRecord(libraryScope: scope)
+            {
+                FoundationPrimaryGenreContentView(
+                    genre: current, record: record, library: library, player: player,
+                    isActive: isActive
+                ).id(current.genreIdentity)
+            } else if canResolve && genres.isBuilding {
+                ProgressView("Preparing genres…")
+            } else {
+                ContentUnavailableView(
+                    "Genre unavailable", systemImage: "music.note.list",
+                    description: Text(
+                        genres.errorMessage ?? "This genre is unavailable in the selected library.")
+                )
+            }
         }
+        .onChange(of: exact, initial: true) { _, exact in
+            if exact { admitted = true }
+        }
+        .foundationGenreDemand(scope: scope, active: canResolve && isActive)
     }
 }
 

@@ -12,6 +12,165 @@ final class FoundationCatalogPageCacheTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
 
+    #if os(macOS)
+        func testMacNewPageRetainsExpiredPreviewAndLoadsExplicitChanges() async {
+            let directory = root()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var now = Date()
+            let model = FoundationBrowseModel(now: { now })
+            model.configureCache(
+                FoundationCatalogPageCache(scope: "library-new", root: directory), key: "albums")
+            let visit = FoundationMacLibraryVisit()
+            var reads = 0
+            func enter() async {
+                await visit.load(model, allowsNetwork: true) { _ in
+                    reads += 1
+                    return .init(items: [self.album], nextStartIndex: nil)
+                }
+            }
+            await enter()
+            now.addTimeInterval(90)
+            await enter()
+            XCTAssertEqual(reads, 1)
+            model.request(.refresh)
+            await enter()
+            XCTAssertEqual(reads, 2)
+            now.addTimeInterval(90)
+            visit.leave()
+            await enter()
+            XCTAssertEqual(reads, 3)
+            model.clearRetainedData()
+            await enter()
+            XCTAssertEqual(reads, 4)
+        }
+
+        func testMacFavoritesChangedDuringScrollLoadsOnceAndRetiresWithPage() async {
+            let visit = FoundationMacLibraryVisit()
+            let model = FoundationBrowseModel()
+            var reads = 0
+            @MainActor func enter(_ revision: UInt, retry: Int = 0) async {
+                await visit.load(
+                    model, allowsNetwork: true, favoriteKind: .album,
+                    favoriteRevision: revision, retryRevision: retry
+                ) { _ in
+                    reads += 1
+                    return .init(items: [], nextStartIndex: nil)
+                }
+            }
+            await enter(0)
+            await enter(0)
+            XCTAssertEqual(reads, 1)
+            visit.motion.setMoving(true)
+            let queued = Task { await enter(1) }
+            await Task.yield()
+            XCTAssertEqual(reads, 1)
+            visit.motion.setMoving(false)
+            await queued.value
+            await enter(1)
+            XCTAssertEqual(reads, 2)
+            await enter(1, retry: 1)
+            XCTAssertEqual(reads, 3)
+            visit.motion.setMoving(true)
+            let retired = Task { await enter(2, retry: 1) }
+            await Task.yield()
+            retired.cancel()
+            visit.leave()
+            await retired.value
+            XCTAssertEqual(reads, 3)
+            await enter(1, retry: 1)
+            XCTAssertEqual(reads, 4)
+            XCTAssertFalse(model.needsContentPlaceholder(reservingInitialSpace: true))
+        }
+
+        func testHomeVisitSkipsExpiredPageUntilInvalidatedOrReactivated() async {
+            let directory = root()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var now = Date()
+            let cache = FoundationCatalogPageCache(scope: "visit", root: directory)
+            let model = FoundationBrowseModel(now: { now })
+            model.configureCache(cache, key: "home-history")
+            let visit = UUID()
+            var reads = 0
+            func load(_ visit: UUID) async {
+                await FoundationHomeShelfRefresh.history.load(
+                    model: model, allowsNetwork: true, visit: visit
+                ) { _ in
+                    reads += 1
+                    return .init(items: [], nextStartIndex: nil)
+                }
+            }
+            await load(visit)
+            now.addTimeInterval(61)
+            await load(visit)
+            XCTAssertEqual(reads, 1)
+            model.request(.refresh)
+            await load(visit)
+            await load(visit)
+            XCTAssertEqual(reads, 2)
+            now.addTimeInterval(61)
+            await load(UUID())
+            XCTAssertEqual(reads, 3)
+        }
+
+        func testHomeCanceledRefreshTransfersOnlyUnfinishedDemand() async {
+            let model = FoundationBrowseModel()
+            let visit = UUID()
+            await model.loadHomePage(visit: visit, allowsNetwork: true) { _ in
+                .init(items: [], nextStartIndex: nil)
+            }
+            model.request(.refresh)
+            let gate = HeldPage()
+            let old = Task {
+                await model.loadHomePage(visit: visit, allowsNetwork: true) { _ in
+                    await gate.hold()
+                }
+            }
+            let entered = await XCTWaiter.fulfillment(of: [gate.entered], timeout: 2)
+            old.cancel()
+            gate.release(.init(items: [], nextStartIndex: nil))
+            await old.value
+            XCTAssertEqual(entered, .completed)
+            var reads = 0
+            for _ in 0..<2 {
+                await model.loadHomePage(visit: visit, allowsNetwork: true) { _ in
+                    reads += 1
+                    return .init(items: [self.album], nextStartIndex: nil)
+                }
+            }
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(model.items, [album])
+        }
+
+        func testContentPlaceholderRetiresAfterEmptyPageUntilScopeReset() async {
+            let model = FoundationBrowseModel()
+            XCTAssertFalse(model.needsContentPlaceholder())
+            XCTAssertTrue(model.needsContentPlaceholder(reservingInitialSpace: true))
+            await model.load(.initial) { _ in
+                XCTAssertTrue(model.needsContentPlaceholder())
+                XCTAssertTrue(model.needsContentPlaceholder(reservingInitialSpace: true))
+                return FoundationPage(items: [], nextStartIndex: nil)
+            }
+            XCTAssertTrue(model.loaded)
+            XCTAssertTrue(model.items.isEmpty)
+            XCTAssertFalse(model.needsContentPlaceholder(reservingInitialSpace: true))
+
+            var refreshed = false
+            await model.load(.refresh) { _ in
+                refreshed = true
+                XCTAssertTrue(model.isLoading)
+                XCTAssertTrue(model.loaded)
+                XCTAssertTrue(model.items.isEmpty)
+                XCTAssertFalse(model.needsContentPlaceholder())
+                XCTAssertFalse(model.needsContentPlaceholder(reservingInitialSpace: true))
+                return FoundationPage(items: [self.album], nextStartIndex: nil)
+            }
+            XCTAssertTrue(refreshed)
+            XCTAssertEqual(model.items, [album])
+            model.clearRetainedData()
+            XCTAssertTrue(model.needsContentPlaceholder(reservingInitialSpace: true))
+        }
+    #endif
+
     func testHistoryShelfDispatchFinishesWithoutTimerAndRefreshesOnlyOnDemand() async {
         let directory = root()
         defer { try? FileManager.default.removeItem(at: directory) }

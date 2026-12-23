@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 /// A replaced natural layout retires its old target; chrome padding is not part
@@ -50,6 +51,9 @@ struct FoundationHomeView<Profile: View>: View {
     @State private var isVisible = false
     @State private var collectionOperationOwner = UUID()
     @State private var refreshRevision = 0
+    #if os(macOS)
+        @State private var motion = FoundationHomeMotion()
+    #endif
     @State private var showingPlayer = false
     @State private var openedItem: FoundationItem?
     @State private var showingGenreIndex = false
@@ -86,16 +90,6 @@ struct FoundationHomeView<Profile: View>: View {
                 #if DEBUG
                     FoundationTrace.event("ui origin=home disappeared")
                 #endif
-            }
-            .foundationLibraryRefresh(
-                revision: actions.libraryRefreshRevision,
-                active: isActive && isVisible && !connectivity.localOnly
-            ) {
-                recentTracks.request(.refresh)
-                favorites.request(.refresh)
-                recentAlbums.request(.refresh)
-                refreshRevision += 1
-                genreFeeds.requestRefresh()
             }
             .onChange(of: connectivity.successfulRetryRevision) { _, _ in
                 guard isActive else { return }
@@ -178,6 +172,11 @@ struct FoundationHomeView<Profile: View>: View {
         .swipeActionsContainer()
         .accessibilityIdentifier("foundation-home-scroll")
         .foundationBottomChromeScrollClearance()
+        #if os(macOS)
+            .environment(\.foundationHomeMotion, motion)
+            .onScrollPhaseChange { _, phase in motion.setMoving(phase != .idle) }
+            .onDisappear { motion.setMoving(false) }
+        #endif
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
             .environment(\.foundationChromeUIContext, "home")
         #endif
@@ -249,41 +248,59 @@ struct FoundationHomeView<Profile: View>: View {
             {
                 FoundationOfflineNotice()
             }
-            // One existing media-card surface; local playback stays in Now Playing.
-            VStack(alignment: .leading, spacing: 0) {
-                FoundationContinueListening(
-                    library: library, isActive: isActive && isVisible,
-                    refreshRevision: refreshRevision
-                )
-                .id(library.listeningActivityScope)
-                FoundationHomeShelf(
-                    title: "Recently Played", model: recentTracks, library: library, player: player,
-                    isActive: isActive, refreshRevision: refreshRevision, showsTracks: true,
-                    refreshPolicy: .history,
-                    openedItem: $openedItem
-                ) { try await library.recentlyPlayed(startIndex: $0) }
-            }
-            #if os(iOS)
-                // Report the bounded upper block's intrinsic height to the lazy parent.
-                // The optional card still contributes no height when it is absent.
-                .fixedSize(horizontal: false, vertical: true)
+            #if os(macOS)
+                // Keep the bounded previews mounted together. The combined history
+                // block stays measurable even when there is no continuation card.
+                VStack(alignment: .leading, spacing: 28) {
+                    listeningHistory.modifier(FoundationHomeAlbumVisibility())
+                    favoriteCollections.modifier(FoundationHomeAlbumVisibility())
+                    recentAlbumShelf.modifier(FoundationHomeAlbumVisibility())
+                    genreShelves
+                }
+            #else
+                listeningHistory.fixedSize(horizontal: false, vertical: true)
+                favoriteCollections
+                recentAlbumShelf
+                genreShelves
             #endif
-            // A bounded mixed collection preview; the heading opens complete Favorites.
-            FoundationHomeShelf(
-                title: "Favorites", model: favorites, library: library, player: player,
-                isActive: isActive, refreshRevision: refreshRevision, isFavorites: true,
-                openedItem: $openedItem
-            ) { _ in try await library.favoriteCollectionsPreview() }
-            FoundationHomeShelf(
-                title: "Recently Added", model: recentAlbums, library: library, player: player,
-                isActive: isActive, refreshRevision: refreshRevision,
-                openedItem: $openedItem
-            ) { try await library.recentAlbums(startIndex: $0) }
-            genreShelves
             if let error = actions.pinErrorMessage, !connectivity.localOnly {
                 Text(error).foregroundStyle(.red)
             }
         }.padding()
+    }
+
+    private var listeningHistory: some View {
+        // One existing media-card surface; local playback stays in Now Playing.
+        VStack(alignment: .leading, spacing: 0) {
+            FoundationContinueListening(
+                library: library, isActive: isActive && isVisible,
+                refreshRevision: refreshRevision
+            )
+            .id(library.listeningActivityScope)
+            FoundationHomeShelf(
+                title: "Recently Played", model: recentTracks, library: library, player: player,
+                isActive: isActive, refreshRevision: refreshRevision, showsTracks: true,
+                refreshPolicy: .history,
+                openedItem: $openedItem
+            ) { try await library.recentlyPlayed(startIndex: $0) }
+        }
+    }
+
+    private var favoriteCollections: some View {
+        // A bounded mixed collection preview; the heading opens complete Favorites.
+        FoundationHomeShelf(
+            title: "Favorites", model: favorites, library: library, player: player,
+            isActive: isActive, refreshRevision: refreshRevision, isFavorites: true,
+            openedItem: $openedItem
+        ) { _ in try await library.favoriteCollectionsPreview() }
+    }
+
+    private var recentAlbumShelf: some View {
+        FoundationHomeShelf(
+            title: "Recently Added", model: recentAlbums, library: library, player: player,
+            isActive: isActive, refreshRevision: refreshRevision,
+            openedItem: $openedItem
+        ) { try await library.recentAlbums(startIndex: $0) }
     }
 
     @ViewBuilder private var genreShelves: some View {
@@ -296,18 +313,28 @@ struct FoundationHomeView<Profile: View>: View {
             let selection = FoundationHomeGenreFeeds.Selection(
                 scope: record.snapshot.scope, censusID: record.snapshot.censusID,
                 genreIDs: genres.map(\.id))
-            // Each shelf is a direct child of Home's one vertical lazy layout. The canonical
-            // genreIdentity includes source, census and genre, not a shared container identity.
-            ForEach(genres, id: \.genreIdentity) { genre in
-                Group {
+            let rows = ForEach(genres, id: \.genreIdentity) { genre in
+                let albums = Group {
                     if let feed = genreFeeds.feed(for: genre.id, selection: selection) {
                         FoundationHomeGenreShelf(
                             genre: genre, record: record, library: library, player: player,
                             isActive: isActive, refreshRevision: genreFeeds.refreshRevision,
                             openedItem: $openedItem, feed: feed, songs: feed.model)
                     } else {
-                        FoundationLoadingPlaceholder(layout: .albumShelf)
+                        FoundationLoadingPlaceholder.homeGenreShelf
                     }
+                }
+                Group {
+                    #if os(macOS)
+                        // Keep the heading and its feed in the same visibility region.
+                        VStack(alignment: .leading, spacing: 12) {
+                            FoundationHomeGenreHeading(genre: genre, openedItem: $openedItem)
+                            albums
+                        }
+                        .modifier(FoundationHomeAlbumVisibility())
+                    #else
+                        albums
+                    #endif
                 }
                 .task(id: selection) {
                     guard !Task.isCancelled,
@@ -321,6 +348,15 @@ struct FoundationHomeView<Profile: View>: View {
                     genreFeeds.reconcile(selection)
                 }
             }
+            #if os(macOS)
+                // At most five rows. Keep mounted cards through adjacent vertical crossings.
+                // Only a row entering the viewport can start feed or artwork demand.
+                VStack(alignment: .leading, spacing: 28) {
+                    rows
+                }
+            #else
+                rows
+            #endif
             if connectivity.localOnly, let error = primaryGenres.offlineErrorMessage {
                 Text(error).foregroundStyle(.secondary)
             }
@@ -329,6 +365,10 @@ struct FoundationHomeView<Profile: View>: View {
                 Text("Primary Genres").font(.title2.bold())
                 if primaryGenres.isBuilding {
                     ProgressView("Preparing genres…")
+                } else if let error = primaryGenres.errorMessage {
+                    Text(error).foregroundStyle(.secondary)
+                } else if primaryGenres.canRetryPreparation {
+                    Text("Genre preparation was interrupted.").foregroundStyle(.secondary)
                 } else {
                     Text("Genres are prepared automatically for your library.")
                         .foregroundStyle(.secondary)
@@ -463,6 +503,9 @@ private struct FoundationContinueListening: View {
     @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
         @Environment(\.controlActiveState) private var controlActiveState
+        @Environment(\.foundationHomeViewport) private var viewport
+        @Environment(\.foundationHomeMotion) private var motion
+        private var inViewport: Bool { viewport?.visible ?? true }
     #endif
     @Environment(\.foundationHandoff) private var handoff
     let library: any FoundationLibrary
@@ -475,7 +518,10 @@ private struct FoundationContinueListening: View {
     @AppStorage(FoundationHandoffGuidePreference.key) private var guideSuppressed = false
 
     private var active: Bool {
-        isActive && scenePhase == .active && !connectivity.localOnly
+        #if os(macOS)
+            guard inViewport else { return false }
+        #endif
+        return isActive && scenePhase == .active && !connectivity.localOnly
             && !library.listeningActivityScope.isEmpty
     }
 
@@ -515,6 +561,11 @@ private struct FoundationContinueListening: View {
             model.suspend()
             guard discoveryActive, !Task.isCancelled else { return }
             model.removeExpiredActivities()
+            #if os(macOS)
+                // Reconcile any sessions missed while the subscription was suspended.
+                await motion?.waitForIdle()
+                guard discoveryActive, !Task.isCancelled else { return }
+            #endif
             await model.refresh { try await library.remoteListeningActivity() }
             guard discoveryActive, !Task.isCancelled else { return }
             await model.observe(reconcile: { try await library.remoteListeningActivity() }) {
@@ -729,6 +780,111 @@ private struct FoundationContinueListening: View {
 
 }
 
+private struct FoundationHomeGenreHeading: View {
+    let genre: FoundationItem
+    @Binding var openedItem: FoundationItem?
+
+    var body: some View {
+        Button {
+            openedItem = genre
+        } label: {
+            HStack(spacing: 6) {
+                Text(genre.title).font(.title2.bold())
+                Image(systemName: "chevron.right").font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }.frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("See all " + genre.title.lowercased())
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier("home-shelf-" + genre.title)
+    }
+}
+
+#if os(macOS)
+    /// Sleep only the visible tasks that need to start a refresh. An already
+    /// active subscription is not interrupted just because a gesture begins.
+    @MainActor
+    final class FoundationHomeMotion {
+        private var moving = false
+        private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+        func setMoving(_ value: Bool) {
+            moving = value
+            guard !value else { return }
+            let waiting = waiters.values
+            waiters.removeAll()
+            for waiter in waiting { waiter.resume() }
+        }
+
+        func waitForIdle() async {
+            while moving, !Task.isCancelled {
+                let id = UUID()
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { waiters[id] = $0 }
+                } onCancel: {
+                    Task { @MainActor [weak self] in
+                        self?.waiters.removeValue(forKey: id)?.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep one visibility value per shelf. Only the views reading the
+    /// value at render time need to update when a shelf crosses the viewport.
+    @MainActor @Observable
+    final class FoundationHomeViewport {
+        var visible = false
+    }
+
+    extension EnvironmentValues {
+        @Entry var foundationHomeMotion: FoundationHomeMotion? = nil
+        @Entry var foundationHomeViewport: FoundationHomeViewport? = nil
+    }
+
+    private struct FoundationHomeAlbumVisibility: ViewModifier {
+        @State private var viewport = FoundationHomeViewport()
+
+        func body(content: Content) -> some View {
+            content
+                .environment(\.foundationHomeViewport, viewport)
+                .onScrollVisibilityChange(threshold: 0.001) { viewport.visible = $0 }
+                .onDisappear { viewport.visible = false }
+        }
+    }
+#endif
+
+#if os(macOS)
+    /// The visibility boundary owns the request lifetime. Scrolling past a loaded row
+    /// need not repeat the album projection or reconstruct its menu and title views.
+    private struct FoundationHomeShelfDemand: ViewModifier {
+        let active: Bool
+        let revision: String
+        let loaded: Bool
+        let load: @MainActor (UUID) async -> Void
+        @State private var visit = UUID()
+        @Environment(\.foundationHomeMotion) private var motion
+        @Environment(\.foundationHomeViewport) private var viewport
+        private var visible: Bool { viewport?.visible ?? true }
+
+        func body(content: Content) -> some View {
+            let enabled = active && visible
+            content
+                .onChange(of: active) { _, active in
+                    if !active { visit = UUID() }
+                }
+                .onDisappear { visit = UUID() }
+                .task(id: enabled ? revision : nil) {
+                    guard enabled, visible, !Task.isCancelled else { return }
+                    if loaded { await motion?.waitForIdle() }
+                    guard visible, !Task.isCancelled else { return }
+                    await load(visit)
+                }
+        }
+    }
+#endif
+
 private struct FoundationHomeGenreShelf: View {
     @EnvironmentObject private var connectivity: FoundationConnectivity
     @EnvironmentObject private var primaryGenres: FoundationPrimaryGenresModel
@@ -741,7 +897,9 @@ private struct FoundationHomeGenreShelf: View {
     @Binding var openedItem: FoundationItem?
     let feed: FoundationHomeGenreFeeds.Feed
     @ObservedObject var songs: FoundationBrowseModel
-    @State private var isVisible = false
+    #if os(iOS)
+        @State private var isVisible = false
+    #endif
     @State private var retryRevision = 0
 
     private var previewLimit: Int {
@@ -752,8 +910,31 @@ private struct FoundationHomeGenreShelf: View {
         #endif
     }
 
+    private var artworkActive: Bool {
+        #if os(macOS)
+            isActive
+        #else
+            isActive && isVisible
+        #endif
+    }
+
     private var readySongs: [FoundationItem] {
         primaryGenres.readySongs(for: genre, libraryScope: library.primaryGenreIndexScope)
+    }
+
+    private var showsOfflineNotice: Bool {
+        #if os(macOS)
+            if connectivity.localOnly { return false }
+        #endif
+        return songs.hasConnectionIssue && !connectivity.hasConnectionIssue
+    }
+
+    private var showsEmptyMessage: Bool {
+        #if os(macOS)
+            connectivity.localOnly || (songs.loaded && !songs.hasConnectionIssue)
+        #else
+            songs.loaded || connectivity.localOnly
+        #endif
     }
 
     private var displayedAlbums: [FoundationItem] {
@@ -763,27 +944,18 @@ private struct FoundationHomeGenreShelf: View {
     }
 
     var body: some View {
+        let albums = displayedAlbums
         VStack(alignment: .leading, spacing: 12) {
-            Button {
-                openedItem = genre
-            } label: {
-                HStack(spacing: 6) {
-                    Text(genre.title).font(.title2.bold())
-                    Image(systemName: "chevron.right").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }.frame(minHeight: 44)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("See all " + genre.title.lowercased())
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityIdentifier("home-shelf-" + genre.title)
-            if !displayedAlbums.isEmpty {
+            #if os(iOS)
+                FoundationHomeGenreHeading(genre: genre, openedItem: $openedItem)
+            #endif
+            if !albums.isEmpty {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: 16) {
-                        ForEach(Array(displayedAlbums.prefix(previewLimit)), id: \.id) { album in
+                        ForEach(Array(albums.prefix(previewLimit)), id: \.id) { album in
                             FoundationAlbumShelfCard(
                                 item: album, library: library, player: player,
-                                isActive: isActive && isVisible,
+                                isActive: artworkActive,
                                 open: { openedItem = album }, navigate: { openedItem = $0 },
                                 artworkItem: album
                             )
@@ -796,11 +968,12 @@ private struct FoundationHomeGenreShelf: View {
                 .foundationHorizontalScrollIndicators()
                 .foundationMacShelfUnderlap()
             } else if isActive, !connectivity.localOnly, !songs.hasConnectionIssue,
-                songs.errorMessage == nil, songs.isLoading || !songs.loaded
+                songs.errorMessage == nil,
+                songs.needsContentPlaceholder(reservingInitialSpace: true)
             {
-                FoundationLoadingPlaceholder(layout: .albumShelf)
+                FoundationLoadingPlaceholder.homeGenreShelf
             }
-            if songs.hasConnectionIssue, !connectivity.hasConnectionIssue {
+            if showsOfflineNotice {
                 FoundationOfflineNotice()
             }
             if let error = songs.errorMessage, !songs.hasConnectionIssue, !connectivity.localOnly {
@@ -809,27 +982,46 @@ private struct FoundationHomeGenreShelf: View {
                     songs.request(songs.retryRequest)
                     retryRevision += 1
                 }
-            } else if displayedAlbums.isEmpty, songs.loaded || connectivity.localOnly {
+            } else if albums.isEmpty, showsEmptyMessage {
                 Text("No album information is available for these tracks.").foregroundStyle(
                     .secondary)
             }
         }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
-        .task(
-            id: isActive && isVisible
-                ? "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)" : nil
-        ) {
-            guard isActive, isVisible, !Task.isCancelled, !connectivity.localOnly else { return }
-            feed.consumeRefresh(refreshRevision)
-            #if DEBUG
-                await FoundationTrace.withPage(origin: .home, page: .shelf) {
-                    await songs.refreshVisible(allowsNetwork: true, using: loadSongs)
-                }
-            #else
+        #if os(iOS)
+            .onAppear { isVisible = true }
+            .onDisappear { isVisible = false }
+            .task(
+                id: isActive && isVisible
+                    ? "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)" : nil
+            ) {
+                guard isVisible else { return }
+                await refreshSongs()
+            }
+        #else
+            .modifier(
+                FoundationHomeShelfDemand(
+                    active: artworkActive,
+                    revision: "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)",
+                    loaded: songs.loaded, load: { await refreshSongs(visit: $0) }))
+        #endif
+    }
+
+    private func refreshSongs(visit: UUID? = nil) async {
+        guard isActive, !Task.isCancelled, !connectivity.localOnly else { return }
+        feed.consumeRefresh(refreshRevision)
+        #if os(macOS)
+            if let visit {
+                await songs.loadHomePage(visit: visit, allowsNetwork: true, using: loadSongs)
+                return
+            }
+        #endif
+        #if DEBUG
+            await FoundationTrace.withPage(origin: .home, page: .shelf) {
                 await songs.refreshVisible(allowsNetwork: true, using: loadSongs)
-            #endif
-        }
+            }
+        #else
+            await songs.refreshVisible(allowsNetwork: true, using: loadSongs)
+        #endif
     }
 
     private func loadSongs(_ offset: Int) async throws -> FoundationPage {
@@ -844,15 +1036,21 @@ private struct FoundationHomeGenreShelf: View {
 }
 
 /// The history shelf runs only for existing lifecycle/user demand, never a visible timer.
-/// Other shelves keep their existing cache refresh behavior and ownership.
+/// Mac Home validates cached shelves once per visit. iOS retains its visible refresh loop.
 enum FoundationHomeShelfRefresh {
     case history, catalog
 
     @MainActor
     func load(
-        model: FoundationBrowseModel, allowsNetwork: Bool,
+        model: FoundationBrowseModel, allowsNetwork: Bool, visit: UUID? = nil,
         using loader: (Int) async throws -> FoundationPage
     ) async {
+        #if os(macOS)
+            if let visit {
+                await model.loadHomePage(visit: visit, allowsNetwork: allowsNetwork, using: loader)
+                return
+            }
+        #endif
         switch self {
         case .history:
             await model.loadPending(
@@ -880,7 +1078,16 @@ private struct FoundationHomeShelf: View {
     @Binding var openedItem: FoundationItem?
     let loader: (Int) async throws -> FoundationPage
     @EnvironmentObject private var actions: FoundationLibraryActions
-    @State private var isVisible = false
+    @State private var mounted = false
+    #if os(macOS)
+        @Environment(\.foundationHomeViewport) private var viewport
+        private var inViewport: Bool { viewport?.visible ?? true }
+        private var isVisible: Bool { mounted && inViewport }
+        private var albumArtworkActive: Bool { isActive }
+    #else
+        private var isVisible: Bool { mounted }
+        private var albumArtworkActive: Bool { isActive && isVisible }
+    #endif
     @State private var retryRevision = 0
     @State private var consumedRefreshRevision = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -900,12 +1107,21 @@ private struct FoundationHomeShelf: View {
     }
 
     private var favoritesActivation: Bool {
-        isActive && isVisible && scenePhase == .active && !connectivity.localOnly
+        #if os(macOS)
+            isActive && mounted && scenePhase == .active && !connectivity.localOnly
+        #else
+            isActive && isVisible && scenePhase == .active && !connectivity.localOnly
+        #endif
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !connectivity.localOnly || !displayedItems.isEmpty {
+                let showPlaceholder =
+                    isActive && displayedItems.isEmpty && !connectivity.localOnly
+                    && !model.hasConnectionIssue && model.errorMessage == nil
+                    && model.needsContentPlaceholder(reservingInitialSpace: true)
+                let reserveCarousel = showPlaceholder && usesCarouselPlaceholder
                 HStack(spacing: 6) {
                     if !connectivity.localOnly,
                         isFavorites || !displayedItems.isEmpty || model.nextStartIndex != nil
@@ -938,7 +1154,11 @@ private struct FoundationHomeShelf: View {
                     }
                     Spacer(minLength: 0)
                 }
-                if showsTracks {
+                .frame(minHeight: reserveCarousel ? 44 : nil)
+                if reserveCarousel {
+                    FoundationLoadingPlaceholder(
+                        layout: .rows, rowCount: 2, rowSpacing: 8, rowArtworkSize: 64)
+                } else if showsRecentContent {
                     if usesVerticalRecentRows {
                         VStack(spacing: 12) {
                             recentRows
@@ -978,7 +1198,7 @@ private struct FoundationHomeShelf: View {
                                 } else {
                                     FoundationAlbumShelfCard(
                                         item: item, library: library, player: player,
-                                        isActive: isActive && isVisible,
+                                        isActive: albumArtworkActive,
                                         open: { openCatalogItem(row.id) },
                                         navigate: { navigateCatalogItem($0, from: row.id) },
                                         canPerform: { _ in
@@ -999,10 +1219,7 @@ private struct FoundationHomeShelf: View {
                 if model.hasConnectionIssue, !connectivity.hasConnectionIssue {
                     FoundationOfflineNotice()
                 }
-                if isActive, displayedItems.isEmpty, !connectivity.localOnly,
-                    !model.hasConnectionIssue, model.errorMessage == nil,
-                    model.isLoading || !model.loaded
-                {
+                if showPlaceholder, !reserveCarousel {
                     FoundationLoadingPlaceholder(layout: showsTracks ? .rows : .albumShelf)
                 }
                 if let error = model.errorMessage, !model.hasConnectionIssue,
@@ -1028,58 +1245,96 @@ private struct FoundationHomeShelf: View {
         .onAppear {
             // History and collection shelves list entities, never listening events or memberships.
             model.configureCatalogPagination()
-            isVisible = true
+            mounted = true
             #if DEBUG
                 FoundationTrace.event("ui origin=home appeared")
             #endif
         }
         .onDisappear {
-            isVisible = false
+            mounted = false
             refreshOnActivation = true
             #if DEBUG
                 FoundationTrace.event("ui origin=home disappeared")
             #endif
         }
-        .onChange(of: favoritesActivation) { _, active in
+        .onChange(of: isFavorites && favoritesActivation) { _, active in
             if !active { refreshOnActivation = true }
         }
         .onChange(of: actions.favoriteRevision) { _, _ in
+            #if os(macOS)
+                if isFavorites, !isVisible {
+                    refreshOnActivation = true
+                    return
+                }
+            #endif
             if isFavorites, isActive, isVisible, !connectivity.localOnly {
                 model.request(.refresh)
                 retryRevision += 1
             }
         }
-        .task(
-            id: isActive && isVisible && scenePhase == .active
-                ? "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)" : nil
-        ) {
-            guard isActive, isVisible, scenePhase == .active, !Task.isCancelled else { return }
-            if isFavorites, favoritesActivation, refreshOnActivation {
-                refreshOnActivation = false
-                if model.loaded { model.request(.refresh) }
+        #if os(macOS)
+            .modifier(
+                FoundationHomeShelfDemand(
+                    active: isActive && mounted && scenePhase == .active,
+                    revision: "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)",
+                    loaded: model.loaded, load: { await loadShelf(visit: $0) }))
+        #else
+            .task(
+                id: isActive && isVisible && scenePhase == .active
+                    ? "\(refreshRevision):\(retryRevision):\(connectivity.localOnly)" : nil
+            ) {
+                await loadShelf()
             }
-            // This capped preview cannot establish nonmembership from absent rows.
-            model.configureFavoriteObservations(actions)
-            if refreshRevision != consumedRefreshRevision {
-                model.request(.refresh)
-                consumedRefreshRevision = refreshRevision
-            }
-            #if DEBUG
-                await FoundationTrace.withPage(origin: .home, page: .shelf) {
-                    guard isActive, isVisible, !Task.isCancelled else {
-                        return
-                    }
-                    await refreshPolicy.load(
-                        model: model, allowsNetwork: !connectivity.localOnly, using: loader)
-                }
-            #else
+        #endif
+    }
+
+    private func loadShelf(visit: UUID? = nil) async {
+        guard isActive, isVisible, scenePhase == .active, !Task.isCancelled else { return }
+        if isFavorites, favoritesActivation, refreshOnActivation {
+            refreshOnActivation = false
+            if model.loaded { model.request(.refresh) }
+        }
+        // This capped preview cannot establish nonmembership from absent rows.
+        model.configureFavoriteObservations(actions)
+        if refreshRevision != consumedRefreshRevision {
+            model.request(.refresh)
+            consumedRefreshRevision = refreshRevision
+        }
+        #if DEBUG
+            await FoundationTrace.withPage(origin: .home, page: .shelf) {
                 guard isActive, isVisible, !Task.isCancelled else {
                     return
                 }
                 await refreshPolicy.load(
-                    model: model, allowsNetwork: !connectivity.localOnly, using: loader)
-            #endif
-        }
+                    model: model, allowsNetwork: !connectivity.localOnly, visit: visit,
+                    using: loader)
+            }
+        #else
+            guard isActive, isVisible, !Task.isCancelled else {
+                return
+            }
+            await refreshPolicy.load(
+                model: model, allowsNetwork: !connectivity.localOnly, visit: visit, using: loader)
+        #endif
+    }
+
+    private var showsRecentContent: Bool {
+        #if os(macOS)
+            // An empty two-row grid would reserve 136 pt beside a status message.
+            showsTracks && !displayedItems.isEmpty
+        #else
+            showsTracks
+        #endif
+    }
+
+    private var usesCarouselPlaceholder: Bool {
+        #if os(macOS)
+            // The two-row carousel already occupies 136 pt. Place the skeleton
+            // in that slot during initial loading to avoid adding a second strip.
+            showsTracks && !usesVerticalRecentRows
+        #else
+            false
+        #endif
     }
 
     private var usesVerticalRecentRows: Bool {
@@ -1100,8 +1355,14 @@ private struct FoundationHomeShelf: View {
                         playRecent(row.id)
                     } label: {
                         HStack(spacing: 10) {
-                            homeArtwork(
-                                item, library: library, isActive: isActive && isVisible, size: 52)
+                            #if os(macOS)
+                                FoundationHomeHistoryArtwork(
+                                    item: item, library: library, isActive: isActive)
+                            #else
+                                homeArtwork(
+                                    item, library: library, isActive: isActive && isVisible,
+                                    size: 52)
+                            #endif
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.title).font(.body.weight(.medium))
                                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
@@ -1180,6 +1441,20 @@ private struct FoundationHomeShelf: View {
     }
 
 }
+
+#if os(macOS)
+    private struct FoundationHomeHistoryArtwork: View {
+        let item: FoundationItem
+        let library: any FoundationLibrary
+        let isActive: Bool
+        @Environment(\.foundationHomeViewport) private var viewport
+        private var visible: Bool { viewport?.visible ?? true }
+
+        var body: some View {
+            homeArtwork(item, library: library, isActive: isActive && visible, size: 52)
+        }
+    }
+#endif
 
 /// Display supplied album artwork without resolving metadata or changing the source item.
 @MainActor private func homeArtwork(

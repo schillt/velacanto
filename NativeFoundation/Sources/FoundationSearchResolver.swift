@@ -795,27 +795,52 @@ struct FoundationSearchResolver: Sendable {
     }
 
     static func ranked(_ items: [FoundationItem], query: String) -> [FoundationItem] {
-        unique(items).sorted {
-            let left = score($0, query: query)
-            let right = score($1, query: query)
-            if left != right { return left > right }
-            let leftTitle = normalize($0.title)
-            let rightTitle = normalize($1.title)
-            return leftTitle == rightTitle ? key($0) < key($1) : leftTitle < rightTitle
+        let candidates = unique(items)
+        guard candidates.count > 1 else { return candidates }
+        // Offline categories can contain thousands of matches. Compute each score and
+        // folded title once and sort indices instead of moving the full items.
+        let term = normalize(query)
+        var ranks = candidates.indices.map { index in
+            let item = candidates[index]
+            let title = normalize(item.title)
+            let value = score(item, normalizedTitle: title, normalizedQuery: term)
+            return (index: index, title: title, value: value)
         }
+        ranks.sort {
+            if $0.value != $1.value { return $0.value > $1.value }
+            if $0.title != $1.title { return $0.title < $1.title }
+            return key(candidates[$0.index]) < key(candidates[$1.index])
+        }
+        return ranks.map { candidates[$0.index] }
     }
 
     private static func score(_ item: FoundationItem, query: String) -> Int {
-        max(
-            titleScore(item.title, query: query),
-            [item.subtitle, item.artist?.title ?? "", item.album?.title ?? ""].map {
-                min(50, titleScore($0, query: query))
-            }.max() ?? 0)
+        score(item, normalizedTitle: normalize(item.title), normalizedQuery: normalize(query))
+    }
+
+    private static func score(
+        _ item: FoundationItem, normalizedTitle: String, normalizedQuery: String
+    ) -> Int {
+        let primary = titleScore(normalizedTitle: normalizedTitle, normalizedQuery: normalizedQuery)
+        // A metadata match contributes at most 50 points.
+        guard primary < 50, !normalizedQuery.isEmpty else { return primary }
+        var best = primary
+        for field in [item.subtitle, item.artist?.title ?? "", item.album?.title ?? ""] {
+            let value = titleScore(
+                normalizedTitle: normalize(field), normalizedQuery: normalizedQuery)
+            if value >= 50 { return 50 }
+            best = max(best, value)
+        }
+        return best
     }
 
     static func titleScore(_ title: String, query: String) -> Int {
-        let title = normalize(title)
-        let query = normalize(query)
+        titleScore(normalizedTitle: normalize(title), normalizedQuery: normalize(query))
+    }
+
+    private static func titleScore(normalizedTitle title: String, normalizedQuery query: String)
+        -> Int
+    {
         guard !query.isEmpty, !title.isEmpty else { return 0 }
         if title == query { return 100 }
         if title.hasPrefix(query) { return 90 }

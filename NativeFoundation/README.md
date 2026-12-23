@@ -2,9 +2,11 @@
 
 This is the maintained iOS/macOS app for active **0.7.0** development. Read the
 [current handoff](../docs/0.7.0-agent-handoff.md) for exact source, installed review,
-verification, owner acceptance and remaining work. Local source is labeled
-**0.7.0 (322)** for a separate review candidate; earlier build321 acceptance remains
-scoped to its recorded checks. Implementation remains unpublished.
+verification, owner acceptance and remaining work. Normal Mac and designated
+phone review apps are **Release 0.7.0 (342)** from runtime `6bd2568`.
+The project default and separate test identities can still report build322;
+they are not the installed normal app. The existing 0.7 rollout is owner accepted;
+later local amendments remain unpublished and have no new Cloud/TestFlight claim.
 The [0.6 checkpoint](../docs/0.6.0-alpha-checkpoint.md) and older records remain
 historical evidence for their own artifacts.
 
@@ -17,8 +19,9 @@ retain their established suffix.
 
 Playback uses the existing native AVPlayer and Jellyfin delivery path. Native
 Handoff transfers queue, position and playback modes; browsing continuation is
-separate when playback is inactive. Browser/other-client continuation remains a
-separate uncompiled prototype outside this checkpoint. Detailed diagnostics and
+separate when playback is inactive. Continue Listening from other Jellyfin clients
+is implemented and owner accepted within the recorded reporting/server limits.
+This acceptance remains separate from bidirectional native Handoff. Detailed diagnostics and
 synthetic fixtures remain DEBUG-only. Optional iCloud application-data sync is
 off by default; do not introduce synchronized development/output paths.
 

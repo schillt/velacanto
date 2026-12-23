@@ -92,6 +92,14 @@
     struct FoundationLoadTiming: Sendable {
         @TaskLocal static var current: FoundationLoadTiming?
         enum Category: String { case artwork, catalog, snapshot }
+        // Diagnostic categories only; never caller-provided text or request values.
+        enum Purpose: String, Sendable, CaseIterable {
+            case artwork, lyrics, artists, genres, playlistTracks, recentMusicSuggestions
+            case other, search, artistAlbums, genreAlbums, homeHistory, homeFavorites
+            case recentAlbums, albums, albumTracks, recentTracks, songs
+            case primaryGenreCensus, primaryGenreSongs, primaryGenreCollections
+        }
+        @TaskLocal static var requestPurpose: Purpose? = nil
         enum Stage: String {
             case cacheReadStarted, cacheReadFinished, requestStarted, responseReceived
             case decodeStarted, decodeFinished, published, persistStarted, persistFinished
@@ -100,17 +108,20 @@
         private let operation = UUID().uuidString
         private let started = ContinuousClock.now
         private let context: String
+        private let journal: FoundationJournal
 
-        init(_ category: Category) {
+        init(_ category: Category, journal: FoundationJournal = .shared) {
             self.category = category
+            self.journal = journal
             context = FoundationTrace.fields
         }
 
-        func record(_ stage: Stage) {
+        func record(_ stage: Stage, purpose: Purpose? = nil) {
             let elapsed = started.duration(to: .now).components
             let milliseconds = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
-            FoundationJournal.shared.record(
+            journal.record(
                 "timing category=\(category.rawValue) operation=\(operation) stage=\(stage.rawValue) elapsedMs=\(milliseconds) \(context)"
+                    + (purpose.map { " purpose=\($0.rawValue)" } ?? "")
             )
         }
     }

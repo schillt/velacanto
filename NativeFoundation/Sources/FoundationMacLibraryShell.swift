@@ -1,6 +1,7 @@
 import SwiftUI
 
 #if os(macOS)
+    import Combine
 
     struct FoundationMacScrolledHeaderPreference: PreferenceKey {
         static let defaultValue: [String: Bool] = [:]
@@ -151,13 +152,8 @@ import SwiftUI
         @FocusState private var searchFocused: Bool
         @State private var columnVisibility = NavigationSplitViewVisibility.all
         @State private var sidebarWidth = FoundationMacLayout.defaultSidebarWidth
-        @State private var headerScrollByItem: [String: Bool] = [:]
         private var rootHeaderOwnerID: String {
             "root-\(selection.rawValue)-\(libraryNavigationID)-\(navigationRevision)"
-        }
-        private var headerScrolled: Bool {
-            let owner = navigation.path.last?.headerOwnerID ?? rootHeaderOwnerID
-            return headerScrollByItem[owner] ?? false
         }
         @Environment(\.foundationHandoff) private var handoff
         @Binding var playbackInset: CGFloat
@@ -329,9 +325,6 @@ import SwiftUI
                 value: columnVisibility
             )
             .frame(minWidth: FoundationMacLayout.minimumSplitWidth, minHeight: 480)
-            .onPreferenceChange(FoundationMacScrolledHeaderPreference.self) {
-                headerScrollByItem = $0
-            }
             // Album/artist routes already keep their revealed native title item mounted.
             // Other routes need a real location item, including roots without any actions.
             .toolbar {
@@ -351,7 +344,11 @@ import SwiftUI
             .toolbarBackground(.ultraThinMaterial, for: .windowToolbar)
             // The noninteractive overlay reveals frost on scroll without toggling the toolbar.
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-            .overlay(alignment: .top) {
+            // Only the frost overlay depends on the active route's scroll state.
+            // Crossing the top edge must not rebuild the split view and its content.
+            .overlayPreferenceValue(FoundationMacScrolledHeaderPreference.self) { states in
+                let owner = navigation.path.last?.headerOwnerID ?? rootHeaderOwnerID
+                let headerScrolled = states[owner] ?? false
                 GeometryReader { geometry in
                     Rectangle().fill(.ultraThinMaterial)
                         .frame(height: geometry.safeAreaInsets.top + 32)
@@ -753,6 +750,87 @@ import SwiftUI
         }
     }
 
+    /// The two native wait states share one deadline for each uninterrupted play request.
+    struct FoundationMacPlaybackCue: Equatable {
+        struct Window: Equatable {
+            let entry: UUID
+            let generation: UInt64
+            let deadline: ContinuousClock.Instant
+        }
+
+        private(set) var window: Window?
+        private var revealed = false
+
+        mutating func observe(
+            _ state: FoundationPlayer.State, wantsPlayback: Bool, entry: UUID?,
+            generation: UInt64, now: ContinuousClock.Instant
+        ) {
+            guard wantsPlayback, let entry, state == .loading || state == .waiting else {
+                window = nil
+                revealed = false
+                return
+            }
+            guard window?.entry != entry || window?.generation != generation else { return }
+            window = Window(
+                entry: entry, generation: generation, deadline: now.advanced(by: .seconds(3)))
+            revealed = false
+        }
+
+        mutating func reveal(_ expected: Window, now: ContinuousClock.Instant) {
+            guard window == expected, now >= expected.deadline else { return }
+            revealed = true
+        }
+
+        func text(
+            _ state: FoundationPlayer.State, subtitle: String, wantsPlayback: Bool,
+            entry: UUID?, generation: UInt64
+        ) -> String {
+            switch state {
+            case .playing: return subtitle
+            case .loading, .waiting:
+                guard wantsPlayback, revealed, let window, window.entry == entry,
+                    window.generation == generation
+                else { return subtitle }
+                return state.label
+            default: return state.label
+            }
+        }
+    }
+
+    private struct FoundationMacTrackSubtitle: View {
+        let player: FoundationPlayer
+        let subtitle: String
+        let state: FoundationPlayer.State
+        @State private var cue = FoundationMacPlaybackCue()
+
+        var body: some View {
+            let window = cue.window
+            Text(
+                cue.text(
+                    state, subtitle: subtitle, wantsPlayback: player.wantsPlayback,
+                    entry: player.selectedEntryID, generation: player.continuationGeneration)
+            )
+            // Observe discrete transitions, including pause/resume within one render pass.
+            .onReceive(player.$state.combineLatest(player.$wantsPlayback, player.$selectedEntryID))
+            {
+                state, wantsPlayback, entry in
+                var next = cue
+                next.observe(
+                    state, wantsPlayback: wantsPlayback, entry: entry,
+                    generation: player.continuationGeneration, now: .now)
+                if next != cue { cue = next }
+            }
+            .task(id: window) {
+                guard let window else { return }
+                do { try await Task.sleep(until: window.deadline, clock: .continuous) } catch {
+                    return
+                }
+                guard !Task.isCancelled, cue.window == window else { return }
+                cue.reveal(window, now: .now)
+            }
+        }
+    }
+
     struct FoundationMacPlaybackTimeline<Artwork: View>: View {
         @ObservedObject var player: FoundationPlayer
         let item: FoundationItem
@@ -801,8 +879,11 @@ import SwiftUI
                     Button(action: showTrackMenu) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title).font(.callout.weight(.medium)).lineLimit(1)
-                            Text(state == .playing ? item.subtitle : state.label)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            FoundationMacTrackSubtitle(
+                                player: player, subtitle: item.subtitle, state: state
+                            )
+                            .id(ObjectIdentifier(player))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())

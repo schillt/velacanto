@@ -3,55 +3,127 @@ import XCTest
 
 // Methods retain FoundationDownloadsUITests selectors across source organization.
 extension FoundationDownloadsUITests {
-    @objc func testSharedArtistPlaylistAndDistinctGenreArtworkSources() {
-        let app = launch(.init(productionShell: true, artworkCache: true))
-        func counts(_ expected: String) {
-            app.buttons["Read artwork counts"].tap()
-            let label = app.staticTexts["fixture-artwork-counts"]
-            let predicate = NSPredicate(format: "label CONTAINS %@", expected)
-            XCTAssertEqual(
-                XCTWaiter.wait(
-                    for: [XCTNSPredicateExpectation(predicate: predicate, object: label)],
-                    timeout: 5), .completed)
+    struct ArtworkSample {
+        let albumTiers: [Int]
+        let loads: Set<String>
+        let requests: [String]
+
+        func requestsFor(_ kind: String, pixels: Int) -> Int {
+            guard let first = loads.first(where: { $0.hasPrefix(kind + " ") }),
+                let identity = first.split(separator: " ").dropFirst().first
+            else { return 0 }
+            return requests.filter { $0 == "\(kind) \(identity) \(pixels)" }.count
         }
-        func tab(_ title: String) { selectTab(title, in: app) }
-        tab("Home")
-        counts("Album 1")
-        tapNativeChrome(app.buttons["fixture-build-primary-genres"], in: app)
-        let genre = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Fixture Genre")
+    }
+
+    // Compare the actual provider loads by cache identity and rendition. A larger
+    // rendition can satisfy a smaller request, while the reverse requires a load.
+    func artworkSample(
+        _ stage: String, in app: XCUIApplication, albums expectedAlbums: [Int]? = nil,
+        artist: Int = 0, playlist: Int = 0, genre: Int = 0
+    ) throws -> ArtworkSample {
+        openAlphabetFixtureControls(app)
+        defer { closeAlphabetFixtureControls(app) }
+        let label = app.staticTexts["fixture-artwork-counts"]
+        app.buttons["Read artwork counts"].tap()
+        let sampled = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value BEGINSWITH %@", "sample\n"), object: label)
+        XCTAssertEqual(XCTWaiter.wait(for: [sampled], timeout: 6), .completed)
+        let detail = try XCTUnwrap(label.value as? String)
+        captureDiagnosticText(stage, label.label + "\n" + detail)
+        let rows = detail.components(separatedBy: "\n").dropFirst()
+        let loads = rows.filter { $0.hasPrefix("load ") }.map { String($0.dropFirst(5)) }
+        let requests = rows.filter { $0.hasPrefix("request ") }.map { String($0.dropFirst(8)) }
+        // The two Home shelves load independently. A full card already
+        // loading at 640 can serve the 160 request. A tile cannot serve 640.
+        let firstAlbum = try XCTUnwrap(loads.first { $0.hasPrefix("album ") })
+        let albums = expectedAlbums ?? (firstAlbum.hasSuffix(" 640") ? [640] : [160, 640])
+        XCTAssertEqual(
+            label.label,
+            "Album \(albums.count), Artist \(artist), Playlist \(playlist), Genre \(genre)")
+        XCTAssertEqual(loads.count, albums.count + artist + playlist + genre)
+        XCTAssertEqual(Set(loads).count, loads.count, "Repeated load for the same artwork tier")
+        var identities: Set<String> = []
+        for kind in ["album", "artist", "playlist", "genre"] {
+            let matches = loads.filter { $0.hasPrefix(kind + " ") }
+            guard !matches.isEmpty else { continue }
+            let keys = Set(matches.compactMap { $0.split(separator: " ").dropFirst().first })
+            XCTAssertEqual(keys.count, 1, "All \(kind) loads must share one fixture identity")
+            let key = try XCTUnwrap(keys.first)
+            XCTAssertTrue(identities.insert(String(key)).inserted, "Distinct sources aliased")
+            let sizes = matches.compactMap { $0.split(separator: " ").last.flatMap { Int($0) } }
+            XCTAssertTrue(sizes.allSatisfy { [160, 640, 1280, 2048].contains($0) })
+            if kind == "album" { XCTAssertEqual(sizes.sorted(), albums) }
+            if kind == "artist" { XCTAssertEqual(sizes, [640]) }
+        }
+        XCTAssertTrue(Set(loads).isSubset(of: Set(requests)), "Unattributed provider load")
+        let sample = ArtworkSample(albumTiers: albums, loads: Set(loads), requests: requests)
+        XCTAssertGreaterThan(sample.requestsFor("album", pixels: 160), 0)
+        XCTAssertGreaterThan(sample.requestsFor("album", pixels: 640), 0)
+        return sample
+    }
+
+    @objc func testSharedArtistPlaylistAndDistinctGenreArtworkSources() throws {
+        continueAfterFailure = false
+        let app = launch(
+            .init(
+                productionShell: true, artworkCache: true, compactFixtureControls: true,
+                automaticGenres: true, fixedGenreFreshnessClock: true))
+        selectTab("Home", in: app)
+        let album = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Fixture Album")
         ).firstMatch
-        tab("New")
-        for _ in 0..<12 {
-            if genre.exists && genre.isHittable { break }
-            scrollContent(in: app)
-        }
-        XCTAssertTrue(genre.exists && genre.isHittable)
-        counts("Album 1")
-        counts("Genre 0")
-        capture("New genre representative reuses album without aliasing genre Primary", in: app)
-        tab("Library")
-        tapVisible(
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Artists")).firstMatch,
-            in: app)
+        reveal(album, in: app)
+        XCTAssertTrue(album.isHittable)
+        let home = try artworkSample("Home album tiers", in: app)
+        selectTab("New", in: app)
+        let genre = app.buttons["Fixture Genre"]
+        reveal(genre, in: app)
+        XCTAssertTrue(genre.isHittable)
+        // The representative fills the real card, whose width varies by layout.
+        let width = try XCTUnwrap(genre.screenshot().image.cgImage).width
+        XCTAssertGreaterThan(width, 0)
+        let target = [160, 640, 1280, 2048].first { $0 >= width } ?? 2048
+        let tiers = target > 640 ? home.albumTiers + [target] : home.albumTiers
+        let new = try artworkSample(
+            "New genre album tiers", in: app, albums: tiers, artist: 1)
+        XCTAssertTrue(home.loads.isSubset(of: new.loads))
+        XCTAssertGreaterThan(
+            new.requestsFor("album", pixels: target), home.requestsFor("album", pixels: target))
+        capture("New genre representative uses album without aliasing genre Primary", in: app)
+
+        selectTab("Library", in: app)
+        tapVisibleCenter(app.buttons["library-category-artists"], in: app)
         XCTAssertTrue(app.navigationBars["Artists"].waitForExistence(timeout: 5))
-        counts("Artist 1")
+        let artist = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Fixture Artist")
+        ).firstMatch
+        XCTAssertTrue(artist.waitForExistence(timeout: 5) && artist.isHittable)
+        let artists = try artworkSample(
+            "Shared artist tiers", in: app, albums: tiers, artist: 1)
+        XCTAssertEqual(artists.loads, new.loads)
+        XCTAssertGreaterThan(
+            artists.requestsFor("artist", pixels: 160), new.requestsFor("artist", pixels: 160))
         capture("Shared artist artwork", in: app)
-        app.navigationBars.buttons.firstMatch.tap()
-        tapVisible(
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Playlists"))
-                .firstMatch, in: app)
+        tapGenreNavigationButton("BackButton", on: "Artists", in: app)
+        tapVisibleCenter(app.buttons["library-category-playlists"], in: app)
         XCTAssertTrue(app.navigationBars["Playlists"].waitForExistence(timeout: 5))
-        counts("Playlist 1")
+        XCTAssertTrue(app.buttons["View Fixture Playlist"].waitForExistence(timeout: 5))
+        let playlists = try artworkSample(
+            "Shared playlist tiers", in: app, albums: tiers, artist: 1, playlist: 1)
+        XCTAssertTrue(artists.loads.isSubset(of: playlists.loads))
         capture("Shared playlist artwork", in: app)
-        app.navigationBars.buttons.firstMatch.tap()
-        tab("Search")
+        tapGenreNavigationButton("BackButton", on: "Playlists", in: app)
+
+        selectTab("Search", in: app)
         if app.buttons["search-dismiss-keyboard"].exists {
             app.buttons["search-dismiss-keyboard"].tap()
         }
         XCTAssertFalse(app.buttons["primary-genres-build"].exists)
         XCTAssertTrue(app.buttons["Fixture Genre"].waitForExistence(timeout: 5))
-        counts("Genre 1")
+        let search = try artworkSample(
+            "Search genre Primary", in: app, albums: tiers, artist: 1, playlist: 1, genre: 1)
+        XCTAssertTrue(playlists.loads.isSubset(of: search.loads))
         capture("Search genre Primary shares its identity independently of New", in: app)
     }
 
@@ -87,9 +159,35 @@ extension FoundationDownloadsUITests {
                 .firstMatch.exists)
         capture("Automatic genres browse without maintenance in Search and Library", in: app)
         openGenreLibrarySettings(in: app)
-        XCTAssertTrue(app.buttons["settings-rebuild-genres"].waitForExistence(timeout: 5))
-        capture("Genre maintenance remains in Library Settings", in: app)
+        XCTAssertTrue(
+            app.descendants(matching: .any)["settings-genres-last-updated"]
+                .waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["settings-rebuild-genres"].exists)
+        XCTAssertFalse(app.buttons["settings-refresh-library"].exists)
+        capture("Library Settings shows the completed automatic genre update", in: app)
         closeGenreLibrarySettings(in: app)
+    }
+
+    @objc func testOpeningGenresPreparesMissingIndexWithoutLaunchPreparation() {
+        continueAfterFailure = false
+        let app = launch(
+            .init(productionShell: true, compactFixtureControls: true, primaryGenres: true))
+        selectTab("Library", in: app)
+        readGenreCounts("metadata 0 returned 0", in: app)
+        tapVisibleCenter(app.buttons["library-category-genres"], in: app)
+        XCTAssertTrue(app.navigationBars["Genres"].waitForExistence(timeout: 5))
+        let genre = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Fixture Genre")
+        ).firstMatch
+        XCTAssertTrue(genre.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Rebuild Genres"].exists)
+        let appSize = app.frame.size
+        let window = app.windows.firstMatch
+        let windowSize = window.exists ? window.frame.size : nil
+        let windowDescription = windowSize.map { "\($0.width) × \($0.height) pt" } ?? "unavailable"
+        captureDiagnosticText(
+            "Genres viewport",
+            "App \(appSize.width) × \(appSize.height) pt\nFirst scene window \(windowDescription)")
     }
 
     private func openGenreLibrarySettings(in app: XCUIApplication) {
@@ -100,63 +198,56 @@ extension FoundationDownloadsUITests {
         XCTAssertTrue(app.navigationBars["Library Settings"].waitForExistence(timeout: 5))
     }
 
-    private func closeGenreLibrarySettings(in app: XCUIApplication) {
-        tapNativeChrome(app.navigationBars["Library Settings"].buttons.firstMatch, in: app)
-        XCTAssertTrue(app.navigationBars["Profile & Settings"].waitForExistence(timeout: 5))
-        tapNativeChrome(app.navigationBars["Profile & Settings"].buttons["Done"], in: app)
+    private func tapGenreNavigationButton(
+        _ name: String, on screen: String, in app: XCUIApplication
+    ) {
+        XCTAssertTrue(app.navigationBars[screen].exists)
+        tapNativeChrome(mainWindow(in: app).buttons[name], in: app)
     }
 
-    @objc func testExplicitPrimaryGenreBuildCancelLateResponseAndSharedSearchLibrarySnapshot() {
+    private func closeGenreLibrarySettings(in app: XCUIApplication) {
+        tapGenreNavigationButton("BackButton", on: "Library Settings", in: app)
+        XCTAssertTrue(app.navigationBars["Profile & Settings"].waitForExistence(timeout: 5))
+        tapGenreNavigationButton("Done", on: "Profile & Settings", in: app)
+    }
+
+    private func readGenreCounts(_ expected: String, in app: XCUIApplication, release: Bool = false)
+    {
+        openAlphabetFixtureControls(app)
+        if release { app.buttons["Release primary genre metadata"].tap() }
+        let counts = app.staticTexts["fixture-primary-genre-counts"]
+        XCTAssertFalse(
+            counts.exists && counts.label == expected, "A new fixture sample is required")
+        app.buttons["Read primary genre counts"].tap()
+        let proof = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", expected), object: counts)
+        XCTAssertEqual(XCTWaiter.wait(for: [proof], timeout: 5), .completed)
+        closeAlphabetFixtureControls(app)
+    }
+
+    @objc func testCancelledAutomaticGenrePreparationRetriesFromGenresAndIgnoresLateResponse() {
         continueAfterFailure = false
         let app = launch(
             .init(
                 productionShell: true, compactFixtureControls: true, primaryGenres: true,
-                heldPrimaryGenreMetadata: true))
-        selectTab("Search", in: app)
-        if app.buttons["search-dismiss-keyboard"].exists {
-            app.buttons["search-dismiss-keyboard"].tap()
-        }
-        XCTAssertFalse(app.buttons["primary-genres-build"].exists)
-        XCTAssertFalse(app.buttons["Fixture Genre"].exists)
-
-        func reads(_ expected: String, release: Bool = false) {
-            openAlphabetFixtureControls(app)
-            if release { app.buttons["Release primary genre metadata"].tap() }
-            app.buttons["Read primary genre counts"].tap()
-            let proof = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "label == %@", expected),
-                object: app.staticTexts["fixture-primary-genre-counts"])
-            XCTAssertEqual(XCTWaiter.wait(for: [proof], timeout: 5), .completed)
-            closeAlphabetFixtureControls(app)
-        }
-
-        reads("metadata 0 returned 0")
+                heldPrimaryGenreMetadata: true, automaticGenres: true,
+                fixedGenreFreshnessClock: true))
         openGenreLibrarySettings(in: app)
-        tapNativeChrome(app.buttons["settings-rebuild-genres"], in: app)
-        XCTAssertTrue(app.buttons["settings-cancel-genres"].waitForExistence(timeout: 5))
+        let cancel = app.buttons["settings-cancel-genres"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["0 songs checked"].exists)
+        tapNativeChrome(cancel, in: app)
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["settings-rebuild-genres"].exists)
+        XCTAssertFalse(app.buttons["settings-refresh-library"].exists)
         closeGenreLibrarySettings(in: app)
-        reads("metadata 1 returned 0")
-        openGenreLibrarySettings(in: app)
-        tapNativeChrome(app.buttons["settings-cancel-genres"], in: app)
-        XCTAssertTrue(app.buttons["settings-rebuild-genres"].isEnabled)
-        closeGenreLibrarySettings(in: app)
-        selectTab("Search", in: app)
-        XCTAssertFalse(app.buttons["Fixture Rare Genre"].exists)
-        XCTAssertFalse(app.buttons["primary-genres-cancel"].exists)
-
-        openGenreLibrarySettings(in: app)
-        tapNativeChrome(app.buttons["settings-rebuild-genres"], in: app)
-        let completed = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "enabled == true"),
-            object: app.buttons["settings-rebuild-genres"])
-        XCTAssertEqual(XCTWaiter.wait(for: [completed], timeout: 5), .completed)
-        closeGenreLibrarySettings(in: app)
+        readGenreCounts("metadata 1 returned 0", in: app)
         selectTab("Library", in: app)
         tapVisible(app.buttons["library-category-genres"], in: app)
         XCTAssertTrue(
             app.descendants(matching: .any)["library-index-genre"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["primary-genres-build"].exists)
+        XCTAssertFalse(app.buttons["Fixture Rare Genre"].exists)
+        tapVisible(app.buttons["primary-genres-retry"], in: app)
         let libraryGenre = app.buttons.matching(
             NSPredicate(
                 format: "label == %@ OR label BEGINSWITH %@",
@@ -170,7 +261,7 @@ extension FoundationDownloadsUITests {
         ).firstMatch
         XCTAssertTrue(other.exists)
         XCTAssertFalse(app.staticTexts["Fixture Rare Genre"].exists)
-        reads("metadata 2 returned 2", release: true)
+        readGenreCounts("metadata 2 returned 2", in: app, release: true)
         XCTAssertTrue(libraryGenre.exists)
         XCTAssertFalse(
             app.staticTexts["Fixture Rare Genre"].exists,
@@ -182,8 +273,10 @@ extension FoundationDownloadsUITests {
         XCTAssertTrue(app.buttons["Fixture Genre"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Fixture Other Genre"].exists)
         XCTAssertFalse(app.buttons["Fixture Rare Genre"].exists)
-        reads("metadata 2 returned 2")
-        capture("Settings-only genre maintenance shares one Search and Library snapshot", in: app)
+        readGenreCounts("metadata 2 returned 2", in: app)
+        capture(
+            "Cancelled preparation recovers from Genres and shares one Search and Library snapshot",
+            in: app)
     }
 
     @objc func testPrimaryGenreSeededQueryClearsAndColdDownloadedDestinationUsesCanonicalSongs() {
@@ -191,7 +284,8 @@ extension FoundationDownloadsUITests {
         let app = launch(
             .init(
                 productionShell: true, canonicalDownloadState: "full", compactFixtureControls: true,
-                primaryGenres: true, primaryGenreScopedQuery: true, automaticGenres: true))
+                primaryGenres: true, primaryGenreScopedQuery: true, automaticGenres: true,
+                fixedGenreFreshnessClock: true))
         selectTab("Search", in: app)
         if app.buttons["search-dismiss-keyboard"].exists {
             app.buttons["search-dismiss-keyboard"].tap()
@@ -242,6 +336,7 @@ extension FoundationDownloadsUITests {
         app.launch()
         XCTAssertTrue(app.staticTexts["Canonical fixture ready"].waitForExistence(timeout: 15))
         selectTab("Library", in: app)
+        readGenreCounts("metadata 0 returned 0", in: app)
         tapVisible(app.buttons["library-category-genres"], in: app)
         let restored = app.buttons.matching(
             NSPredicate(
@@ -250,12 +345,8 @@ extension FoundationDownloadsUITests {
         ).firstMatch
         XCTAssertTrue(restored.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["primary-genres-build"].exists)
+        readGenreCounts("metadata 1 returned 1", in: app)
         openAlphabetFixtureControls(app)
-        app.buttons["Read primary genre counts"].tap()
-        let noScan = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "metadata 0 returned 0"),
-            object: app.staticTexts["fixture-primary-genre-counts"])
-        XCTAssertEqual(XCTWaiter.wait(for: [noScan], timeout: 5), .completed)
         app.switches["Simulate unavailable network"].switches.firstMatch.tap()
         closeAlphabetFixtureControls(app)
         tapVisible(restored, in: app)
@@ -268,6 +359,7 @@ extension FoundationDownloadsUITests {
         XCTAssertFalse(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Primary Song 2"))
                 .firstMatch.exists, "Offline destination contains only ready canonical members")
+        readGenreCounts("metadata 1 returned 1", in: app)
         capture("Cold downloaded primary genre resolves songs without a prior album page", in: app)
     }
 
@@ -304,7 +396,9 @@ extension FoundationDownloadsUITests {
                 capture("Home \(title) populated preview pass \(pass)", in: app)
             }
             if pass == 0 {
-                if !app.tabBars.buttons["Library"].exists {
+                // Expand a minimized tab bar only when it exposes Home.
+                // On Duo, selectTab resolves both controls outside the tab bar.
+                if app.tabBars.buttons["Home"].exists && !app.tabBars.buttons["Library"].exists {
                     tapNativeChrome(app.tabBars.buttons["Home"], in: app)
                 }
                 selectTab("Library", in: app)
@@ -400,7 +494,7 @@ extension FoundationDownloadsUITests {
         let app = launch(
             .init(
                 productionShell: true, canonicalDownloadState: "full", compactFixtureControls: true,
-                primaryGenres: true, automaticGenres: true))
+                primaryGenres: true, automaticGenres: true, fixedGenreFreshnessClock: true))
         selectTab("Search", in: app)
         if app.buttons["search-dismiss-keyboard"].exists {
             app.buttons["search-dismiss-keyboard"].tap()
@@ -422,7 +516,9 @@ extension FoundationDownloadsUITests {
         let pin = app.buttons["Pin"]
         XCTAssertTrue(pin.waitForExistence(timeout: 5))
         pin.tap()
-        tapNativeChrome(app.navigationBars["Genres"].buttons.firstMatch, in: app)
+        tapGenreNavigationButton("BackButton", on: "Genres", in: app)
+        XCTAssertTrue(app.buttons["library-category-genres"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Pinned"].exists)
         let pinned = app.buttons["Fixture Genre"]
         tapVisible(pinned, in: app)
         XCTAssertTrue(

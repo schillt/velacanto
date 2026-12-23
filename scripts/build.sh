@@ -171,6 +171,7 @@ required = {
     "testHandoffWaitsForLateRemoteRequestAndItsRelease",
     "testHeldRevocationDoesNotDelayLocalModelSignOut",
     "testHostUsesIsolatedIdentityAndHasNoNativeEntryPoints",
+    "testIncompleteOriginalMP3CannotPublishStaticURLFromIsolationHost",
     "testInventoryKeepsVerifiedAudioWithoutRepublishingUnchangedManifest",
     "testInventoryPersistsActualAudioAndArtworkCollection",
     "testInventoryPublishesEmptyManifestOnceAndOtherCollectorsStillSave",
@@ -307,10 +308,12 @@ search_required = {
     "FoundationCatalogSourceTests/testRetiredFallbackCannotPublishLatePage",
     "FoundationCatalogSourceTests/testSearchFallbackContinuationOwnsItsCursorAndRetainsProviderRows",
     "FoundationComposedCatalogModelTests/testCappedSearchSourceRoundTripCannotExposeAnotherRead",
+    "FoundationComposedCatalogModelTests/testLocalFirstSearchFindsOnlyIndexedMatchWithoutRemoteRead",
     "FoundationComposedCatalogModelTests/testSearchFilterRoundTripPreservesSeedCoverage",
     "FoundationComposedCatalogModelTests/testSearchFilterSuspensionDrainsAndRejectsLateFallbackThenRetriesSameCursor",
     "FoundationComposedCatalogModelTests/testSearchSourceRoundTripRetainsContinuedRowsAndCursorWithoutReads",
     "FoundationSearchResolverTests/testEmptyCategoryContinuationEntryVisibility",
+    "FoundationSearchResolverTests/testRankingKeepsFirstOccurrenceAndBreaksFoldedTitleTiesByKindAndID",
     "FoundationSearchResolverTests/testEmptyOriginalSeedWithoutFallbackContinuesExplicitly",
     "FoundationSearchResolverTests/testNativeEmptyFallbackSeedMakesOneExplicitReadAndClearsNotice",
     "FoundationSearchResolverTests/testNativeFilteredPageRetainsContinuationWithoutWalking",
@@ -318,6 +321,272 @@ search_required = {
     "FoundationSearchResolverTests/testNativeRetirementRejectsLateFallbackResult",
 }
 expected.update(search_required)
+genre_demand_required = {
+    "FoundationPrimaryGenresTests/testGenreDemandCoalescesWindowsAndRetainsSavedIndexOnFailure",
+    "FoundationPrimaryGenresTests/testGenreDemandDetectsChangedThirdTagWhenPreviousPrimaryChoicesMatch",
+    "FoundationPrimaryGenresTests/testGenreDemandLegacyRecordUpgradesOnceAndMalformedCursorRetainsPreviousIndex",
+    "FoundationPrimaryGenresTests/testGenreDemandOfflineAndLibrarySwitchRejectLateProbe",
+    "FoundationPrimaryGenresTests/testGenreDemandRebuildsSameVersionChangedTotalFromReceivedFirstPage",
+    "FoundationPrimaryGenresTests/testGenreDemandRecoversMissingIndexAndHonorsCancellation",
+    "FoundationPrimaryGenresTests/testGenreDemandExplainsIncompleteCensusWithoutPublishingOrLeakingMetadata",
+    "FoundationPrimaryGenresTests/testCaseOnlyGenreNamesChooseStableSpellingAndKeepRawFreshnessEvidence",
+    "FoundationPrimaryGenresTests/testGenreAliasesWithinSongAndAcrossPagesUseOneScopedSummaryAndStableRefresh",
+    "FoundationPrimaryGenresTests/testGenreSummaryRejectsMissingDuplicateWrongKindAndIncompleteAuthority",
+    "FoundationPrimaryGenresTests/testGenreDemandReusesCurrentRecordAndRotatesChecksAcrossPages",
+}
+expected.update(genre_demand_required)
+# Native removal authority and interrupted retry must execute on both platforms.
+download_required = {
+    "FoundationDownloadsTests/testFinalizedPartialIssuedAliasUsesPinnedNamespaceForRemoval",
+    "FoundationDownloadsTests/testColdPartialRemoveAllJoinsRetirementBeforeReportingSuccess",
+    "FoundationDownloadsTests/testColdPartialRemoveAllRejectsUnprovedRetirement",
+    "FoundationDownloadsTests/testColdPartialRemoveAllCannotPublishAfterOwnerRetires",
+    "FoundationDownloadsTests/testPartialNativeRetirementRequiresFinalityAndPreservesFailedCompletionAuthority",
+    "FoundationDownloadsTests/testCancelledAllocatedNativeTransferCleansPartialBeforeRetryBecomesReady",
+    "FoundationDownloadsTests/testNativeAbsenceRejectsIssuedAliasWhileCompletedBookmarkTargetExists",
+    "FoundationDownloadsTests/testInterruptedNativeAliasAbsenceRetiresReceiptAndAllowsFreshAllocation",
+    "FoundationDownloadsTests/testDerivedMembershipKeepsVisibilityReadinessAndCanonicalMembershipLive",
+    "FoundationDownloadsTests/testOfflineCategoryUsesOneLiveProjectionForSearchAndSeed",
+    "FoundationDownloadsTests/testOfflineOverviewProjectsContainersOnceButReadsCurrentMembership",
+    "FoundationDownloadsTests/testOfflineOverviewRejectsStaleScopeCancellationAndChangedVisibility",
+    "FoundationDownloadsTests/testDerivedMembershipOwnerRemovalRollbackAndAccountIsolation",
+    "FoundationDownloadsTests/testRequestedDerivedMembershipCapsEmptyMissesAndKeepsUncachedFallbackCurrent",
+    "FoundationDownloadsTests/testHeldArtworkTransferUsesRemainingSharedAlbumUntilFinalExclusion",
+}
+expected.update(download_required)
+# Playlist detail search retains complete ordinary membership and joins current load ownership.
+playlist_search_required = {
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchPreservesOrdinalsDuplicateMembershipAndOrdinaryQueueMapping",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchMatchesVisibleTrackMetadataWithoutReplacingTokens",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchCompletesOnlyCurrentOwnerAndRejectsNonadvancingPage",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchHasFiniteMembershipLimitAndOfflineDoesNotFetch",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchJoinsRetainedRefreshAndCompletesLaterMatch",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistSearchRetainedRefreshRespectsCancellationFailureAndOwnerReset",
+    "FoundationCollectionOccurrenceIdentityTests/testPlaylistAppearanceRefreshRearmsAlreadyCompletedSearchOnce",
+    "FoundationCollectionOccurrenceIdentityTests/testCancelledSearchWaiterDoesNotCancelAnotherConsumersInitialPage",
+}
+expected.update(playlist_search_required)
+# Artwork presentation must retain previews and protected account-scoped delivery.
+artwork_required = {
+    "FoundationDownloadsTests/testRecreatedCoverKeepsRenderedLeafWhileReleasedPreviewUpgradesToFull",
+    "FoundationDownloadsTests/testTwentyFourCoverWorkingSetRecreationDrawsBeforeAsyncDiskRead",
+    "FoundationDownloadsTests/testRecreatedArtworkFirstDrawUsesWarmDecodedCoverWhileAsyncReadIsHeld",
+    "FoundationArtworkCacheTests/testFastArtworkSkipsPreviewAndSlowArtworkShowsLocalFallback",
+    "FoundationArtworkCacheTests/testTargetFailurePreservesLocalPreviewButSecurityFailureDoesNotReadIt",
+    "FoundationArtworkCacheTests/testLocalPreviewRemainsUsableDuringCancelledHeroUpgrade",
+    "FoundationArtworkCacheTests/testNowPlayingPromotesCoalescedArtworkWaitingForNetworkAdmission",
+    "FoundationArtworkCacheTests/testNowPlayingUsesReservedArtworkWorkerWhileBrowseLoadIsHeld",
+    "FoundationArtworkCacheTests/testScopedProductionImmediateLookupPreservesAccountSourceValidation",
+}
+expected.update(artwork_required)
+# Lyrics requests belong to the presentation across structural layout changes.
+lyrics_required = {
+    "FoundationLyricsTests/testLayoutTaskCancellationPreservesPendingPresentationRequest",
+    "FoundationLyricsTests/testLayoutTaskCancellationKeepsFailureActionable",
+    "FoundationLyricsTests/testDismissedOrObsoleteSelectionRejectsLateCompletion",
+}
+if platform == "macos":
+    lyrics_required.add("FoundationLyricsTests/testMountedLyricsStructuralReflowPreservesLoadedPresentation")
+expected.update(lyrics_required)
+now_playing_required = {
+    "FoundationNowPlayingTests/testSystemModesFollowPhoneChangesAndPreserveQueueOccurrence",
+    "FoundationNowPlayingTests/testNativeTransportPausedSkipsPreserveIntentAcrossDuplicateOccurrencesAndModes",
+    "FoundationNowPlayingTests/testNativeNextWrapAndBoundaryRemainPausedWithoutReplacingQueue",
+    "FoundationNowPlayingTests/testTransportClockPausedHandoffPlayPauseAndPendingNext",
+    "FoundationNowPlayingTests/testTransportClockScheduledFinalCorrectionAndClamp",
+    "FoundationNowPlayingTests/testTransportClockScheduledSupersedingPausedSeekAndCompletion",
+    "FoundationNowPlayingTests/testTransportClockRepeatOneRetainedItemNeverLeaksIntoPendingPause",
+    "FoundationNowPlayingTests/testNativeRepeatedPreviousDuringHeldRestartUsesDuplicateHistory",
+    "FoundationNowPlayingTests/testNativePreviousHonorsPendingScrubAndFirstOccurrenceBoundary",
+    "FoundationNowPlayingTests/testNativePreviousInstalledContinuationUsesClampedTarget",
+    "FoundationNowPlayingTests/testNativeBurstSkipsUnresolvedRestorationAndRejectsStaleCommands",
+    "FoundationNowPlayingTests/testNativePreviousAdmitsOnlyActionableFirstDeferredOccurrence",
+    "FoundationNowPlayingTests/testNativeSkipsRetainPlayingIntentWhileSourceResolutionIsPending",
+}
+if platform == "ios":
+    now_playing_required.update({
+        "FoundationCarPlayCatalogTests/testSupersededQueueRowCannotRestartPausedDuplicateHistory",
+        "FoundationCarPlayCatalogTests/testPoppedQueueRejectsRetainedRowAndCurrentDuplicateStillPlays",
+        "FoundationCarPlayCatalogTests/testBrowseRowRetiresAtPageRequestAndSurvivesReturnToCurrentList",
+        "FoundationCarPlayCatalogTests/testCurrentQueueRowStillRequiresOccurrenceAndLiveContext",
+    })
+expected.update(now_playing_required)
+session_required = {
+    "FoundationAppLifecycleIsolationTests/testRetryFailuresPreserveCurrentAccountAndScopedPins",
+    "FoundationAppLifecycleIsolationTests/testDurableCredentialDeleteFailureRetriesWithoutPrematureRevocation",
+    "FoundationAppLifecycleIsolationTests/testDelayedServerConfirmationPreservesPartialDownloadFailureUntilRetry",
+    "FoundationOfflinePolicyTests/testRetryDistinguishesAuthenticationSecurityAndTransportFailures",
+    "FoundationOfflinePolicyTests/testNormalizedRetryCancellationDoesNotBecomeServerFailure",
+    "FoundationOfflinePolicyTests/testCancelledRetryCallerRejectsLateSuccessAndFailure",
+    "FoundationOfflinePolicyTests/testSuccessfulExplicitRetryClearsTypedFailureAndRestoresNotice",
+}
+expected.update(session_required)
+saved_session_required = {
+    "FoundationPlayerTests/testNewQueueReusesVisibleProjectionAndKeepsRepeatedOccurrences",
+    "FoundationPlayerTests/testNewQueuePublishesHiddenSelectionInOrderAfterRetainedHistory",
+    "FoundationPlayerTests/testInitialSavedQueueProjectsOnceAndPublishesDuplicateInOrder",
+    "FoundationPlayerTests/testInitialSavedQueueAddsHiddenSelectionAfterPublishingVisibleHistory",
+    "FoundationPlayerTests/testSavedPlaybackRestoresPositionPausedAndResumesTheSameDuplicateOccurrence",
+    "FoundationPlayerTests/testNaturalSuccessorPublishesFreshPositionBeforeReplacingExhaustedItem",
+    "FoundationHandoffPlayerTests/testRetainedCheckpointLandedUserSeekSurvivesPauseAndDiskReload",
+    "FoundationHandoffPlayerTests/testRetainedCheckpointRejectsForeignReplacementAndStop",
+    "FoundationHandoffPlayerTests/testRetainedCheckpointSameUUIDRestoreSupersedesCancelledGeneration",
+    "FoundationHandoffPlayerTests/testRetainedCheckpointExplicitPlayReadsAdvancingClockAfterCancellation",
+    "FoundationHandoffPlayerTests/testPausedHandoffCommitsDeferredTimeWithItsFirstQueueRevision",
+    "FoundationPlayerTests/testSavedPositionValidationLegacyDefaultAndNearEndDoNotReplaceQueue",
+    "FoundationPlayerTests/testUnavailableSavedSourceRetainsItsPositionForExplicitRetry",
+    "FoundationPlayerTests/testSupersededSavedSeekCannotStartOrRepositionANewerOccurrence",
+    "FoundationPlayerTests/testPausedSavedSeekAndPauseCheckpointImmediatelyWithoutPeriodicPausedWrites",
+    "FoundationPlayerTests/testCheckpointScheduleHasFiveSecondCadenceAndImmediateExplicitBoundaries",
+    "FoundationPlayerTests/testSavedSessionCheckpointBindsRevisionOccurrenceAndScopeAndCannotRecreateCleanup",
+    "FoundationPlayerTests/testLocalSessionEnvelopeRejectsForeignUnknownAndOversizeWithoutDeletingSavedQueue",
+    "FoundationPlayerTests/testLocalRecordRemainsReadableAndRewritableByTheUnchangedLegacySnapshotCodec",
+    "FoundationNowPlayingTests/testSavedSessionMetadataKeepsPausedTimeAndRetiresItForANewerSelection",
+    "FoundationNowPlayingTests/testSavedSessionMetadataUsesActualClockAfterNativeResumeReadiness",
+    "FoundationPlayerTests/testRestoredPreviousRestartsSavedOccurrenceWithoutResolvingOrAutoplay",
+    "FoundationPlayerTests/testExplicitAppSelectionKeepsAutoplayAndRetiredSavedPositionCannotRestartAnotherOccurrence",
+    "FoundationPlayerTests/testPausedHandoffPreviousRestartsMatchingDeferredPositionWithoutResolution",
+}
+expected.update(saved_session_required)
+playback_session_activation_required = set()
+if platform == "ios":
+    playback_session_activation_required.update({
+        "FoundationPlayerTests/testPlaybackSessionMatchingConfigurationSkipsSetterButStillActivates",
+        "FoundationPlayerTests/testPlaybackSessionFreshConfigurationReusesResumeAndRepairsLaterDrift",
+        "FoundationPlayerTests/testPlaybackSessionEveryConfigurationMismatchIsRepairedBeforeActivation",
+        "FoundationPlayerTests/testPlaybackSessionConfigurationFailureNeverAttemptsActivation",
+        "FoundationPlayerTests/testPlaybackSessionActivationDeclineAndErrorPropagateWithoutRetry",
+        "FoundationPlayerTests/testPlaybackSessionLaterExplicitActivationRemainsAvailableAfterFailure",
+        "FoundationPlayerTests/testPlaybackSessionPartiallyAppliedConfigurationFailureForcesNextMatchingAttempt",
+        "FoundationPlayerTests/testPlaybackSessionFirstNativeEpochForcesOneConfigurationWhenMatching",
+        "FoundationPlayerTests/testPlaybackSessionResetInvalidatesWithoutActionsUntilNextExplicitAttempt",
+        "FoundationPlayerTests/testPlaybackSessionFailedResetConfigurationStaysPendingForExplicitRetry",
+        "FoundationPlayerTests/testPlaybackSessionResetDuringConfigurationCannotBeClearedByOlderSuccess",
+        "FoundationPlayerTests/testPlaybackSessionResetDuringActivationSurvivesOlderCompletion",
+    })
+expected.update(playback_session_activation_required)
+background_session_required = {
+    "FoundationPlaybackSessionPersistenceTests/testCapturedPendingQueueReportsLaterRejectionThatDiscardsItsCoalescedValue",
+    "FoundationPlaybackSessionPersistenceTests/testCapturedPendingQueueJoinsItsCoalescedReplacementAndReportsActualFailure",
+    "FoundationPlaybackSessionPersistenceTests/testBackgroundQueueCoalescesLatestSnapshotAndPositionWithoutBlockingMainActor",
+    "FoundationPlaybackSessionPersistenceTests/testOldCheckpointCannotOverwriteNewQueueRevision",
+    "FoundationPlaybackSessionPersistenceTests/testFailedQueueSuppressesDependentCheckpointsUntilNextMutation",
+    "FoundationPlaybackSessionPersistenceTests/testRetirementClosesAdmissionAndJoinsIOBeforeRemovalAndLeaseRelease",
+    "FoundationPlaybackSessionPersistenceTests/testFlushSettlesCapturedSequenceWithoutWaitingForLaterHeldWrite",
+    "FoundationPlaybackSessionPersistenceTests/testCapturedFlushIgnoresLaterRejectionWithoutErasingItsRetirementFailure",
+    "FoundationPlaybackSessionPersistenceTests/testOversizeBackgroundRecordPreservesPreviouslyDurableQueue",
+    "FoundationPlaybackSessionPersistenceTests/testLegacyRecordRequiresFullWriteBeforeCheckpointAndKeepsLegacyCodecReadable",
+    "FoundationAppLifecycleIsolationTests/testSessionRetirementWaitsForPhysicalWriteBeforeRemovingAccountFilesAndReportsFailure",
+    "FoundationAppLifecycleIsolationTests/testSameAccountReauthenticationRetainsPendingSessionAndPausedOccurrence",
+    "FoundationAppLifecycleIsolationTests/testFailedLocalSignOutKeepsSessionWriteAdmissionAndExplicitFlushFailureVisible",
+}
+if platform == "macos":
+    background_session_required.add("FoundationAppLifecycleIsolationTests/testFailedFullSaveRetainsNewLiveTimeThroughActualMacReauthenticationWithoutRetryingIO")
+expected.update(background_session_required)
+home_fixture_required = set()
+if platform == "macos":
+    home_fixture_required.update({
+        "FoundationIsolatedHomePerformanceTests/testAdmissionRequiresExactHostBothFlagsAndValidUUID",
+        "FoundationIsolatedHomePerformanceTests/testCatalogIsBoundedAndImagesHaveRequestedRealisticDimensions",
+        "FoundationIsolatedHomePerformanceTests/testMissingLocalMediaCannotPublishRemotePlaybackResource",
+        "FoundationIsolatedHomePerformanceTests/testOwnedCleanupPreservesUnrelatedDataAndRejectsWrongMarkerAndReuse",
+        "FoundationIsolatedHomePerformanceTests/testOwnPlayerObserversPublishRealLocalClockAndRetireWithoutLateUpdates",
+    })
+expected.update(home_fixture_required)
+download_options_required = {
+    "FoundationDownloadsTests/testOriginalSettingsConflictAtLaunchKeepsOrdinaryDownloadBytesUnchanged",
+    "FoundationDownloadsTests/testExternalOriginalPreferenceRefreshRequiresChoiceBeforeNewOriginalAdmission",
+    "FoundationDownloadsTests/testExternalUnsupportedOptionsDoNotRerouteExistingValidRetryOrReacquisition",
+    "FoundationDownloadsTests/testDownloadOptionsUnsupportedDraftAndUnavailablePlatformNeverWritePreferences",
+    "FoundationDownloadsTests/testDownloadAgainConflictPreservesExclusionUntilExplicitResolution",
+    "FoundationDownloadsTests/testDownloadAgainWaitsForFullNativeVerification",
+    "FoundationDownloadsTests/testDownloadAgainRejectsResolvableButUnplayablePackage",
+    "FoundationDownloadsTests/testDownloadOptionsCancelReacquisitionAndRetiredAccountCannotResumeOrWrite",
+    "FoundationDownloadsTests/testHistoricalNativeOriginalRequiresExplicitNewRequestRatherThanRetryReroute",
+    "FoundationDownloadsTests/testSystemManagedOriginalRejectsWithoutProgressiveOrNativeFallback",
+    "FoundationDownloadsTests/testSystemManagementPreferenceDefaultsOffAndSnapshotsOnlyNewOwners",
+    "FoundationDownloadsTests/testOriginalPreferenceSettersPreserveExistingRequestedQualityAndRoute",
+    "FoundationAppLifecycleIsolationTests/testProductionDownloadFactoryRefreshesExternalOptionsBeforeAdmission",
+}
+if platform == "macos":
+    download_options_required.add("FoundationDownloadsTests/testMacExternalAACSystemStorageRequiresExplicitFileChoiceBeforeAdmission")
+expected.update(download_options_required)
+local_catalog_required = {
+    "FoundationLocalCatalogTests/testRestoreRejectsReplacedDirectoryAndSupportsRecovery",
+    "FoundationLocalCatalogTests/testRestoreRejectsRedirectedIndexStorageAndPreservesEvidence",
+    "FoundationLocalSourceTests/testSelectionDirectoryReplacementCannotBeReadOrRecursivelyForgotten",
+    "FoundationLocalSourceTests/testSelectionRejectsDanglingAndLiveLinksWithoutRemovingThem",
+    "FoundationLocalSourceTests/testExplicitForgetAllowsCorruptRegularSelectionAndRemainsIdempotent",
+}
+if platform == "macos":
+    local_catalog_required.update({
+        "FoundationIsolatedLocalCatalogTests/testLocalProofAdmissionRejectsOrdinaryAppsAndUnownedFolderShape",
+        "FoundationIsolatedLocalCatalogTests/testLocalProofOwnedStorageRestoresAcrossRelaunchAndClosedRunCannotReopen",
+        "FoundationIsolatedLocalCatalogTests/testLocalProofMarkersRejectWrongFolderAndUnsafeCleanup",
+        "FoundationLocalSourceTests/testForgetRejectsNamedPipeWithoutOpeningIt",
+        "FoundationIsolatedLocalCatalogTests/testLocalProofNativeWorkRetirementRejectsLateAndOverBudgetAdmissions",
+    })
+expected.update(local_catalog_required)
+mac_composition_fixture_required = set()
+if platform == "macos":
+    mac_composition_fixture_required.update({
+        "FoundationIsolatedHomePerformanceTests/testCompositionRequiresDedicatedOptInAndOrdinaryContextStaysOff",
+        "FoundationIsolatedHomePerformanceTests/testCompositionOwnsTwoProtectedCachedRecordsAndClosesBeforeRootCleanup",
+        "FoundationMacIndexScrollPositionTests/testOwnedViewportRestoresNativeOriginWithoutTouchingOtherScrollView",
+        "FoundationMacIndexScrollPositionTests/testRetirementRejectsQueuedCaptureAndRemovesNativeAndDataObservers",
+        "FoundationMacIndexScrollPositionTests/testChangedLayoutAndSourceQueryContextCannotReuseNativeOrigin",
+    })
+expected.update(mac_composition_fixture_required)
+load_purpose_required = {
+    "FoundationLoadTimingTests/testExplicitGenreReadPurposeIsCarriedByExistingTimingWithoutRequestValues",
+    "FoundationLoadTimingTests/testConcurrentExplicitGenreReadPurposesCannotLeakAcrossTasks",
+    "FoundationLoadTimingTests/testCatalogTimingFallbackIsFiniteAndDoesNotExposeQueriesOrIdentities",
+}
+expected.update(load_purpose_required)
+catalog_date_parser_required = {
+    "FoundationCatalogDateParserTests/testSDKFortyCaseDateMatrixPreservesExactValuesAndRawFailures",
+    "FoundationCatalogDateParserTests/testLazyAllocationAndMixedFallbackNeverCreateMoreThanTwoFormatters",
+    "FoundationCatalogDateParserTests/testActualSendKeepsInvalidDateCategoryAndNeverRetriesTransport",
+    "FoundationCatalogDateParserTests/testConcurrentAccountDecodesKeepTheirOwnResponseDatesAndAdmission",
+}
+expected.update(catalog_date_parser_required)
+alphabet_position_required = set()
+if platform == "ios":
+    alphabet_position_required.update({
+        "FoundationAlphabetTableLayoutTests/testRecreatedTableRestoresUserPositionWithoutRepeatingRailOrDemand",
+        "FoundationAlphabetTableLayoutTests/testRecreatedTableRejectsForeignQueryLetterLayoutAndUnavailableRows",
+        "FoundationAlphabetTableLayoutTests/testNewRailAndClearRevokeQueuedRestorationOnRecreatedTable",
+        "FoundationAlphabetTableLayoutTests/testAccessibilityScrollCreatesDemandAndRailLandingClearsIt",
+        "FoundationAlphabetTableLayoutTests/testDistantRailLandingSurvivesHostedLayoutAndSortedPageReload",
+    })
+expected.update(alphabet_position_required)
+system_volume_required = set()
+if platform == "ios":
+    system_volume_required.update({
+        "FoundationSystemVolumeDiagnosticsTests/testDiagnosticRequiresExactOptInAndPreservesTrueZero",
+        "FoundationSystemVolumeDiagnosticsTests/testRecordsHaveOnlyBoundedCoarseRouteCategoriesAndPublicGeometry",
+        "FoundationSystemVolumeDiagnosticsTests/testReplacedAndRetiredViewCallbacksCannotPublishForNewControl",
+        "FoundationSystemVolumeDiagnosticsTests/testReopeningDoesNotRestartCaptureDeadlineOrRecordBudget",
+        "FoundationSystemVolumeDiagnosticsTests/testUpdateSamplingDoesNotLogUnchangedLayoutAndBudgetEndsOnce",
+        "FoundationSystemVolumeDiagnosticsTests/testMaximumTypedRecordPayloadFitsBoundedAggregate",
+        "FoundationSystemVolumeDiagnosticsTests/testCallbackFloodAdmitsOnly96JobsBeforeAnyActorDrain",
+        "FoundationSystemVolumeDiagnosticsTests/testConcurrentCallbackAdmissionCannotExceedFiniteBudget",
+        "FoundationSystemVolumeDiagnosticsTests/testRetiredAndExpiredCallbacksAreRejectedBeforeSchedulingAcrossReopen",
+        "FoundationSystemVolumeDiagnosticsTests/testQueuedKVOPayloadKeepsReceivedValueAndSeparateGeometryProcessingTime",
+        "FoundationSystemVolumeDiagnosticsTests/testNonmonotonicOrNonfiniteClockFailsClosed",
+    })
+if platform == "ios":
+    system_volume_required.update({
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmRequiresBothFlagsCanonicalAppAndNonfixtureContext",
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmAllocatesNoCallbackAdmissionBeforeExplicitViewRequest",
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmDeadlineStartsAtArmAndCannotResetAfterReopening",
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmIsOneShotForEveryCaptureCompletion",
+        "FoundationSystemVolumeDiagnosticsTests/testAutomaticModeKeepsExistingFirstViewStartWithoutManualArm",
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmSeedsCurrentOutputAndRetiresOldViewSamples",
+        "FoundationSystemVolumeDiagnosticsTests/testManualTransportAndPublicSessionMarkersShareTheCaptureClock",
+        "FoundationSystemVolumeDiagnosticsTests/testManualArmLongestTypedEventPreservesOriginalAggregateLimit",
+    })
+expected.update(system_volume_required)
 seen = {}
 def visit(node):
     if node.get("nodeType") == "Test Case":
@@ -557,7 +826,11 @@ test_ios() {
   # Simulator Keychain tests need the identity entitlements supplied by signing.
   # Ad-hoc signing requires neither a certificate nor a provisioning profile.
   # Keep the unit host on the disposable identity, preserving installed sessions.
-  run_xcode CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+  # Scope the validated runtime fixture to this unit-test process only.
+  unit_run_id=$(/usr/bin/uuidgen)
+  run_xcode_scheme VelacantoSimulatorUnit "$derived_data_path" \
+    "VELACANTO_UNIT_RUN_ID=$unit_run_id" \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
     DEVELOPMENT_TEAM= -configuration UITesting -destination "$ios_destination" \
     -parallel-testing-enabled NO test
   isolation_ios
@@ -572,7 +845,7 @@ release() {
     set -- "$@" "CURRENT_PROJECT_VERSION=$VELACANTO_BUILD_NUMBER"
   fi
   if [ "${VELACANTO_MARKETING_VERSION+x}" = x ]; then
-    case "$VELACANTO_MARKETING_VERSION" in 0.6.0|0.7.0) ;; *) printf 'Unsupported marketing version.\n' >&2; return 2 ;; esac
+    case "$VELACANTO_MARKETING_VERSION" in 0.6.0|0.7.0|0.8.0) ;; *) printf 'Unsupported marketing version.\n' >&2; return 2 ;; esac
     set -- "$@" "MARKETING_VERSION=$VELACANTO_MARKETING_VERSION"
   fi
   validate_ios_destination

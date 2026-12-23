@@ -14,6 +14,8 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
     enum Command {
         case play, pause, toggle, next, previous
         case seek(Double)
+        case shuffle(MediaCommand.ShuffleMode)
+        case repeatMode(MediaCommand.RepeatMode)
     }
     struct Availability: Equatable {
         var play = false
@@ -28,7 +30,10 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
     private(set) var playbackSnapshot: MediaPlaybackSnapshot?
     private(set) var availability = Availability()
     private(set) var entryID: UUID?
+    private(set) var shuffleMode: MediaCommand.ShuffleMode = .off
+    private(set) var repeatMode: MediaCommand.RepeatMode = .off
     @ObservationIgnored private let player: FoundationPlayer
+    @ObservationIgnored private let snapshotClock: () -> Date
     @ObservationIgnored private let artwork: FoundationCurrentArtwork?
     @ObservationIgnored private var subscriptions: Set<AnyCancellable> = []
     @ObservationIgnored private weak var session: MediaSession<FoundationNowPlaying>?
@@ -42,9 +47,11 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
     init(
         player: FoundationPlayer,
         artwork: FoundationCurrentArtwork? = nil,
+        snapshotClock: @escaping () -> Date = { Date() },
         applicationPrimacyRequest: (() async throws -> Void)? = nil
     ) {
         self.player = player
+        self.snapshotClock = snapshotClock
         self.artwork = artwork
         self.applicationPrimacyRequest = applicationPrimacyRequest
         Publishers.MergeMany(
@@ -55,7 +62,9 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
             player.$duration.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             player.$pendingSeekPosition.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             player.$repeatMode.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.$shuffleEnabled.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             player.$isInterrupted.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            player.continuationPresentationChanged.eraseToAnyPublisher(),
             player.playbackPositionChanged.eraseToAnyPublisher()
         ).sink { [weak self] in self?.scheduleUpdate() }.store(in: &subscriptions)
         artwork?.$result.sink { [weak self] _ in self?.scheduleUpdate() }.store(in: &subscriptions)
@@ -65,7 +74,7 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
                     Task { @MainActor [weak self] in self?.requestPrimacyIfEligible() }
                 }.store(in: &subscriptions)
         #endif
-        refresh()
+        refresh(timestamp: snapshotClock())
     }
 
     /// The account owner retains the session separately, avoiding a representation/session cycle.
@@ -96,7 +105,7 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
         updateTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             self.updateTask = nil
-            self.refresh()
+            self.refresh(timestamp: self.snapshotClock())
         }
     }
 
@@ -109,6 +118,12 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
             primacyTask?.cancel()
         }
         entryID = player.selectedEntryID
+        shuffleMode = player.shuffleEnabled ? .items : .off
+        switch player.repeatMode {
+        case .off: repeatMode = .off
+        case .all: repeatMode = .all
+        case .one: repeatMode = .one
+        }
         guard let index = player.queue.firstIndex(where: { $0.id == entryID }) else {
             content = nil
             playbackSnapshot = nil
@@ -142,12 +157,14 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
         let nativeTime = player.selectionTask == nil ? player.nativePlayer.currentTime().seconds : 0
         let elapsed =
             player.pendingSeekPosition
+            ?? player.restoredSessionPresentationPosition
+            ?? player.continuationPresentationPosition
             ?? (nativeTime.isFinite ? max(0, nativeTime) : player.elapsed)
         playbackSnapshot = MediaPlaybackSnapshot(
             state: state, elapsedTime: elapsed, timestamp: timestamp)
         availability = Availability(
             play: !player.wantsPlayback, pause: player.wantsPlayback,
-            next: player.canAdvance, previous: index > 0 || player.duration > 0,
+            next: player.canAdvance, previous: player.canPerformNativePrevious(at: index),
             seek: player.duration > 0 && player.selectionTask == nil
                 && player.nativePlayer.currentItem?.status == .readyToPlay)
         requestPrimacyIfEligible()
@@ -170,6 +187,14 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
             .seekToPosition { [weak self] time in
                 try self?.perform(.seek(time), entryID: occurrence)
             }.enabled(availability.seek),
+            .changeShuffleMode(current: shuffleMode, supported: [.off, .items]) {
+                [weak self] mode in
+                try self?.perform(.shuffle(mode), entryID: occurrence)
+            }.enabled(occurrence != nil),
+            .changeRepeatMode(current: repeatMode, supported: [.off, .all, .one]) {
+                [weak self] mode in
+                try self?.perform(.repeatMode(mode), entryID: occurrence)
+            }.enabled(occurrence != nil),
         ]
     }
 
@@ -184,10 +209,23 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
         case .toggle: player.togglePlayback()
         case .next:
             guard player.canAdvance else { throw MediaSessionError.invalidState }
-            player.next()
+            player.next(preservingPlaybackIntent: true)
         case .previous:
-            guard index > 0 || player.duration > 0 else { throw MediaSessionError.invalidState }
-            player.previous()
+            guard player.canPerformNativePrevious(at: index) else {
+                throw MediaSessionError.invalidState
+            }
+            player.previous(preservingPlaybackIntent: true)
+        case .shuffle(let mode):
+            // Collection shuffling is not supported by the occurrence-based queue.
+            guard mode == .off || mode == .items else { throw MediaSessionError.invalidState }
+            player.setShuffle(mode == .items)
+        case .repeatMode(let mode):
+            switch mode {
+            case .off: player.setRepeat(.off)
+            case .all: player.setRepeat(.all)
+            case .one: player.setRepeat(.one)
+            @unknown default: throw MediaSessionError.invalidState
+            }
         case .seek(let time):
             guard time.isFinite, player.duration > 0, player.selectionTask == nil,
                 player.nativePlayer.currentItem?.status == .readyToPlay
@@ -268,5 +306,7 @@ final class FoundationNowPlaying: MediaSessionRepresentable {
         playbackSnapshot = nil
         availability = Availability()
         entryID = nil
+        shuffleMode = .off
+        repeatMode = .off
     }
 }

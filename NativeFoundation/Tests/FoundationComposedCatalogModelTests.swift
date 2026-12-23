@@ -389,6 +389,57 @@ final class FoundationComposedCatalogModelTests: XCTestCase {
         model.invalidate()
     }
 
+    func testLocalFirstSearchFindsOnlyIndexedMatchWithoutRemoteRead() async throws {
+        let fixture = try await fixture(count: 2)
+        defer { fixture.remove() }
+        let counter = Counter()
+        let library = FoundationJellyfinLibrary(session: session) { request in
+            await counter.increment()
+            return (Self.page, Self.response(request))
+        }
+        for online in [true, false] {
+            let seed = FoundationCatalogSearchSeed(
+                query: "synthetic1", metadataScope: library.metadataScopeID,
+                page: .init(items: [], nextStartIndex: nil), supplementalIDs: [])
+            let model = try FoundationComposedCatalogModel(
+                ownerID: UUID(), query: .search(text: "synthetic1", kind: .track),
+                jellyfin: library, localLibrary: fixture.owner,
+                initialSearchSeed: online ? seed : nil, allowsNetwork: { online },
+                isCurrent: { _ in true })
+            defer { model.invalidate() }
+            model.setFilter(.local, activate: false)
+            model.activate()
+            guard
+                await requireContinuationTaskCompletion(
+                    model.loadNext(.local), context: "local query")
+            else { return }
+            XCTAssertEqual(model.sections.map { $0.id.kind }, [.local])
+            let rows = try XCTUnwrap(model.sections.first?.rows)
+            XCTAssertEqual(rows.map(\.title), ["Synthetic1"])
+            let key = try XCTUnwrap(rows.first?.id)
+            XCTAssertEqual(key.source.capabilities(for: .track), [.catalogPresence])
+            guard
+                await requireContinuationTaskCompletion(
+                    model.open(key), context: "read-only details")
+            else { return }
+            XCTAssertEqual(model.detail?.id, key)
+            model.setFilter(.all)
+            XCTAssertNil(model.detail)
+            let local = model.loadNext(.local)
+            let remote = model.loadNext(.jellyfin)
+            guard await requireContinuationTaskCompletion(local, context: "combined query")
+            else { return }
+            if online, let remote {
+                guard await requireContinuationTaskCompletion(remote, context: "empty seed")
+                else { return }
+            }
+            XCTAssertTrue(model.jellyfinItems.isEmpty)
+            XCTAssertEqual(model.sections.flatMap(\.rows).map(\.id), [key])
+            let reads = await counter.value
+            XCTAssertEqual(reads, 0)
+        }
+    }
+
     func testSearchFilterRoundTripPreservesSeedCoverage() async throws {
         let library = FoundationJellyfinLibrary(session: session) { request in
             (Self.page, Self.response(request))
@@ -863,11 +914,22 @@ final class FoundationComposedCatalogModelTests: XCTestCase {
         await model.loadNext(.jellyfin)?.value
         XCTAssertEqual(model.sections.first?.rows.count, 100)
         XCTAssertTrue(model.sections.first?.hasMore == true)
+        let firstPage = try XCTUnwrap(model.sections.first)
+        let firstKey = try XCTUnwrap(firstPage.rows.first?.id)
+        let captured = try XCTUnwrap(model.jellyfinIntent(for: firstKey))
         await model.loadNext(.jellyfin)?.value
         let rows = try XCTUnwrap(model.sections.first?.rows)
         XCTAssertEqual(rows.count, 101)
         XCTAssertEqual(rows.map { $0.id.itemID }, (1...101).map { String(format: "%032x", $0) })
         XCTAssertEqual(Set(rows.map(\.id)).count, 101)
+        let current = try XCTUnwrap(model.sections.first)
+        for row in rows {
+            XCTAssertEqual(current.remoteRow(for: row.id), row)
+            XCTAssertNotNil(model.jellyfinIntent(for: row.id))
+        }
+        let lastKey = try XCTUnwrap(rows.last?.id)
+        XCTAssertNil(firstPage.remoteRow(for: lastKey))
+        XCTAssertTrue(model.canPerform(captured, requiring: .playback))
         XCTAssertFalse(model.sections.first?.hasMore == true)
         let requested = await offsets.values
         XCTAssertEqual(requested, [0, 100])
@@ -896,6 +958,51 @@ final class FoundationComposedCatalogModelTests: XCTestCase {
             return false
         }
         return true
+    }
+
+    func testSongsRoundTripUsesNativePrefixButRefreshReadsTheProvider() async throws {
+        let fixture = try await fixture()
+        defer { fixture.remove() }
+        let counter = Counter()
+        let library = FoundationJellyfinLibrary(session: session) { request in
+            await counter.increment()
+            return (Self.page, Self.response(request))
+        }
+        let native = FoundationBrowseModel()
+        native.configureCatalogPagination()
+        let song = FoundationItem(
+            id: "seed", title: "Native", subtitle: "", kind: .track, duration: nil)
+        await native.loadCatalogPage(songsScope: library.metadataScopeID) { _ in
+            FoundationPage(items: [song], nextStartIndex: 1)
+        }
+        XCTAssertNil(native.retainedSongsPage(metadataScope: "another-library"))
+        let model = try FoundationComposedCatalogModel(
+            ownerID: UUID(), query: .songs, jellyfin: library, localLibrary: fixture.owner,
+            nativeSongs: native, isCurrent: { _ in true })
+        defer { model.invalidate() }
+        for _ in 0..<2 {
+            model.setFilter(.all, activate: false)
+            model.activate()
+            guard
+                await requireContinuationTaskCompletion(
+                    model.loadNext(.jellyfin), context: "retained songs prefix")
+            else { return }
+            XCTAssertEqual(model.jellyfinItems.map(\.id), [song.id])
+            XCTAssertEqual(model.sections.first?.hasMore, true)
+            model.setFilter(.local)
+            XCTAssertTrue(model.jellyfinItems.isEmpty)
+            model.setFilter(.jellyfin, activate: false)
+        }
+        let retainedReads = await counter.value
+        XCTAssertEqual(retainedReads, 0)
+        model.setFilter(.all, activate: false)
+        model.activate()
+        await model.refresh()
+        let refreshedReads = await counter.value
+        XCTAssertEqual(refreshedReads, 1)
+        XCTAssertEqual(model.jellyfinItems.map(\.title), ["Synthetic"])
+        native.installSnapshot([song])
+        XCTAssertNil(native.retainedSongsPage(metadataScope: library.metadataScopeID))
     }
 
     func testSearchSourceRoundTripRetainsContinuedRowsAndCursorWithoutReads() async throws {

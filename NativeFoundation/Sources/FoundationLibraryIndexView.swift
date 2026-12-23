@@ -1,6 +1,10 @@
 import Combine
 import SwiftUI
 
+#if os(macOS)
+    import AppKit
+#endif
+
 /// Library indexes share native rows; collection details keep their own canonical presentation.
 struct FoundationLibraryIndexView: View {
     let kind: FoundationItem.Kind
@@ -24,6 +28,9 @@ struct FoundationLibraryIndexView: View {
     @Environment(\.foundationShowsDownloadBadges) private var showsBadges
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(macOS)
+        @Environment(\.layoutDirection) private var layoutDirection
+    #endif
     #if DEBUG
         @Environment(\.foundationTraceOrigin) private var traceOrigin
     #endif
@@ -41,6 +48,12 @@ struct FoundationLibraryIndexView: View {
     @State private var collectionOperationOwner = UUID()
     @State private var revision = 0
     @State private var openedItem: FoundationItem?
+    #if os(iOS)
+        @State private var alphabetPosition = FoundationAlphabetScrollPosition()
+    #elseif os(macOS)
+        @State private var macPosition = FoundationMacIndexScrollPosition()
+        @State private var browsingDemand = FoundationCatalogPageDemand()
+    #endif
     @ScaledMetric(relativeTo: .body) private var rowHeight = 72.0
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -86,7 +99,19 @@ struct FoundationLibraryIndexView: View {
     }
 
     @ViewBuilder var body: some View {
-        if showsContent { indexBody }
+        if showsContent {
+            #if os(macOS)
+                if kind == .playlist {
+                    // Keep the toolbar search owner outside viewport-driven grid layout.
+                    indexBody.searchable(
+                        text: $query, placement: .toolbar, prompt: "Search playlists")
+                } else {
+                    indexBody
+                }
+            #else
+                indexBody
+            #endif
+        }
     }
 
     private var indexBody: some View {
@@ -156,15 +181,13 @@ struct FoundationLibraryIndexView: View {
                 old.trimmingCharacters(in: .whitespacesAndNewlines)
                     != new.trimmingCharacters(in: .whitespacesAndNewlines)
             else { return }
+            clearNativeScrollPosition()
             searchModel.clearRetainedData()
             selectedLetter = nil
             awaitingLetterAnchor = false
         }
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && isVisible && (!connectivity.localOnly || downloadedOnly)
-        ) { requestVisibleRefresh() }
         .onChange(of: refreshToken) { _, _ in
+            clearNativeScrollPosition()
             selectedLetter = nil
             awaitingLetterAnchor = false
             model.request(.refresh)
@@ -173,12 +196,14 @@ struct FoundationLibraryIndexView: View {
         }
         .onChange(of: connectivity.successfulRetryRevision) { _, _ in
             guard isActive, isVisible, !usesLocalCatalog else { return }
+            clearNativeScrollPosition()
             selectedLetter = nil
             awaitingLetterAnchor = false
             displayed.request(.refresh)
             revision += 1
         }
         .onChange(of: connectivity.localOnly) { _, _ in
+            clearNativeScrollPosition()
             letterModel.clearRetainedData()
             selectedLetter = nil
             awaitingLetterAnchor = false
@@ -197,6 +222,7 @@ struct FoundationLibraryIndexView: View {
             if usesLocalCatalog { revision += 1 }
         }
         .onChange(of: library.catalogScopeID) { _, _ in
+            clearNativeScrollPosition()
             letterModel.clearRetainedData()
             demandRevision = 0
             consumedDemandRevision = 0
@@ -222,7 +248,9 @@ struct FoundationLibraryIndexView: View {
                 displayed.installSnapshot(
                     items.sorted { offlineSortKey($0) < offlineSortKey($1) })
             } else if alphabetAvailable {
-                await displayed.loadCatalogPage(using: loadPage)
+                await displayed.loadCatalogPage(
+                    songsScope: selectedLetter == nil ? library.metadataScopeID : nil,
+                    using: loadPage)
             } else {
                 if !term.isEmpty {
                     do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -232,6 +260,26 @@ struct FoundationLibraryIndexView: View {
                     ifActive: active, allowsNetwork: allowsNetwork, using: loadPage)
             }
 
+        }
+    }
+
+    private func legacyListFooter(
+        _ pageModel: FoundationBrowseModel, active: Bool, allowsNetwork: Bool
+    ) -> some View {
+        VStack(spacing: 0) {
+            if displayed.isLoading {
+                ProgressView("Loading more…")
+            } else {
+                Color.clear.frame(height: 1).accessibilityHidden(true)
+            }
+        }
+        .listRowSeparator(.hidden)
+        .task(
+            id:
+                "\(active)-\(allowsNetwork)-\(term)-\(displayed.nextStartIndex ?? -1)-\(revision)"
+        ) {
+            await loadDemandedPage(
+                pageModel, active: active, allowsNetwork: allowsNetwork)
         }
     }
 
@@ -278,6 +326,9 @@ struct FoundationLibraryIndexView: View {
                                 canPerform: { _ in canPerformIndexAction(row.intent) }
                             )
                             .foundationLibraryListRow()
+                            #if os(macOS)
+                                .background { macIndexRowAnchor(row, active: active) }
+                            #endif
                             .id("\(kind):\(item.id)")
                         }
                     }
@@ -299,21 +350,16 @@ struct FoundationLibraryIndexView: View {
                     }
                 }
                 if displayed.nextStartIndex != nil, !usesLocalCatalog {
-                    VStack(spacing: 0) {
-                        if displayed.isLoading {
-                            ProgressView("Loading more…")
+                    #if os(macOS)
+                        if kind == .artist {
+                            browsingFooter(pageModel, active: active)
                         } else {
-                            Color.clear.frame(height: 1).accessibilityHidden(true)
+                            legacyListFooter(
+                                pageModel, active: active, allowsNetwork: allowsNetwork)
                         }
-                    }
-                    .listRowSeparator(.hidden)
-                    .task(
-                        id:
-                            "\(active)-\(allowsNetwork)-\(term)-\(displayed.nextStartIndex ?? -1)-\(revision)"
-                    ) {
-                        await loadDemandedPage(
-                            pageModel, active: active, allowsNetwork: allowsNetwork)
-                    }
+                    #else
+                        legacyListFooter(pageModel, active: active, allowsNetwork: allowsNetwork)
+                    #endif
                 }
             }
             .foundationBottomChromeListClearance()
@@ -324,7 +370,14 @@ struct FoundationLibraryIndexView: View {
             #endif
             .listStyle(.plain)
             #if os(macOS)
+                .background {
+                    macIndexScrollRetention(proxy: proxy, model: pageModel, active: active)
+                }
                 .padding(.horizontal, FoundationMacLayout.catalogHorizontalInset)
+                .onScrollPhaseChange { (previous: ScrollPhase, phase: ScrollPhase) in
+                    macIndexScrollPhaseChanged(previous, phase)
+                    if kind == .artist { requestBrowsingPage(phase) }
+                }
             #endif
             .accessibilityIdentifier("library-index-\(kind)")
             .refreshable {
@@ -335,6 +388,51 @@ struct FoundationLibraryIndexView: View {
             }
         }
     }
+
+    #if os(macOS)
+        private func macIndexRowAnchor(
+            _ row: FoundationLibraryIndexSelection.Row, active: Bool
+        ) -> some View {
+            FoundationMacIndexRowAnchor(
+                position: macPosition, identity: row.id, catalog: row.intent.context,
+                scrollID: "\(kind):\(row.item.id)", active: active && showsContent
+            )
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+
+        private func macIndexRowRealizer(_ proxy: ScrollViewProxy)
+            -> (@MainActor (String) -> Void)?
+        {
+            guard kind != .genre else { return nil }
+            return { (id: String) in proxy.scrollTo(id, anchor: .top) }
+        }
+
+        @ViewBuilder private func macIndexScrollRetention(
+            proxy: ScrollViewProxy, model: FoundationBrowseModel, active: Bool
+        ) -> some View {
+            if let catalog = indexActionContext {
+                let scope = FoundationMacIndexScrollPosition.Context(
+                    catalog: catalog, kind: kind, anchorRevision: anchorRevision,
+                    rowHeight: rowHeight, dynamicTypeSize: dynamicTypeSize,
+                    layoutDirection: layoutDirection, downloadedOnly: downloadedOnly,
+                    offline: connectivity.localOnly)
+                FoundationMacIndexScrollRetention(
+                    position: macPosition, model: model, context: scope,
+                    active: active && showsContent, realize: macIndexRowRealizer(proxy)
+                )
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+
+        private func macIndexScrollPhaseChanged(_ previous: ScrollPhase, _ phase: ScrollPhase) {
+            if (phase == .tracking || phase == .interacting)
+                && previous != .tracking && previous != .interacting
+            {
+                macPosition.userBeganScrolling()
+            }
+            if phase == .interacting { macPosition.captureUserScrollGeometry() }
+        }
+    #endif
 
     private func gridColumnCount(width: CGFloat, nativeIndex: Bool = false) -> Int {
         FoundationLibraryGridLayout.columnCount(
@@ -370,10 +468,39 @@ struct FoundationLibraryIndexView: View {
         #endif
     }
 
+    private func legacyGridFooter(
+        _ pageModel: FoundationBrowseModel, active: Bool, allowsNetwork: Bool
+    ) -> some View {
+        VStack(spacing: 0) {
+            if displayed.isLoading {
+                ProgressView("Loading more…")
+            } else {
+                Color.clear.frame(height: 1).accessibilityHidden(true)
+            }
+        }
+        .task(
+            id:
+                "\(active)-\(allowsNetwork)-\(term)-\(selectedLetter ?? "All")-\(displayed.nextStartIndex ?? -1)-\(revision)"
+        ) {
+            await loadDemandedPage(
+                pageModel, active: active, allowsNetwork: allowsNetwork)
+        }
+    }
+
     private func collectionGrid(viewport: CGSize) -> some View {
         let active = isActive && isVisible
         let allowsNetwork = !usesLocalCatalog
         let pageModel = displayed
+        #if os(macOS)
+            let gridWidth = FoundationLibraryGridLayout.macGridWidth(
+                kind: kind, viewport: viewport, inset: catalogHorizontalInset,
+                style: NSScroller.preferredScrollerStyle)
+            let placeholderViewport = CGSize(
+                width: gridWidth.map { $0 + 2 * catalogHorizontalInset } ?? viewport.width,
+                height: viewport.height)
+        #else
+            let placeholderViewport = viewport
+        #endif
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 if !usesLocalCatalog,
@@ -386,7 +513,7 @@ struct FoundationLibraryIndexView: View {
                 {
                     FoundationLoadingPlaceholder(
                         layout: .albumGrid,
-                        rowCount: gridPlaceholderCount(viewport: viewport))
+                        rowCount: gridPlaceholderCount(viewport: placeholderViewport))
                 } else {
                     LazyVGrid(
                         columns: foundationCollectionColumns(for: dynamicTypeSize),
@@ -412,23 +539,27 @@ struct FoundationLibraryIndexView: View {
                     }
                 }
                 if displayed.nextStartIndex != nil, !usesLocalCatalog {
-                    VStack(spacing: 0) {
-                        if displayed.isLoading {
-                            ProgressView("Loading more…")
+                    #if os(macOS)
+                        if kind == .album {
+                            browsingFooter(pageModel, active: active)
                         } else {
-                            Color.clear.frame(height: 1).accessibilityHidden(true)
+                            legacyGridFooter(
+                                pageModel, active: active, allowsNetwork: allowsNetwork)
                         }
-                    }
-                    .task(
-                        id:
-                            "\(active)-\(allowsNetwork)-\(term)-\(selectedLetter ?? "All")-\(displayed.nextStartIndex ?? -1)-\(revision)"
-                    ) {
-                        await loadDemandedPage(
-                            pageModel, active: active, allowsNetwork: allowsNetwork)
-                    }
+                    #else
+                        legacyGridFooter(pageModel, active: active, allowsNetwork: allowsNetwork)
+                    #endif
                 }
-            }.padding(.horizontal, catalogHorizontalInset).padding(.vertical, 12)
-                .foundationBottomChromeEndPadding()
+            }
+            #if os(macOS)
+                // Search mounts a second square grid while waiting for results.
+                // Keep the entire scroll content on the same width proposal
+                // through loading, results, empty, error and pagination states.
+                .frame(width: gridWidth, alignment: .leading)
+                .frame(maxWidth: gridWidth == nil ? nil : .infinity, alignment: .leading)
+            #endif
+            .padding(.horizontal, catalogHorizontalInset).padding(.vertical, 12)
+            .foundationBottomChromeEndPadding()
         }
         .foundationBottomChromeScrollClearance()
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
@@ -436,11 +567,43 @@ struct FoundationLibraryIndexView: View {
             .environment(\.foundationChromeUIItemCount, displayed.items.count)
             .environment(\.foundationChromeUIHasMore, displayed.nextStartIndex != nil)
         #endif
+        #if os(macOS)
+            .onScrollPhaseChange { _, phase in
+                if kind == .album { requestBrowsingPage(phase) }
+            }
+        #endif
         .accessibilityIdentifier("library-index-\(kind)")
         .refreshable {
             requestVisibleRefresh()
         }
     }
+
+    #if os(macOS)
+        private func requestBrowsingPage(_ phase: ScrollPhase) {
+            guard displayed.hasMorePages else { return }
+            $browsingDemand.requestPageOnScroll(
+                to: phase, active: isActive && isVisible, allowsNetwork: !usesLocalCatalog,
+                isLoading: displayed.isLoading, hasError: displayed.errorMessage != nil)
+        }
+
+        /// Changing just the provider cursor must not rearm an already mounted
+        /// footer. A new catalog, refresh, visible entry or user scroll may do so.
+        private func browsingFooter(
+            _ pageModel: FoundationBrowseModel, active: Bool
+        ) -> some View {
+            FoundationPaginationFooter(
+                demand: $browsingDemand, isLoading: pageModel.isLoading,
+                isEnabled: active && !usesLocalCatalog, hasError: pageModel.errorMessage != nil
+            ) {
+                await pageModel.loadNextVisiblePage(
+                    ifActive: { isActive && isVisible && displayed === pageModel },
+                    allowsNetwork: { !usesLocalCatalog }, using: loadPage)
+            }
+            .id("\(library.catalogScopeID)-\(kind)-\(term)-\(revision)")
+            .frame(minHeight: 24)
+            .listRowSeparator(.hidden)
+        }
+    #endif
 
     /// A visible footer retains one demand through initial publication/cache completion.
     /// The stable task host owns the subscription and cancels it when the footer leaves.
@@ -484,6 +647,7 @@ struct FoundationLibraryIndexView: View {
 
     private func requestVisibleRefresh() {
         guard isActive, isVisible else { return }
+        clearNativeScrollPosition()
         selectedLetter = nil
         awaitingLetterAnchor = false
         if !usesLocalCatalog { displayed.request(.refresh) }
@@ -498,6 +662,7 @@ struct FoundationLibraryIndexView: View {
 
     private func chooseLetter(_ letter: String) {
         guard FoundationAlphabetAnchors.titles.contains(letter) else { return }
+        clearNativeScrollPosition()
         if usesLocalCatalog {
             let items = displayed.items
             guard
@@ -520,6 +685,8 @@ struct FoundationLibraryIndexView: View {
     }
 
     #if os(iOS)
+        private func clearNativeScrollPosition() { alphabetPosition.clear() }
+
         private func alphabetList(
             transition: FoundationCollectionTransitionContext?, viewport: CGSize,
             placeholderRows: Int
@@ -557,6 +724,11 @@ struct FoundationLibraryIndexView: View {
                     nextPageIdentity: displayed.nextStartIndex.map { "\($0):\(revision)" },
                     anchorRowID: anchorRowID,
                     anchorRevision: anchorRevision,
+                    retainedPosition: alphabetPosition,
+                    positionContext: .init(
+                        metadataScope: library.metadataScopeID, kind: kind, query: term,
+                        letter: selectedLetter, downloadedOnly: downloadedOnly,
+                        offline: connectivity.localOnly),
                     onDemandNextPage: { demandRevision += 1 },
                     onRefresh: {
                         requestVisibleRefresh()
@@ -660,6 +832,10 @@ struct FoundationLibraryIndexView: View {
                 }
             }
         }
+    #elseif os(macOS)
+        private func clearNativeScrollPosition() { macPosition.clear() }
+    #else
+        private func clearNativeScrollPosition() {}
     #endif
 
     private func currentIndexItem(_ intent: FoundationLibraryIndexSelection.Intent)
@@ -703,6 +879,799 @@ struct FoundationLibraryIndexView: View {
 
 /// Only LibraryIndex's configured unique catalogs may resolve a held item action.
 /// Collection/playlist occurrences keep their separate source-position policy.
+#if os(macOS)
+    /// One index owns its semantic anchor and a bounded weak set of realized rows.
+    /// None of this state publishes layout or player updates back into SwiftUI.
+    @MainActor
+    final class FoundationMacIndexScrollPosition {
+        struct Context: Equatable {
+            let catalog: FoundationLibraryIndexSelection.Context
+            let kind: FoundationItem.Kind
+            let anchorRevision: Int
+            let rowHeight: CGFloat
+            let dynamicTypeSize: DynamicTypeSize
+            let layoutDirection: LayoutDirection
+            let downloadedOnly: Bool
+            let offline: Bool
+        }
+        struct Anchor {
+            let identity: FoundationLibraryIndexSelection.Identity
+            let scrollID: String
+            let offset: CGFloat
+        }
+        struct Snapshot {
+            let context: Context
+            let generation: UInt
+            let origin: CGPoint
+            let viewport: CGSize
+            let document: CGSize
+            let flipped: Bool
+            let anchor: Anchor?
+        }
+        private struct Row {
+            weak var view: FoundationMacIndexRowProbe?
+        }
+        private var membership: [FoundationItem] = []
+        private var memberIDs: Set<String> = []
+        private var model: ObjectIdentifier?
+        private var rows: [ObjectIdentifier: Row] = [:]
+        private weak var viewport: FoundationMacIndexScrollProbe?
+        private weak var capturedRow: FoundationMacIndexRowProbe?
+        private(set) var generation: UInt = 0
+        private(set) var snapshot: Snapshot?
+        var registeredRowCount: Int { rows.count }
+
+        func observeMembership(_ items: [FoundationItem], owner: ObjectIdentifier) {
+            guard model != owner || items != membership else { return }
+            clear()
+            model = owner
+            membership = items
+            memberIDs = Set(items.map(\.id))
+            rows = rows.filter { _, row in
+                guard let view = row.view, let identity = view.identity else { return false }
+                let keep = memberIDs.contains(identity.itemID) && view.catalog?.model == owner
+                if !keep { view.registrationWasRemoved(by: self) }
+                return keep
+            }
+        }
+
+        func clear() {
+            generation &+= 1
+            snapshot = nil
+            capturedRow = nil
+            viewport?.positionWasCleared()
+        }
+
+        func userBeganScrolling() { viewport?.userBeganScrolling() }
+        func captureUserScrollGeometry() { viewport?.captureUserScrollGeometry() }
+
+        fileprivate func bind(_ viewport: FoundationMacIndexScrollProbe) {
+            if let previous = self.viewport, previous !== viewport {
+                previous.relinquishForReplacement()
+            }
+            self.viewport = viewport
+            // Rows may register before the enclosing native scroll view attaches.
+            // Measuring the retained weak registrations here needs no incidental redraw.
+            viewport.rowsChanged()
+        }
+
+        fileprivate func unbind(_ viewport: FoundationMacIndexScrollProbe) {
+            if self.viewport === viewport { self.viewport = nil }
+        }
+
+        fileprivate func register(_ view: FoundationMacIndexRowProbe) -> Bool {
+            guard let identity = view.identity, let catalog = view.catalog else { return false }
+            if let viewport, viewport.currentCatalog == catalog, model == catalog.model,
+                !memberIDs.contains(identity.itemID)
+            {
+                return false
+            }
+            let key = ObjectIdentifier(view)
+            if rows[key]?.view === view { return true }
+            if rows.count >= 512 {
+                rows = rows.filter { _, row in
+                    guard let view = row.view else { return false }
+                    let keep = viewport?.retainsForRegistry(view) ?? true
+                    if !keep { view.registrationWasRemoved(by: self) }
+                    return keep
+                }
+            }
+            guard rows.count < 512 else { return false }
+            // Distinct native views can briefly carry the same semantic ID during
+            // viewport replacement. Keep both weakly; measurement proves ownership.
+            rows[key] = Row(view: view)
+            viewport?.rowsChanged()
+            return true
+        }
+
+        fileprivate func rowGeometryChanged() { viewport?.rowsChanged() }
+
+        fileprivate func unregister(_ view: FoundationMacIndexRowProbe) {
+            view.registrationWasRemoved(by: self)
+            if capturedRow === view { capturedRow = nil }
+            let key = ObjectIdentifier(view)
+            guard rows[key]?.view === view else { return }
+            rows.removeValue(forKey: key)
+        }
+
+        fileprivate func measuredRow(
+            identity: FoundationLibraryIndexSelection.Identity,
+            in viewport: FoundationMacIndexScrollProbe
+        ) -> (FoundationMacIndexRowProbe, CGRect)? {
+            guard memberIDs.contains(identity.itemID) else { return nil }
+            for entry in rows.values {
+                guard let row = entry.view, row.identity == identity,
+                    let frame = viewport.measure(row)
+                else { continue }
+                return (row, frame)
+            }
+            return nil
+        }
+
+        fileprivate func capture(
+            _ scroll: NSScrollView, context: Context, viewport: FoundationMacIndexScrollProbe,
+            requiresAnchor: Bool
+        ) {
+            guard model == context.catalog.model, !membership.isEmpty,
+                let document = scroll.documentView, viewport.bounds.width > 0,
+                viewport.bounds.height > 0, document.bounds.width > 0, document.bounds.height > 0,
+                scroll.contentView.bounds.origin.x.isFinite,
+                scroll.contentView.bounds.origin.y.isFinite
+            else { return }
+            let visible = viewport.convert(viewport.bounds, to: nil)
+            var selected: (FoundationMacIndexRowProbe, CGRect)?
+            if requiresAnchor {
+                // Songs realize at .top. Keep a full leading track for short
+                // corrections, without changing other indexes' first-hit policy.
+                func qualifies(_ frame: CGRect) -> Bool {
+                    context.kind != .track
+                        || (frame.minY >= visible.minY && frame.maxY <= visible.maxY
+                            && visible.maxY - frame.maxY < frame.height)
+                }
+                if let row = capturedRow, let identity = row.identity,
+                    memberIDs.contains(identity.itemID), let frame = viewport.measure(row),
+                    frame.intersects(visible), qualifies(frame)
+                {
+                    selected = (row, frame)
+                } else {
+                    var bestCoverage: CGFloat = 0
+                    for entry in rows.values {
+                        guard let row = entry.view, let identity = row.identity,
+                            memberIDs.contains(identity.itemID), let frame = viewport.measure(row),
+                            frame.intersects(visible)
+                        else { continue }
+                        if qualifies(frame) {
+                            selected = (row, frame)
+                            break
+                        }
+                        // A partial row or a gap above the first full row can
+                        // leave no leading match. Prefer coverage, then height.
+                        let coverage = frame.intersection(visible).height / frame.height
+                        if let (_, prior) = selected,
+                            coverage < bestCoverage
+                                || (coverage == bestCoverage && frame.maxY <= prior.maxY)
+                        {
+                            continue
+                        }
+                        selected = (row, frame)
+                        bestCoverage = coverage
+                    }
+                    capturedRow = selected?.0
+                }
+            }
+            let anchor = selected.flatMap { row, frame -> Anchor? in
+                guard let identity = row.identity, let scrollID = row.scrollID else { return nil }
+                return Anchor(
+                    identity: identity, scrollID: scrollID, offset: visible.maxY - frame.maxY)
+            }
+            guard !requiresAnchor || anchor != nil else { return }
+            snapshot = .init(
+                context: context, generation: generation,
+                origin: scroll.contentView.bounds.origin, viewport: viewport.bounds.size,
+                document: document.bounds.size, flipped: document.isFlipped, anchor: anchor)
+        }
+
+        fileprivate func validSnapshot(
+            _ scroll: NSScrollView, context: Context, viewport: FoundationMacIndexScrollProbe
+        ) -> Snapshot? {
+            guard let saved = snapshot else { return nil }
+            guard saved.context == context, saved.generation == generation,
+                model == context.catalog.model, let document = scroll.documentView,
+                saved.viewport == viewport.bounds.size, saved.flipped == document.isFlipped
+            else {
+                clear()
+                return nil
+            }
+            return saved
+        }
+
+        fileprivate func restoreRaw(_ scroll: NSScrollView, saved: Snapshot) {
+            // Only surfaces without semantic row realization use the old geometry contract.
+            guard saved.document == scroll.documentView?.bounds.size else {
+                clear()
+                return
+            }
+            var bounds = scroll.contentView.bounds
+            bounds.origin = saved.origin
+            let constrained = scroll.contentView.constrainBoundsRect(bounds)
+            scroll.contentView.scroll(to: constrained.origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    struct FoundationMacIndexRowAnchor: NSViewRepresentable {
+        let position: FoundationMacIndexScrollPosition
+        let identity: FoundationLibraryIndexSelection.Identity
+        let catalog: FoundationLibraryIndexSelection.Context
+        let scrollID: String
+        let active: Bool
+
+        func makeNSView(context: Context) -> FoundationMacIndexRowProbe {
+            FoundationMacIndexRowProbe()
+        }
+
+        func updateNSView(_ view: FoundationMacIndexRowProbe, context: Context) {
+            view.configure(
+                position: position, identity: identity, catalog: catalog,
+                scrollID: scrollID, active: active)
+        }
+
+        static func dismantleNSView(_ view: FoundationMacIndexRowProbe, coordinator: ()) {
+            view.retire()
+        }
+    }
+
+    @MainActor
+    final class FoundationMacIndexRowProbe: NSView {
+        private weak var position: FoundationMacIndexScrollPosition?
+        private(set) var identity: FoundationLibraryIndexSelection.Identity?
+        private(set) var catalog: FoundationLibraryIndexSelection.Context?
+        private(set) var scrollID: String?
+        private var active = false
+        private weak var registeredPosition: FoundationMacIndexScrollPosition?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func configure(
+            position: FoundationMacIndexScrollPosition,
+            identity: FoundationLibraryIndexSelection.Identity,
+            catalog: FoundationLibraryIndexSelection.Context, scrollID: String, active: Bool
+        ) {
+            if self.position !== position || self.identity != identity || self.catalog != catalog {
+                self.position?.unregister(self)
+                self.position = position
+                self.identity = identity
+                self.catalog = catalog
+            }
+            self.scrollID = scrollID
+            self.active = active
+            if active { report() } else { self.position?.unregister(self) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            report()
+        }
+
+        override func layout() {
+            super.layout()
+            report()
+        }
+
+        override func viewWillDraw() {
+            super.viewWillDraw()
+            // The ordinary draw path does no geometry conversion, registry scan
+            // or dispatch. Only an evicted/rebound live row must register again.
+            if registeredPosition !== position { report() }
+        }
+
+        private func report() {
+            guard active, let position else { return }
+            if registeredPosition === position {
+                position.rowGeometryChanged()
+            } else if position.register(self) {
+                registeredPosition = position
+            }
+        }
+
+        fileprivate func registrationWasRemoved(by position: FoundationMacIndexScrollPosition) {
+            if registeredPosition === position { registeredPosition = nil }
+        }
+
+        func retire() {
+            active = false
+            position?.unregister(self)
+            position = nil
+            identity = nil
+            catalog = nil
+            scrollID = nil
+            registeredPosition = nil
+        }
+    }
+
+    struct FoundationMacIndexScrollRetention: NSViewRepresentable {
+        let position: FoundationMacIndexScrollPosition
+        let model: FoundationBrowseModel
+        let context: FoundationMacIndexScrollPosition.Context
+        let active: Bool
+        var realize: (@MainActor (String) -> Void)? = nil
+
+        func makeNSView(context: Context) -> FoundationMacIndexScrollProbe {
+            FoundationMacIndexScrollProbe()
+        }
+
+        func updateNSView(_ view: FoundationMacIndexScrollProbe, context: Context) {
+            view.configure(
+                position: position, model: model, scope: self.context, active: active,
+                realize: realize)
+        }
+
+        static func dismantleNSView(_ view: FoundationMacIndexScrollProbe, coordinator: ()) {
+            view.retire()
+        }
+    }
+
+    /// Passive, owner-scoped native edge for one realization and bounded geometry correction.
+    @MainActor
+    final class FoundationMacIndexScrollProbe: NSView {
+        private struct Pending {
+            let snapshot: FoundationMacIndexScrollPosition.Snapshot
+            let lifecycle: UInt
+            let captureRevision: UInt
+            let requiresMovement: Bool
+            var sawMovement = false
+            var remainingReflows = 2
+            weak var document: NSView?
+        }
+        private weak var position: FoundationMacIndexScrollPosition?
+        private weak var model: FoundationBrowseModel?
+        private weak var scroll: NSScrollView?
+        private weak var clip: NSClipView?
+        private var scope: FoundationMacIndexScrollPosition.Context?
+        private var realize: (@MainActor (String) -> Void)?
+        private var membershipObservation: AnyCancellable?
+        private var boundsObservation: NSObjectProtocol?
+        private var documentObservation: NSObjectProtocol?
+        private weak var observedDocument: NSView?
+        private var priorBoundsNotifications = false
+        private var priorDocumentNotifications = false
+        private var active = false
+        private var lifecycle: UInt = 0
+        private var captureRevision: UInt = 0
+        private var lastOrigin = CGPoint.zero
+        private var restorationQueued = false
+        private var restorationAttempted = false
+        private var captureQueued = false
+        private var captureTicket: UInt = 0
+        private var correctionQueued = false
+        private var wantsCapture = false
+        private var applyingCorrection = false
+        private var pending: Pending?
+
+        var isObserving: Bool {
+            boundsObservation != nil || membershipObservation != nil || documentObservation != nil
+        }
+        var isRestoring: Bool { pending != nil || restorationQueued }
+        fileprivate var currentCatalog: FoundationLibraryIndexSelection.Context? { scope?.catalog }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func configure(
+            position: FoundationMacIndexScrollPosition, model: FoundationBrowseModel,
+            scope: FoundationMacIndexScrollPosition.Context, active: Bool,
+            realize: (@MainActor (String) -> Void)? = nil
+        ) {
+            if self.position !== position || self.model !== model || self.scope != scope {
+                stopObserving()
+                self.position = position
+                self.model = model
+                self.scope = scope
+                restorationAttempted = false
+                if let saved = position.snapshot, saved.context != scope { position.clear() }
+            }
+            if self.active != active {
+                stopObserving()
+                restorationAttempted = false
+            }
+            self.realize = realize
+            self.active = active
+            activateIfReady()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopObserving()
+            restorationAttempted = false
+            activateIfReady()
+        }
+
+        override func layout() {
+            super.layout()
+            activateIfReady()
+            attemptCorrection()
+        }
+
+        private func matches(_ first: CGRect, _ second: CGRect) -> Bool {
+            first.width > 0 && first.height > 0 && second.width > 0 && second.height > 0
+                && [
+                    first.minX, first.minY, first.width, first.height,
+                    second.minX, second.minY, second.width, second.height,
+                ].allSatisfy(\.isFinite)
+                && abs(first.minX - second.minX) <= 2 && abs(first.minY - second.minY) <= 2
+                && abs(first.width - second.width) <= 2 && abs(first.height - second.height) <= 2
+        }
+
+        /// Match the full viewport or its public content-inset-adjusted logical area.
+        /// Hit testing still proves the actual owned scroll view in this window.
+        func ownedScroll(at point: CGPoint) -> NSScrollView? {
+            guard let window, let content = window.contentView,
+                bounds.contains(convert(point, from: nil)),
+                let hit = content.hitTest(content.convert(point, from: nil)),
+                let candidate = (hit as? NSScrollView) ?? hit.enclosingScrollView,
+                candidate.window === window
+            else { return nil }
+            let frame = candidate.convert(candidate.bounds, to: nil)
+            let expected = convert(bounds, to: nil)
+            if matches(frame, expected) { return candidate }
+            let inset = candidate.contentInsets
+            guard
+                [inset.top, inset.left, inset.bottom, inset.right].allSatisfy({
+                    $0.isFinite && $0 >= 0
+                })
+            else { return nil }
+            let logical = CGRect(
+                x: frame.minX + inset.left, y: frame.minY + inset.bottom,
+                width: frame.width - inset.left - inset.right,
+                height: frame.height - inset.top - inset.bottom)
+            return matches(logical, expected) ? candidate : nil
+        }
+
+        fileprivate func measure(_ row: FoundationMacIndexRowProbe) -> CGRect? {
+            guard let scope, let scroll, let identity = row.identity,
+                row.catalog == scope.catalog,
+                identity.sourceScopeKey == scope.catalog.sourceScopeKey,
+                identity.kind == scope.kind, row.window === window,
+                row.enclosingScrollView === scroll, row.bounds.width > 0, row.bounds.height > 0
+            else { return nil }
+            let frame = row.convert(row.bounds, to: nil)
+            guard [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite) else {
+                return nil
+            }
+            return frame
+        }
+
+        fileprivate func retainsForRegistry(_ row: FoundationMacIndexRowProbe) -> Bool {
+            guard let frame = measure(row) else { return false }
+            return frame.intersects(convert(bounds, to: nil))
+        }
+
+        fileprivate func rowsChanged() {
+            if pending != nil { attemptCorrection() }
+            if wantsCapture { queueCapture() }
+        }
+
+        fileprivate func positionWasCleared() {
+            captureTicket &+= 1
+            captureQueued = false
+            restorationQueued = false
+            restorationAttempted = true
+            pending = nil
+            wantsCapture = false
+            stopDocumentObservation()
+        }
+
+        func captureUserScrollGeometry() {
+            guard active, pending == nil else { return }
+            wantsCapture = true
+            queueCapture()
+        }
+
+        func userBeganScrolling() {
+            guard active else { return }
+            captureRevision &+= 1
+            restorationAttempted = true
+            pending = nil
+            stopDocumentObservation()
+            position?.clear()
+            wantsCapture = false
+        }
+
+        private func activateIfReady() {
+            guard active, window != nil, let model, let position, let scope,
+                scope.catalog.model == ObjectIdentifier(model)
+            else { return }
+            if let scroll, scroll.contentView !== clip {
+                stopObserving()
+                restorationAttempted = false
+            }
+            if membershipObservation == nil {
+                let owner = ObjectIdentifier(model)
+                membershipObservation = model.$items.sink { [weak self] items in
+                    MainActor.assumeIsolated {
+                        guard let self, self.active, self.window != nil,
+                            self.scope?.catalog.model == owner
+                        else { return }
+                        self.position?.observeMembership(items, owner: owner)
+                        if self.pending?.snapshot.generation != self.position?.generation {
+                            self.pending = nil
+                            self.stopDocumentObservation()
+                        }
+                    }
+                }
+            }
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            if scroll == nil {
+                let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+                guard let candidate = ownedScroll(at: center) else { return }
+                scroll = candidate
+                clip = candidate.contentView
+                lastOrigin = candidate.contentView.bounds.origin
+                // Retire a predecessor before taking the notification flag lease.
+                position.bind(self)
+                priorBoundsNotifications = candidate.contentView.postsBoundsChangedNotifications
+                candidate.contentView.postsBoundsChangedNotifications = true
+                boundsObservation = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification, object: candidate.contentView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.boundsChanged() }
+                }
+            }
+            guard !restorationAttempted, !restorationQueued, let scroll else { return }
+            restorationQueued = true
+            let ticket = lifecycle
+            let originRevision = captureRevision
+            let ownerGeneration = position.generation
+            DispatchQueue.main.async { [weak self, weak scroll] in
+                guard let self, self.lifecycle == ticket else { return }
+                self.restorationQueued = false
+                guard self.active, self.window != nil, let scroll,
+                    self.scroll === scroll, self.scope == scope,
+                    self.clip === scroll.contentView,
+                    self.captureRevision == originRevision, position.generation == ownerGeneration,
+                    self.isOwned(scroll)
+                else { return }
+                guard position.snapshot != nil else {
+                    self.restorationAttempted = true
+                    return
+                }
+                guard let document = scroll.documentView,
+                    document.bounds.width > 0, document.bounds.height > 0
+                else { return }
+                self.restorationAttempted = true
+                guard let saved = position.validSnapshot(scroll, context: scope, viewport: self)
+                else { return }
+                if let anchor = saved.anchor, let realize = self.realize {
+                    let viewport = self.convert(self.bounds, to: nil)
+                    let measured = position.measuredRow(identity: anchor.identity, in: self)
+                    let visible = measured.map { $0.1.intersects(viewport) } ?? false
+                    let canCorrectVisible =
+                        measured.map {
+                            visible
+                                && self.correctionBounds(saved: saved, frame: $0.1, scroll: scroll)
+                                    != nil
+                        } ?? false
+                    self.pending = Pending(
+                        snapshot: saved, lifecycle: ticket, captureRevision: originRevision,
+                        requiresMovement: !visible, document: scroll.documentView)
+                    self.observeDocument(scroll.documentView)
+                    // An already-visible semantic row needs no realization command.
+                    // Otherwise wait for the one request's actual native movement,
+                    // not merely for an early row registration from its layout pass.
+                    if !canCorrectVisible { realize(anchor.scrollID) }
+                    self.attemptCorrection()
+                } else if self.realize == nil {
+                    self.applyingCorrection = true
+                    position.restoreRaw(scroll, saved: saved)
+                    self.lastOrigin = scroll.contentView.bounds.origin
+                    self.applyingCorrection = false
+                } else {
+                    // A semantic surface never substitutes a guessed native origin.
+                    position.clear()
+                }
+            }
+        }
+
+        private func isOwned(_ scroll: NSScrollView) -> Bool {
+            let center = convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil)
+            return ownedScroll(at: center) === scroll
+        }
+
+        private func correctionBounds(
+            saved: FoundationMacIndexScrollPosition.Snapshot, frame: CGRect, scroll: NSScrollView
+        ) -> CGRect? {
+            guard let anchor = saved.anchor, let document = scroll.documentView else { return nil }
+            let viewport = convert(bounds, to: nil)
+            let currentOffset = viewport.maxY - frame.maxY
+            var desired = scroll.contentView.bounds
+            desired.origin.x = saved.origin.x
+            let delta = currentOffset - anchor.offset
+            desired.origin.y += document.isFlipped ? delta : -delta
+            let constrained = scroll.contentView.constrainBoundsRect(desired)
+            guard abs(constrained.origin.x - desired.origin.x) <= 0.5,
+                abs(constrained.origin.y - desired.origin.y) <= 0.5
+            else { return nil }
+            return constrained
+        }
+
+        private func attemptCorrection() {
+            guard pending != nil, !correctionQueued, !applyingCorrection else { return }
+            correctionQueued = true
+            let ticket = lifecycle
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lifecycle == ticket else { return }
+                self.correctionQueued = false
+                guard let pending = self.pending, let position = self.position,
+                    let scope = self.scope, let scroll = self.scroll,
+                    let document = scroll.documentView,
+                    self.active, self.window != nil, self.clip === scroll.contentView,
+                    pending.lifecycle == self.lifecycle,
+                    pending.captureRevision == self.captureRevision,
+                    pending.snapshot.generation == position.generation,
+                    pending.snapshot.context == scope, pending.document === document,
+                    !pending.requiresMovement || pending.sawMovement,
+                    position.validSnapshot(scroll, context: scope, viewport: self) != nil,
+                    self.isOwned(scroll), let anchor = pending.snapshot.anchor,
+                    let (_, frame) = position.measuredRow(identity: anchor.identity, in: self)
+                else { return }
+                let viewport = self.convert(self.bounds, to: nil)
+                if !frame.intersects(viewport) {
+                    // A lazy realization may stop just short of the requested row.
+                    // Admit only its measured, owned geometry after native movement
+                    // and within one viewport of the saved offset.
+                    guard pending.requiresMovement, pending.sawMovement,
+                        frame.maxX > viewport.minX, frame.minX < viewport.maxX,
+                        abs(viewport.maxY - frame.maxY - anchor.offset) <= viewport.height,
+                        document.bounds.contains(document.convert(frame, from: nil))
+                    else { return }
+                }
+                guard
+                    let constrained = self.correctionBounds(
+                        saved: pending.snapshot, frame: frame, scroll: scroll)
+                else { return }  // Wait for the owned document/row's next geometry event.
+                let origin = scroll.contentView.bounds.origin
+                if abs(constrained.origin.y - origin.y) > 0.5
+                    || abs(constrained.origin.x - origin.x) > 0.5
+                {
+                    let height = document.bounds.height
+                    self.applyingCorrection = true
+                    scroll.contentView.scroll(to: constrained.origin)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    self.applyingCorrection = false
+                    guard self.lifecycle == ticket, self.pending != nil,
+                        self.captureRevision == pending.captureRevision
+                    else { return }
+                    self.lastOrigin = scroll.contentView.bounds.origin
+                    // Scrolling a lazy List can synchronously resize the document
+                    // and displace the target. Recompute from the same measured
+                    // row after layout, never replay the old clip origin.
+                    if pending.remainingReflows > 0, scroll.documentView === document,
+                        abs(document.bounds.height - height) > 0.5,
+                        let (_, moved) = position.measuredRow(identity: anchor.identity, in: self),
+                        abs(self.convert(self.bounds, to: nil).maxY - moved.maxY - anchor.offset)
+                            > 0.5
+                    {
+                        self.pending?.remainingReflows -= 1
+                        self.attemptCorrection()
+                        return
+                    }
+                }
+                self.pending = nil
+                self.stopDocumentObservation()
+                self.wantsCapture = false
+            }
+        }
+
+        private func observeDocument(_ document: NSView?) {
+            stopDocumentObservation()
+            guard let document else { return }
+            observedDocument = document
+            priorDocumentNotifications = document.postsFrameChangedNotifications
+            document.postsFrameChangedNotifications = true
+            documentObservation = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification, object: document, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.attemptCorrection() }
+            }
+        }
+
+        private func stopDocumentObservation() {
+            if let documentObservation {
+                NotificationCenter.default.removeObserver(documentObservation)
+            }
+            documentObservation = nil
+            if let observedDocument {
+                observedDocument.postsFrameChangedNotifications = priorDocumentNotifications
+            }
+            observedDocument = nil
+        }
+
+        private func boundsChanged() {
+            guard active, let scroll, self.clip === scroll.contentView, scroll.window === window,
+                scroll.contentView.bounds.origin != lastOrigin
+            else { return }
+            lastOrigin = scroll.contentView.bounds.origin
+            guard !applyingCorrection else { return }
+            if pending != nil
+                || (restorationQueued && realize != nil && position?.snapshot?.anchor != nil)
+            {
+                // Native layout and our single realization are not user gestures.
+                pending?.sawMovement = true
+                attemptCorrection()
+                return
+            }
+            captureRevision &+= 1
+            restorationAttempted = true
+            wantsCapture = true
+            queueCapture()
+        }
+
+        private func queueCapture() {
+            guard !captureQueued, pending == nil else { return }
+            captureQueued = true
+            let ticket = lifecycle
+            captureTicket &+= 1
+            let request = captureTicket
+            let generation = position?.generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lifecycle == ticket, self.captureTicket == request else {
+                    return
+                }
+                self.captureQueued = false
+                // Coalesce a burst into its latest native geometry, rather than
+                // discarding the last event because an earlier callback was queued.
+                guard self.active, self.window != nil, self.pending == nil,
+                    let scroll = self.scroll,
+                    self.clip === scroll.contentView, let position = self.position,
+                    position.generation == generation, let scope = self.scope, self.isOwned(scroll)
+                else { return }
+                position.capture(
+                    scroll, context: scope, viewport: self, requiresAnchor: self.realize != nil)
+                if position.snapshot?.origin == scroll.contentView.bounds.origin {
+                    self.wantsCapture = false
+                }
+            }
+        }
+
+        fileprivate func relinquishForReplacement() {
+            active = false
+            stopObserving()
+        }
+
+        func retire() {
+            active = false
+            stopObserving()
+            model = nil
+            position = nil
+            scope = nil
+            realize = nil
+        }
+
+        private func stopObserving() {
+            lifecycle &+= 1
+            restorationQueued = false
+            correctionQueued = false
+            captureQueued = false
+            captureTicket &+= 1
+            pending = nil
+            wantsCapture = false
+            stopDocumentObservation()
+            if let boundsObservation {
+                NotificationCenter.default.removeObserver(boundsObservation)
+            }
+            boundsObservation = nil
+            if let clip { clip.postsBoundsChangedNotifications = priorBoundsNotifications }
+            position?.unbind(self)
+            scroll = nil
+            clip = nil
+            membershipObservation?.cancel()
+            membershipObservation = nil
+        }
+
+        isolated deinit { stopObserving() }
+    }
+#endif
+
 @MainActor
 enum FoundationLibraryIndexSelection {
     struct Identity: Hashable {
@@ -871,6 +1840,19 @@ enum FoundationLibraryIndexSelection {
 
 /// Geometry policy shared by native hosted rows and viewport-sized cover placeholders.
 enum FoundationLibraryGridLayout {
+    #if os(macOS)
+        @MainActor
+        static func macGridWidth(
+            kind: FoundationItem.Kind, viewport: CGSize, inset: CGFloat, style: NSScroller.Style
+        ) -> CGFloat? {
+            guard kind == .playlist, style == .legacy else { return nil }
+            // A legacy scrollbar narrows the grid and shrinks square covers. Reserve
+            // its space even when those smaller rows would just fit without scrolling.
+            let gutter = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            return max(0, viewport.width - 2 * inset - gutter)
+        }
+    #endif
+
     static func rowCount(itemCount: Int, columns: Int) -> Int {
         guard itemCount > 0 else { return 0 }
         let count = max(1, columns)

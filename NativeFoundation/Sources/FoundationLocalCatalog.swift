@@ -63,17 +63,28 @@ actor FoundationLocalCatalogIndex {
     }
 
     func restore(sourceID: UUID) -> FoundationLocalCatalog {
-        let file = indexURL(sourceID)
-        guard files.fileExists(atPath: file.path) else {
-            return .init(sourceID: sourceID, state: .empty)
+        guard storage.isFileURL else { return .init(sourceID: sourceID, state: .corrupt) }
+        // A missing child does not prove absence when its directory has been
+        // replaced or redirected. Keep the opened directory as the read owner.
+        let directory = open(storage.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else {
+            return .init(sourceID: sourceID, state: errno == ENOENT ? .empty : .corrupt)
         }
+        defer { close(directory) }
+        let descriptor = openat(
+            directory, sourceID.uuidString + ".json",
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            return .init(sourceID: sourceID, state: errno == ENOENT ? .empty : .corrupt)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
         do {
-            let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey])
-            guard values.isSymbolicLink != true, let size = values.fileSize,
-                size <= Self.byteLimit
+            var attributes = stat()
+            guard fstat(descriptor, &attributes) == 0,
+                attributes.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                attributes.st_size >= 0, attributes.st_size <= Self.byteLimit
             else { return .init(sourceID: sourceID, state: .corrupt) }
-            let handle = try FileHandle(forReadingFrom: file)
-            defer { try? handle.close() }
             let data = try handle.read(upToCount: Self.byteLimit + 1) ?? Data()
             guard data.count <= Self.byteLimit else {
                 return .init(sourceID: sourceID, state: .corrupt)

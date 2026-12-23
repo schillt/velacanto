@@ -33,7 +33,14 @@ struct FoundationGenreCard: View {
     var artworkItem: FoundationItem? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var tint = Color.indigo
-    @State private var isVisible = false
+    #if os(macOS)
+        // Lazy grids mount each artwork task and cancel it at disappearance.
+        // A second onAppear toggle needlessly restarts the task for every tile.
+        private var artworkActive: Bool { isActive }
+    #else
+        @State private var isVisible = false
+        private var artworkActive: Bool { isActive && isVisible }
+    #endif
 
     var body: some View {
         Button(action: open) {
@@ -51,7 +58,7 @@ struct FoundationGenreCard: View {
                     ZStack {
                         FoundationCatalogArtwork(
                             item: artworkItem ?? genre, library: library,
-                            isActive: isActive && isVisible, size: geometry.size.width,
+                            isActive: artworkActive, size: geometry.size.width,
                             sampledColor: $tint
                         )
                         .id((artworkItem ?? genre).sharedArtworkIdentity)
@@ -71,7 +78,9 @@ struct FoundationGenreCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(genre.title)
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
+        #if os(iOS)
+            .onAppear { isVisible = true }
+            .onDisappear { isVisible = false }
+        #endif
     }
 }

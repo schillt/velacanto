@@ -52,10 +52,30 @@ enum FoundationAlbumTrackPolicy {
         isAvailable: (FoundationItem) -> Bool = { _ in true }
     ) -> [Int] {
         guard !showDuplicates else { return Array(tracks.indices) }
+        return visibleSourceIndices(
+            tracks, currentKeyAt: { key(for: tracks[$0], albumID: albumID) },
+            isAvailable: isAvailable)
+    }
+
+    /// Only the current occurrence key is prepared; canonical-eligibility fallback
+    /// belongs to the caller and must never turn a nil current key into a group.
+    static func visibleSourceIndices(
+        _ tracks: [FoundationItem], preparedCurrentKeys: [Key?],
+        isAvailable: (FoundationItem) -> Bool
+    ) -> [Int] {
+        precondition(tracks.count == preparedCurrentKeys.count)
+        return visibleSourceIndices(
+            tracks, currentKeyAt: { preparedCurrentKeys[$0] }, isAvailable: isAvailable)
+    }
+
+    private static func visibleSourceIndices(
+        _ tracks: [FoundationItem], currentKeyAt: (Int) -> Key?,
+        isAvailable: (FoundationItem) -> Bool
+    ) -> [Int] {
         var positions: [Key: Int] = [:]
         var result: [Int] = []
         for (index, item) in tracks.enumerated() {
-            guard let key = key(for: item, albumID: albumID) else {
+            guard let key = currentKeyAt(index) else {
                 result.append(index)
                 continue
             }

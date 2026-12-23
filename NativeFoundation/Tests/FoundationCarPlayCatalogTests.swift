@@ -2,8 +2,226 @@ import XCTest
 
 @testable import VelacantoFoundation
 
+#if os(iOS)
+    import CarPlay
+#endif
+
 @MainActor
 final class FoundationCarPlayCatalogTests: XCTestCase {
+    #if os(iOS)
+        @MainActor
+        private final class RowOwner {
+            let list = CPListTemplate(title: "Synthetic", sections: [])
+            var visible: CPListTemplate?
+            var projection: UUID? = UUID()
+            var connected = true
+
+            func rows() throws -> FoundationCarPlaySceneDelegate.PlaybackRows {
+                .init(
+                    template: list, projection: try XCTUnwrap(projection),
+                    isCurrent: { self.connected }, visibleList: { self.visible },
+                    currentProjection: { $0 === self.list ? self.projection : nil })
+            }
+        }
+
+        private func deliver(_ row: CPListItem) throws {
+            let handler = try XCTUnwrap(row.handler)
+            var completions = 0
+            handler(row, { completions += 1 })
+            XCTAssertEqual(completions, 1)
+        }
+
+        private func pausedDuplicates() -> (FoundationPlayer, [FoundationQueueEntry]) {
+            let player = FoundationPlayer(
+                resolve: { _ in throw FoundationLibraryError.unavailable },
+                activateSession: { XCTFail("Unexpected activation") }, deactivateSession: {},
+                observeSystemEvents: false)
+            let track = FoundationItem(
+                id: "duplicate", title: "Same song", subtitle: "Synthetic", kind: .track,
+                duration: 40)
+            let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[0].id,
+                        shuffleEnabled: false, repeatMode: .off), position: 1))
+            return (player, entries)
+        }
+
+        func testSupersededQueueRowCannotRestartPausedDuplicateHistory() throws {
+            let (player, entries) = pausedDuplicates()
+            defer { player.stop() }
+            let owner = RowOwner()
+            owner.visible = owner.list
+            let row = try owner.rows().queueRow(entries[0], player: player)
+            player.next(preservingPlaybackIntent: true)
+            owner.projection = UUID()
+            XCTAssertEqual(player.history.map(\.id), [entries[0].id])
+            XCTAssertFalse(player.wantsPlayback)
+            let generation = player.continuationGeneration
+            try deliver(row)
+            XCTAssertEqual(player.selectedEntryID, entries[1].id)
+            XCTAssertEqual(player.continuationGeneration, generation)
+            XCTAssertFalse(player.wantsPlayback)
+            XCTAssertEqual(player.state, .paused)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+
+        func testPoppedQueueRejectsRetainedRowAndCurrentDuplicateStillPlays() throws {
+            let (player, entries) = pausedDuplicates()
+            defer { player.stop() }
+            let owner = RowOwner()
+            let row = try owner.rows().queueRow(entries[2], player: player)
+            owner.visible = owner.list
+            owner.connected = false
+            try deliver(row)
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            owner.connected = true
+            owner.visible = nil
+            try deliver(row)
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            XCTAssertFalse(player.wantsPlayback)
+            owner.visible = CPListTemplate(title: "Another list", sections: [])
+            try deliver(row)
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            owner.projection = nil
+            owner.visible = owner.list
+            try deliver(row)
+            XCTAssertFalse(player.wantsPlayback)
+            owner.projection = UUID()
+            let fresh = try owner.rows().queueRow(entries[2], player: player)
+            try deliver(fresh)
+            XCTAssertEqual(player.selectedEntryID, entries[2].id)
+            XCTAssertTrue(player.wantsPlayback)
+            XCTAssertEqual(player.queue.map(\.id), entries.map(\.id))
+        }
+
+        func testBrowseRowRetiresAtPageRequestAndSurvivesReturnToCurrentList() throws {
+            let owner = RowOwner()
+            let first = CPListItem(text: "First", detailText: nil)
+            var opened: [Int] = []
+            try owner.rows().bind(first) { opened.append(1) }
+            owner.visible = owner.list
+            try deliver(first)
+            XCTAssertEqual(opened, [1])
+            // loadPage replaces the projection before the asynchronous provider returns.
+            owner.projection = UUID()
+            try deliver(first)
+            XCTAssertEqual(opened, [1])
+            let next = CPListItem(text: "Second", detailText: nil)
+            try owner.rows().bind(next) { opened.append(2) }
+            owner.visible = CPListTemplate(title: "Child", sections: [])
+            try deliver(next)
+            XCTAssertEqual(opened, [1])
+            owner.visible = owner.list
+            try deliver(next)
+            XCTAssertEqual(opened, [1, 2])
+        }
+
+        func testCurrentQueueRowStillRequiresOccurrenceAndLiveContext() throws {
+            let (player, entries) = pausedDuplicates()
+            defer { player.stop() }
+            let owner = RowOwner()
+            owner.visible = owner.list
+            let rows = try owner.rows()
+            let missing = FoundationQueueEntry(item: entries[0].item)
+            try deliver(rows.queueRow(missing, player: player))
+            owner.connected = false
+            try deliver(rows.queueRow(entries[1], player: player))
+            XCTAssertFalse(player.wantsPlayback)
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            XCTAssertNil(player.selectionTask)
+            owner.connected = true
+            try deliver(rows.queueRow(entries[1], player: player))
+            XCTAssertTrue(player.wantsPlayback)
+            XCTAssertEqual(player.selectedEntryID, entries[1].id)
+        }
+
+        func testNativePageSheetCancelFailureAndRetirementNeverChangeThePage() throws {
+            let navigation = try XCTUnwrap(
+                FoundationCarPlayCatalog.PageNavigation().advancing(to: 12))
+            var active = true
+            var dismissals = 0
+            var completion: ((Bool) -> Void)?
+            var loaded: [Int] = []
+            let sheet = FoundationCarPlaySceneDelegate.pageSheet(
+                navigation: navigation, itemCount: 12, nextOffset: 24,
+                isActive: { active },
+                dismiss: { callback in
+                    dismissals += 1
+                    completion = callback
+                }, load: { loaded.append($0.offset) })
+            XCTAssertEqual(sheet.message, "Items 13–24")
+            XCTAssertEqual(sheet.actions.map(\.title), ["Previous Page", "Next Page", "Cancel"])
+            let cancel = sheet.actions[2]
+            cancel.handler(cancel)
+            completion?(true)
+            XCTAssertEqual(dismissals, 1)
+            XCTAssertTrue(loaded.isEmpty)
+            let next = sheet.actions[1]
+            next.handler(next)
+            completion?(false)
+            XCTAssertTrue(loaded.isEmpty, "Failed dismissal must not load another page")
+            next.handler(next)
+            active = false
+            completion?(true)
+            XCTAssertTrue(
+                loaded.isEmpty, "Retired context/projection cannot publish after dismissal")
+            let count = dismissals
+            next.handler(next)
+            cancel.handler(cancel)
+            XCTAssertEqual(dismissals, count, "Stale actions cannot dismiss a new account's sheet")
+            active = true
+            next.handler(next)
+            completion?(true)
+            XCTAssertEqual(loaded, [24], "A valid retried action reaches its exact provider offset")
+            let previous = sheet.actions[0]
+            previous.handler(previous)
+            completion?(true)
+            XCTAssertEqual(loaded, [24, 0])
+        }
+    #endif
+
+    func testNativeMusicPageUsesFullCapacityWithoutLosingDuplicateOccurrences() {
+        let repeated = Self.item("duplicate", kind: .track)
+        let page = FoundationPage(items: Array(repeating: repeated, count: 40), nextStartIndex: 80)
+        let first = FoundationCarPlayCatalog.visiblePage(page, offset: 40, capacity: 12)
+        XCTAssertEqual(first.items.count, 12)
+        XCTAssertEqual(first.items.map(\.id), Array(repeating: "duplicate", count: 12))
+        XCTAssertEqual(first.nextStartIndex, 52)
+        let last = FoundationCarPlayCatalog.visiblePage(
+            .init(items: [repeated, repeated], nextStartIndex: 79), offset: 67, capacity: 12)
+        XCTAssertEqual(last.items.count, 2)
+        XCTAssertEqual(last.nextStartIndex, 79, "Retain the provider's actual continuation")
+        XCTAssertTrue(
+            FoundationCarPlayCatalog.visiblePage(page, offset: 0, capacity: 0).items.isEmpty)
+        XCTAssertNil(
+            FoundationCarPlayCatalog.visiblePage(page, offset: 0, capacity: 0).nextStartIndex)
+        XCTAssertNil(
+            FoundationCarPlayCatalog.visiblePage(page, offset: Int.max - 2, capacity: 12)
+                .nextStartIndex)
+    }
+
+    func testPageNavigationPreservesIrregularOffsetsAndBoundsRetainedHistory() throws {
+        typealias Navigation = FoundationCarPlayCatalog.PageNavigation
+        let initial = Navigation()
+        let second = try XCTUnwrap(initial.advancing(to: 7))
+        let third = try XCTUnwrap(second.advancing(to: 51))
+        XCTAssertEqual(third.previous()?.offset, 7)
+        XCTAssertEqual(third.previous()?.previous()?.offset, 0)
+        XCTAssertNil(initial.previousTitle)
+        XCTAssertEqual(third.previousTitle, "Previous Page")
+        XCTAssertNil(third.advancing(to: 51))
+        XCTAssertNil(third.advancing(to: 2))
+        var cursor = initial
+        for offset in 1...300 { cursor = try XCTUnwrap(cursor.advancing(to: offset)) }
+        XCTAssertEqual(cursor.previousOffsets.count, Navigation.historyLimit)
+        for _ in 0..<Navigation.historyLimit { cursor = try XCTUnwrap(cursor.previous()) }
+        XCTAssertEqual(cursor.offset, 172)
+        XCTAssertEqual(cursor.previousTitle, "First Page")
+        XCTAssertEqual(cursor.previous()?.offset, 0)
+    }
+
     func testClippedProviderPageContinuesAtFirstOmittedOffset() async throws {
         let library = CarPlayCatalogLibrary()
         let page = try await FoundationCarPlayCatalog.page(

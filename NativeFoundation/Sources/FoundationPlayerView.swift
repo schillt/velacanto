@@ -110,7 +110,11 @@ struct FoundationPlayerView: View {
                 playerSurface(geometry)
             }
             .onAppear { isVisible = true }
-            .onDisappear { isVisible = false }
+            .onDisappear {
+                isVisible = false
+                lyricsPresentation?.model.cancel()
+                lyricsPresentation = nil
+            }
             .foregroundStyle(.white).tint(.white)
             .navigationTitle("")
             #if os(iOS)
@@ -169,6 +173,7 @@ struct FoundationPlayerView: View {
                         )
                         .font(.system(size: 1)).frame(width: 1, height: 1).clipped().opacity(0.05)
                         .allowsHitTesting(false)
+                        FoundationHeldLyricsFixtureControl(library: library)
                     }
                 }
             }
@@ -345,18 +350,6 @@ struct FoundationPlayerView: View {
                     .opacity(contentMode == .artwork || splitPanel ? 1 : 0)
                     .accessibilityHidden(!splitPanel && contentMode != .artwork)
                     .allowsHitTesting(splitPanel || contentMode == .artwork)
-                    #if os(iOS)
-                        FoundationPlayerQueueTransitionLayer(model: artworkPresentation)
-                            .frame(width: artworkWidth, height: artworkHeight)
-                            .mask(artworkFade(contained: containedArtwork))
-                            .clipShape(
-                                RoundedRectangle(
-                                    cornerRadius: artworkRadius, style: .continuous)
-                            )
-                            .offset(x: artworkOffset, y: artworkTop)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    #endif
                     if let presentation = lyricsPresentation {
                         let entry = presentation.entry
                         FoundationLyricsView(
@@ -409,6 +402,12 @@ struct FoundationPlayerView: View {
             .onChange(of: landscape) { _, _ in
                 artworkPresentation?.cancelQueueTransition()
             }
+            .background {
+                // The queue header lies outside the centered hero's bounds.
+                // Both artwork anchors need the full player's drawing plane.
+                FoundationPlayerQueueTransitionLayer(model: artworkPresentation)
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
         #endif
         .background {
             GeometryReader { background in
@@ -456,6 +455,9 @@ struct FoundationPlayerView: View {
             }
             transport
             volumeControl
+            #if DEBUG && os(iOS)
+                FoundationSystemVolumeCheckControl()
+            #endif
             HStack {
                 Button {
                     toggleLyrics()
@@ -576,7 +578,9 @@ struct FoundationPlayerView: View {
                     availabilityChanged: { available in
                         guard player.selectedEntryID == entry.id else { return }
                         missingLyricsEntryID = available ? nil : entry.id
-                    })
+                    }
+                )
+                .id(presentation.id)
             } else if showingQueue {
                 FoundationQueueView(
                     player: player, library: library, isPresented: $showingQueue
@@ -703,7 +707,7 @@ struct FoundationPlayerView: View {
 
     @ViewBuilder private var volumeControl: some View {
         #if os(iOS)
-            FoundationSystemVolumeView().frame(height: 44)
+            FoundationSystemVolumeView(player: player).frame(maxWidth: .infinity).frame(height: 44)
         #elseif os(macOS)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Player volume").font(.caption).foregroundStyle(.secondary)
@@ -837,6 +841,10 @@ struct FoundationPlayerView: View {
             .accessibilityLabel("Previous").disabled(selectedIndex == nil)
             Spacer()
             Button {
+                #if DEBUG && os(iOS)
+                    FoundationSystemVolumeDiagnostics.shared.recordTransportRequest(
+                        wantsPlayback: player.wantsPlayback)
+                #endif
                 player.togglePlayback()
             } label: {
                 Image(
@@ -882,7 +890,10 @@ struct FoundationPlayerView: View {
     }
 }
 
-private struct FoundationQueueView: View {
+private struct FoundationQueueView: View, FoundationQueueRows {
+    #if os(macOS)
+        var inspector = false
+    #endif
     @ObservedObject var player: FoundationPlayer
     let library: any FoundationLibrary
     @Binding var isPresented: Bool
@@ -901,12 +912,7 @@ private struct FoundationQueueView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var hasAnchoredOnOpen = false
-    @State private var currentHeaderHeight: CGFloat = 0
     @State private var historyIsVisible = false
-    #if os(macOS)
-        @State private var currentHeaderBottom: CGFloat = 0
-        @State private var historyHeaderBottom: CGFloat = 0
-    #endif
 
     private enum ScrollTarget: Hashable {
         case current
@@ -973,83 +979,26 @@ private struct FoundationQueueView: View {
                 GeometryReader { geometry in
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(
-                                alignment: .leading, spacing: 8, pinnedViews: [.sectionHeaders]
-                            ) {
+                            // Both row groups already measure every occurrence. Keep their
+                            // actual extents in the scroll document even when offscreen.
+                            VStack(alignment: .leading, spacing: 8) {
                                 if !player.history.isEmpty {
-                                    Section {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            ForEach(player.history) { row($0) }
-                                        }
-                                        .mask { rowsBelowHeader(historyHeaderBottom) }
-                                    } header: {
-                                        historyHeader
-                                            .onGeometryChange(for: CGFloat.self) {
-                                                $0.frame(in: .named("queue-scroll")).maxY
-                                            } action: {
-                                                historyHeaderBottom = $0
-                                            }
-                                    }
-                                }
-                                Section {
                                     VStack(alignment: .leading, spacing: 8) {
-                                        ForEach(upcoming) { entry in
-                                            row(entry, canReorder: true)
-                                                .swipeActions(
-                                                    edge: .leading, allowsFullSwipe: true,
-                                                    content: {
-                                                        Button(
-                                                            "Play Next",
-                                                            systemImage:
-                                                                "text.line.first.and.arrowtriangle.forward"
-                                                        ) {
-                                                            queueEntry(entry, position: .next)
-                                                        }.tint(.indigo).labelStyle(.iconOnly)
-                                                        Button(
-                                                            "Play Last",
-                                                            systemImage:
-                                                                "text.line.last.and.arrowtriangle.forward"
-                                                        ) {
-                                                            queueEntry(entry, position: .last)
-                                                        }.tint(.blue).labelStyle(.iconOnly)
-                                                    }, onPresentationChanged: { _ in }
-                                                )
-                                                .swipeActions(
-                                                    edge: .trailing, allowsFullSwipe: true,
-                                                    content: {
-                                                        Button(
-                                                            "Remove from Up Next",
-                                                            systemImage: "minus", role: .destructive
-                                                        ) {
-                                                            guard isPresented else { return }
-                                                            player.removeUpcoming(entry.id)
-                                                        }
-                                                        .font(
-                                                            .system(
-                                                                .body, design: .rounded,
-                                                                weight: .bold)
-                                                        )
-                                                        .labelStyle(.iconOnly)
-                                                    }, onPresentationChanged: { _ in })
-                                        }
-                                        .reorderable()
+                                        pinnedHeader(historyHeader, in: .history)
+                                        macRows(player.history, upcoming: false)
+                                            .mask { rowsBelowHeader(.history) }
                                     }
-                                    .mask { rowsBelowHeader(currentHeaderBottom) }
-                                    .frame(
-                                        minHeight: max(
-                                            0, geometry.size.height - currentHeaderHeight),
-                                        alignment: .top)
-                                } header: {
-                                    currentHeader
-                                        .onGeometryChange(for: CGRect.self) {
-                                            $0.frame(in: .named("queue-scroll"))
-                                        } action: { frame in
-                                            currentHeaderHeight = frame.height
-                                            currentHeaderBottom = frame.maxY
-                                            historyIsVisible = frame.minY > 2
-                                        }
-                                        .id(ScrollTarget.current)
+                                    .coordinateSpace(name: QueueSection.history)
                                 }
+                                VStack(alignment: .leading, spacing: 8) {
+                                    pinnedHeader(currentHeader, in: .upcoming)
+                                        .id(ScrollTarget.current)
+                                    macRows(upcoming, upcoming: true)
+                                        .mask { rowsBelowHeader(.upcoming) }
+                                }
+                                // Reserve the viewport and the header gap for a short tail.
+                                .frame(minHeight: geometry.size.height + 8, alignment: .topLeading)
+                                .coordinateSpace(name: QueueSection.upcoming)
                             }
                             .reorderContainer(
                                 for: FoundationQueueEntry.self, isEnabled: isPresented
@@ -1163,13 +1112,78 @@ private struct FoundationQueueView: View {
     }
 
     #if os(macOS)
-        /// Native inspector material remains visible; scrolling rows cannot paint over headings.
-        private func rowsBelowHeader(_ headerBottom: CGFloat) -> some View {
-            GeometryReader { geometry in
-                let hiddenHeight = min(
-                    geometry.size.height,
-                    max(0, headerBottom - geometry.frame(in: .named("queue-scroll")).minY))
-                Rectangle().padding(.top, hiddenHeight)
+        /// Keep all row geometry and controls mounted. Only the decorative cover
+        /// needs the catalog cache, download state and an artwork task.
+        private struct QueueCover: View {
+            let entry: FoundationQueueEntry
+            let library: (any FoundationLibrary)?
+            let isPresented: Bool
+            @State private var visible = false
+
+            var body: some View {
+                ZStack {
+                    if visible {
+                        if let library {
+                            FoundationCatalogArtwork(
+                                item: entry.item, library: library, isActive: isPresented, size: 40)
+                        } else {
+                            InspectorCover(entry: entry, isPresented: isPresented)
+                        }
+                    } else {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.accentColor.opacity(0.18),
+                                        Color.accentColor.opacity(0.06),
+                                    ],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .accessibilityHidden(true)
+                .onScrollVisibilityChange(threshold: 0.001) { visible = $0 }
+            }
+        }
+
+        private struct InspectorCover: View {
+            @Environment(\.queueServices) private var services
+            let entry: FoundationQueueEntry
+            let isPresented: Bool
+
+            var body: some View {
+                if let services {
+                    FoundationCatalogArtwork(
+                        item: entry.item, library: services.library,
+                        isActive: isPresented, size: 40)
+                }
+            }
+        }
+
+        private enum QueueSection: Hashable, Sendable {
+            case history, upcoming
+        }
+
+        /// The header stays in layout. Its visual offset cannot take it past its own section.
+        private func pinnedHeader(_ header: some View, in section: QueueSection) -> some View {
+            header
+                .visualEffect { effect, geometry in
+                    let top = geometry.bounds(of: .named("queue-scroll"))?.minY ?? 0
+                    let end = geometry.bounds(of: .named(section))?.maxY ?? 0
+                    let travel = max(0, end - geometry.size.height)
+                    return effect.offset(y: min(max(0, top), travel))
+                }
+                .zIndex(1)
+        }
+
+        /// In row coordinates the section starts one header and one 8 pt gap above zero.
+        /// Hide only the part behind the pinned header, leaving the inspector translucent.
+        private func rowsBelowHeader(_ section: QueueSection) -> some View {
+            Rectangle().visualEffect { effect, geometry in
+                let top = geometry.bounds(of: .named("queue-scroll"))?.minY ?? 0
+                let start = geometry.bounds(of: .named(section))?.minY ?? 0
+                let height = max(0, -start - 8)
+                return effect.offset(y: min(geometry.size.height, max(0, top + height)))
             }
         }
     #endif
@@ -1332,27 +1346,234 @@ private struct FoundationQueueView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func row(_ entry: FoundationQueueEntry, canReorder: Bool = false) -> some View {
+    var rowSelection: UUID? { player.selectedEntryID }
+
+    @ViewBuilder func rowCover(_ entry: FoundationQueueEntry) -> some View {
+        #if os(macOS)
+            QueueCover(entry: entry, library: library, isPresented: isPresented)
+        #else
+            queueArtwork(entry, size: 40)
+        #endif
+    }
+
+    func catalogActions(_ entry: FoundationQueueEntry) -> some View {
+        FoundationItemMenu(
+            item: entry.item, actions: actions, initialFavorite: entry.item.isFavorite,
+            showsQueueActions: false, showsDownloadActions: false, library: library, player: player,
+            navigate: openItem,
+            canPerform: { _ in
+                isPresented && player.queue.contains(where: { $0.id == entry.id })
+            })
+    }
+
+    #if os(macOS)
+        @ViewBuilder private func macRows(
+            _ entries: [FoundationQueueEntry], upcoming: Bool
+        ) -> some View {
+            if inspector {
+                InspectorRows(
+                    entries: entries, upcoming: upcoming,
+                    context: InspectorContext(
+                        rowSelection: player.selectedEntryID, player: player,
+                        isPresented: isPresented
+                    )
+                )
+                .equatable()
+                .environment(
+                    \.queueServices,
+                    FoundationQueueServices(library: library, openItem: openItem))
+            } else {
+                sectionRows(entries, upcoming: upcoming) { row($0, canReorder: true) }
+            }
+        }
+
+        /// The inspector mounts with constant presentation and unmounts on close.
+        /// Compare full occurrences so metadata edits and duplicate moves invalidate rows.
+        private struct InspectorRows: View, Equatable {
+            let entries: [FoundationQueueEntry]
+            let upcoming: Bool
+            let context: InspectorContext
+
+            nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.context == rhs.context && lhs.upcoming == rhs.upcoming
+                    && lhs.entries == rhs.entries
+            }
+
+            var body: some View {
+                context.sectionRows(entries, upcoming: upcoming) { entry in
+                    InspectorOccurrence(
+                        entry: entry, context: context,
+                        first: entry.id == entries.first?.id, last: entry.id == entries.last?.id
+                    )
+                    .equatable()
+                }
+            }
+        }
+
+        /// Moving an occurrence across either boundary changes its available reorder actions.
+        private struct InspectorOccurrence: View, Equatable {
+            let entry: FoundationQueueEntry
+            let context: InspectorContext
+            let first: Bool
+            let last: Bool
+
+            nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.context == rhs.context && lhs.first == rhs.first && lhs.last == rhs.last
+                    && lhs.entry == rhs.entry
+            }
+
+            var body: some View {
+                context.row(entry, canReorder: true)
+            }
+        }
+
+        private struct InspectorContext: Equatable, FoundationQueueRows {
+            let rowSelection: UUID?
+            let player: FoundationPlayer
+            let isPresented: Bool
+
+            nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.player === rhs.player && lhs.isPresented == rhs.isPresented
+                    && lhs.rowSelection == rhs.rowSelection
+            }
+
+            func rowCover(_ entry: FoundationQueueEntry) -> some View {
+                QueueCover(entry: entry, library: nil, isPresented: isPresented)
+            }
+
+            func catalogActions(_ entry: FoundationQueueEntry) -> some View {
+                InspectorActions(entry: entry, player: player, isPresented: isPresented)
+            }
+        }
+
+        /// Read changing navigation and account services at their actual consumers.
+        private struct InspectorActions: View {
+            @Environment(\.queueServices) private var services
+            @EnvironmentObject private var actions: FoundationLibraryActions
+            let entry: FoundationQueueEntry
+            let player: FoundationPlayer
+            let isPresented: Bool
+
+            var body: some View {
+                if let services {
+                    FoundationItemMenu(
+                        item: entry.item, actions: actions, initialFavorite: entry.item.isFavorite,
+                        showsQueueActions: false, showsDownloadActions: false,
+                        library: services.library, player: player, navigate: services.openItem,
+                        canPerform: { _ in
+                            isPresented && player.queue.contains(where: { $0.id == entry.id })
+                        })
+                }
+            }
+        }
+    #endif
+}
+
+#if os(macOS)
+    private struct FoundationQueueServices {
+        let library: any FoundationLibrary
+        let openItem: (FoundationItem) -> Void
+    }
+
+    extension EnvironmentValues {
+        @Entry fileprivate var queueServices: FoundationQueueServices? = nil
+    }
+#endif
+
+@MainActor
+private protocol FoundationQueueRows {
+    associatedtype Cover: View
+    associatedtype CatalogActions: View
+    var player: FoundationPlayer { get }
+    var isPresented: Bool { get }
+    var rowSelection: UUID? { get }
+    func rowCover(_ entry: FoundationQueueEntry) -> Cover
+    func catalogActions(_ entry: FoundationQueueEntry) -> CatalogActions
+}
+
+extension FoundationQueueRows {
+    #if os(macOS)
+        @ViewBuilder fileprivate func sectionRows<UpcomingRow: View>(
+            _ entries: [FoundationQueueEntry], upcoming: Bool,
+            upcomingRow: @escaping (FoundationQueueEntry) -> UpcomingRow
+        ) -> some View {
+            if upcoming {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { entry in
+                        upcomingRow(entry)
+                            .swipeActions(
+                                edge: .leading, allowsFullSwipe: true,
+                                content: {
+                                    Button(
+                                        "Play Next",
+                                        systemImage:
+                                            "text.line.first.and.arrowtriangle.forward"
+                                    ) {
+                                        queueEntry(entry, position: .next)
+                                    }.tint(.indigo).labelStyle(.iconOnly)
+                                    Button(
+                                        "Play Last",
+                                        systemImage:
+                                            "text.line.last.and.arrowtriangle.forward"
+                                    ) {
+                                        queueEntry(entry, position: .last)
+                                    }.tint(.blue).labelStyle(.iconOnly)
+                                }, onPresentationChanged: { _ in }
+                            )
+                            .swipeActions(
+                                edge: .trailing, allowsFullSwipe: true,
+                                content: {
+                                    Button(
+                                        "Remove from Up Next",
+                                        systemImage: "minus", role: .destructive
+                                    ) {
+                                        guard isPresented else { return }
+                                        player.removeUpcoming(entry.id)
+                                    }
+                                    .font(
+                                        .system(
+                                            .body, design: .rounded,
+                                            weight: .bold)
+                                    )
+                                    .labelStyle(.iconOnly)
+                                }, onPresentationChanged: { _ in })
+                    }
+                    .reorderable()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(entries) { row($0) }
+                }
+            }
+        }
+    #endif
+
+    fileprivate func row(_ entry: FoundationQueueEntry, canReorder: Bool = false) -> some View {
         HStack {
             Button {
                 guard isPresented else { return }
                 player.select(entry.id)
             } label: {
                 HStack(spacing: 12) {
-                    queueArtwork(entry, size: 40)
+                    rowCover(entry)
                     VStack(alignment: .leading) {
                         Text(entry.item.title).font(.body.weight(.semibold)).lineLimit(2)
                         Text(entry.item.subtitle).font(.caption).foregroundStyle(.secondary)
                     }
+                    #if os(macOS)
+                        // Explicit label colors also render outside the vibrant sidebar during a drag.
+                        .foregroundStyle(
+                            Color(nsColor: .labelColor), Color(nsColor: .secondaryLabelColor))
+                    #endif
                     Spacer()
-                    if entry.id == player.selectedEntryID {
+                    if entry.id == rowSelection {
                         Image(systemName: "speaker.wave.2.fill")
                     }
                 }.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(entry.id == player.selectedEntryID ? "Current track" : "")
-            .accessibilityAddTraits(entry.id == player.selectedEntryID ? .isSelected : [])
+            .accessibilityValue(entry.id == rowSelection ? "Current track" : "")
+            .accessibilityAddTraits(entry.id == rowSelection ? .isSelected : [])
             .modifier(FoundationQueueFixtureIdentifier(kind: "select", entryID: entry.id))
             .contextMenu { menu(entry) }
             if canReorder {
@@ -1392,7 +1613,7 @@ private struct FoundationQueueView: View {
         .id(entry.id)
     }
 
-    private func moveAccessibleEntry(_ id: UUID, offset: Int) {
+    fileprivate func moveAccessibleEntry(_ id: UUID, offset: Int) {
         let entries = player.upcoming
         guard isPresented, let index = entries.firstIndex(where: { $0.id == id }),
             entries.indices.contains(index + offset)
@@ -1401,8 +1622,9 @@ private struct FoundationQueueView: View {
         player.reorderUpcoming([id], before: boundary < entries.count ? entries[boundary].id : nil)
     }
 
-    private func queueEntry(_ entry: FoundationQueueEntry, position: FoundationPlayer.QueuePosition)
-    {
+    fileprivate func queueEntry(
+        _ entry: FoundationQueueEntry, position: FoundationPlayer.QueuePosition
+    ) {
         guard isPresented, player.queue.contains(where: { $0.id == entry.id }) else { return }
         if player.upcoming.contains(where: { $0.id == entry.id }) {
             player.moveQueuedEntry(entry.id, position: position)
@@ -1412,7 +1634,7 @@ private struct FoundationQueueView: View {
         }
     }
 
-    @ViewBuilder private func menu(_ entry: FoundationQueueEntry) -> some View {
+    @ViewBuilder fileprivate func menu(_ entry: FoundationQueueEntry) -> some View {
         Section {
             Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
                 queueEntry(entry, position: .next)
@@ -1427,15 +1649,8 @@ private struct FoundationQueueView: View {
                 }
             }
         }
-        FoundationItemMenu(
-            item: entry.item, actions: actions, initialFavorite: entry.item.isFavorite,
-            showsQueueActions: false, showsDownloadActions: false, library: library, player: player,
-            navigate: openItem,
-            canPerform: { _ in
-                isPresented && player.queue.contains(where: { $0.id == entry.id })
-            })
+        catalogActions(entry)
     }
-
 }
 
 private func foundationQueueMetadataDetail(_ item: FoundationItem) -> String {
@@ -1739,13 +1954,16 @@ extension EnvironmentValues {
         var body: some View {
             VStack(spacing: 0) {
                 if mode == .queue {
-                    // Inspectors can retain content after closing; reset only on a queue opening.
-                    FoundationQueueView(
-                        player: player, library: library, isPresented: .constant(isPresented)
-                    ) {
-                        relatedItem = $0
+                    // A retained inspector should not build history and upcoming rows while closed.
+                    if isPresented {
+                        FoundationQueueView(
+                            inspector: true, player: player, library: library,
+                            isPresented: .constant(isPresented)
+                        ) {
+                            relatedItem = $0
+                        }
+                        .id(queuePresentation)
                     }
-                    .id(queuePresentation)
                 } else if connectivity.localOnly {
                     ContentUnavailableView(
                         "Lyrics unavailable offline", systemImage: "quote.bubble")

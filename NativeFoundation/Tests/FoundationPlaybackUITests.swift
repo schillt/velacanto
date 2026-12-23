@@ -3,6 +3,184 @@ import XCTest
 
 // Methods retain FoundationDownloadsUITests selectors across source organization.
 extension FoundationDownloadsUITests {
+    @objc func testLyricsLoadingAndLoadedPresentationSurviveRepeatedRotationAndReopen() {
+        continueAfterFailure = false
+        let originalOrientation = XCUIDevice.shared.orientation
+        XCUIDevice.shared.orientation = .portrait
+        defer {
+            switch originalOrientation {
+            case .portrait, .portraitUpsideDown, .landscapeLeft, .landscapeRight:
+                XCUIDevice.shared.orientation = originalOrientation
+            default: XCUIDevice.shared.orientation = .portrait
+            }
+        }
+        // Existing one-hour synthetic silence prevents natural queue advancement
+        // while native animation-idle and orientation checks run. This is not audible acceptance.
+        let app = launch(
+            .init(
+                productionShell: true, canonicalDownloadState: "full", longPlayback: true,
+                compactFixtureControls: true, queuePresentation: true, lyricsPresentation: true,
+                heldLyrics: true))
+        selectTab("Library", in: app)
+        openCanonicalCollection("album", fromDownloads: false, in: app)
+        tapVisible(app.buttons["Play"], in: app)
+        openNowPlaying(app)
+        let modal = app.descendants(matching: .any)["foundation-now-playing"]
+        let snapshotElement = app.staticTexts["fixture-player-queue-snapshot"]
+        let portraitSize = mainWindow(in: app).frame.size
+        XCTAssertGreaterThan(portraitSize.width, 0)
+        XCTAssertGreaterThan(portraitSize.height, 0)
+        guard portraitSize.height > portraitSize.width else {
+            XCTFail("The initial actual app window must be portrait before rotation qualification")
+            return
+        }
+        let initialDimensions = XCTAttachment(
+            string: "Initial actual portrait window: \(portraitSize)")
+        initialDimensions.name = "Lyrics rotation initial window geometry"
+        initialDimensions.lifetime = .keepAlways
+        add(initialDimensions)
+
+        // Transport controls belong to the modal, outside the underlying browsing viewport.
+        // Keep reachability checks and synthesize only their verified on-screen center.
+        func tapModalControl(_ element: XCUIElement) -> Bool {
+            guard element.waitForExistence(timeout: 5) else {
+                XCTFail("Expected Now Playing control is missing")
+                return false
+            }
+            let frame = element.frame
+            let window = mainWindow(in: app)
+            guard element.isHittable, frame.width > 0, frame.height > 0,
+                window.frame.contains(frame), modal.frame.contains(frame)
+            else {
+                capture("Now Playing control is not visible inside its modal", in: app)
+                XCTFail(
+                    "Now Playing controls must be hittable inside the modal and actual app window")
+                return false
+            }
+            window.coordinate(withNormalizedOffset: .zero)
+                .withOffset(
+                    CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY)
+                )
+                .tap()
+            return true
+        }
+        func waitForNativePlaying() -> Bool {
+            let playing = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label CONTAINS %@", #""state":"playing""#),
+                object: snapshotElement)
+            return XCTWaiter.wait(for: [playing], timeout: 10) == .completed
+        }
+        XCTAssertTrue(waitForNativePlaying())
+        let initial = queueSnapshot(app)
+        let selected = initial["selected"] as? String
+        let queue = initial["queue"] as? [String]
+        let firstPosition = initial["elapsed"] as? Double ?? -1
+        XCTAssertNotNil(selected)
+        XCTAssertNotEqual(selected, "none")
+        XCTAssertGreaterThanOrEqual(firstPosition, 0)
+        guard tapModalControl(modal.buttons["Show lyrics"]) else { return }
+        let loading = modal.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@", "Loading lyrics…")
+        ).firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+
+        func assertListeningSession() {
+            XCTAssertTrue(waitForNativePlaying(), "Layout changes cannot strand native playback")
+            let snapshot = queueSnapshot(app)
+            XCTAssertEqual(snapshot["selected"] as? String, selected)
+            XCTAssertEqual(snapshot["queue"] as? [String], queue)
+            XCTAssertEqual(snapshot["intent"] as? Bool, true)
+            XCTAssertGreaterThanOrEqual(snapshot["elapsed"] as? Double ?? -1, firstPosition - 0.25)
+        }
+
+        func rotate(_ orientation: UIDeviceOrientation, evidence: String) -> Bool {
+            let previousSize = mainWindow(in: app).frame.size
+            XCUIDevice.shared.orientation = orientation
+            let wantsPortrait = orientation == .portrait || orientation == .portraitUpsideDown
+            let expected =
+                wantsPortrait
+                ? portraitSize : CGSize(width: portraitSize.height, height: portraitSize.width)
+            let resized = XCTNSPredicateExpectation(
+                predicate: NSPredicate { _, _ in
+                    // A native rotation can briefly remove the window from accessibility.
+                    // Observe that transition without asserting before the existing deadline.
+                    let window = app.windows.element(boundBy: 0)
+                    guard window.exists else { return false }
+                    let frame = window.frame
+                    guard !frame.isNull, !frame.isInfinite, frame.width > 0, frame.height > 0
+                    else { return false }
+                    return abs(frame.width - expected.width) < 1
+                        && abs(frame.height - expected.height) < 1
+                        && (abs(frame.width - previousSize.width) > 1
+                            || abs(frame.height - previousSize.height) > 1)
+                }, object: app)
+            guard XCTWaiter.wait(for: [resized], timeout: 5) == .completed else {
+                XCTFail(
+                    "Requested orientation did not produce the expected actual app-window geometry")
+                return false
+            }
+            let dimensions = XCTAttachment(
+                string:
+                    "Requested orientation: \(orientation.rawValue); initial portrait window size: \(portraitSize); actual app window: \(mainWindow(in: app).frame)"
+            )
+            dimensions.name = evidence + " window geometry"
+            dimensions.lifetime = .keepAlways
+            add(dimensions)
+            assertListeningSession()
+            capture(evidence, in: app)
+            return true
+        }
+
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            guard rotate(orientation, evidence: "Held lyrics loading through rotation") else {
+                return
+            }
+            XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        }
+        let release = app.buttons["fixture-release-held-lyrics"]
+        XCTAssertTrue(release.waitForExistence(timeout: 5) && release.isHittable)
+        XCTAssertTrue(mainWindow(in: app).frame.contains(release.frame))
+        guard tapModalControl(release) else { return }
+        let released = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "released"), object: release)
+        XCTAssertEqual(XCTWaiter.wait(for: [released], timeout: 5), .completed)
+
+        func assertVisibleLyrics() {
+            let visible = XCTNSPredicateExpectation(
+                predicate: NSPredicate { _, _ in
+                    ["Fixture lyric tone", "Fixture next line tone"].contains { text in
+                        let row = modal.buttons[text]
+                        return row.exists && row.isHittable
+                            && self.mainWindow(in: app).frame.intersects(row.frame)
+                    }
+                }, object: modal)
+            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 10), .completed)
+            XCTAssertFalse(loading.exists)
+            assertListeningSession()
+        }
+        assertVisibleLyrics()
+        for orientation in [
+            UIDeviceOrientation.landscapeRight, .portrait, .landscapeLeft, .portrait,
+        ] {
+            guard
+                rotate(
+                    orientation, evidence: "Loaded lyrics remain usable through repeated rotation")
+            else { return }
+            assertVisibleLyrics()
+        }
+        guard tapModalControl(modal.buttons["Show artwork"]) else { return }
+        guard tapModalControl(modal.buttons["Show lyrics"]) else { return }
+        assertVisibleLyrics()
+        capture("Lyrics reopen on the unchanged listening occurrence", in: app)
+        guard tapModalControl(modal.buttons["Show artwork"]) else { return }
+        dismissNowPlaying(app)
+        openNowPlaying(app)
+        guard tapModalControl(modal.buttons["Show lyrics"]) else { return }
+        assertVisibleLyrics()
+        XCTAssertGreaterThan(queueSnapshot(app)["elapsed"] as? Double ?? -1, firstPosition)
+        capture("Returning to Now Playing preserves lyrics and advancing native time", in: app)
+    }
+
     @objc func testSongCreditsGrabberDismissesWithoutDuplicateDone() {
         continueAfterFailure = false
         let app = launch(
@@ -24,6 +202,247 @@ extension FoundationDownloadsUITests {
                 thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)))
         XCTAssertFalse(navigation.exists)
         XCTAssertTrue(app.buttons["More playback options"].waitForExistence(timeout: 5))
+    }
+
+    @objc func testLyricsFailureRequiresExplicitRetryWithLargeTextAndContinuousPlayback() throws {
+        continueAfterFailure = false
+        let app = launch(
+            .init(
+                productionShell: true, largeText: true, canonicalDownloadState: "full",
+                longPlayback: true, compactFixtureControls: true, queuePresentation: true,
+                lyricsPresentation: true, heldLyrics: true, retryLyrics: true))
+        selectTab("Library", in: app)
+        openCanonicalCollection("album", fromDownloads: false, in: app)
+        tapVisible(app.buttons["collection-track-0"], in: app)
+        openNowPlaying(app)
+        let modal = app.descendants(matching: .any)["foundation-now-playing"]
+        let state = app.staticTexts["fixture-player-queue-snapshot"]
+        let playing = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label CONTAINS %@", #""state":"playing""#),
+            object: state)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed)
+        let initial = queueSnapshot(app)
+        XCTAssertEqual(initial["modalTypeSize"] as? String, "accessibility3")
+        let selected = try XCTUnwrap(initial["selected"] as? String)
+        let queue = try XCTUnwrap(initial["queue"] as? [String])
+        XCTAssertEqual(queue.first, selected)
+        XCTAssertEqual((initial["items"] as? [String])?.first, "tone")
+        let start = try XCTUnwrap(initial["elapsed"] as? Double)
+        let attempts = app.staticTexts["fixture-lyrics-attempts"]
+        func verifyPlayback(after position: Double, requests: Int) throws -> Double {
+            let advanced = XCTNSPredicateExpectation(
+                predicate: NSPredicate { _, _ in
+                    MainActor.assumeIsolated {
+                        guard let data = state.label.data(using: .utf8),
+                            let values = try? JSONSerialization.jsonObject(with: data)
+                                as? [String: Any],
+                            let elapsed = values["elapsed"] as? Double
+                        else { return false }
+                        return elapsed > position && values["state"] as? String == "playing"
+                    }
+                }, object: state)
+            XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 10), .completed)
+            let snapshot = queueSnapshot(app)
+            XCTAssertEqual(snapshot["intent"] as? Bool, true)
+            XCTAssertEqual(snapshot["selected"] as? String, selected)
+            XCTAssertEqual(snapshot["queue"] as? [String], queue)
+            XCTAssertEqual(attempts.label, "Requests \(requests)")
+            return try XCTUnwrap(snapshot["elapsed"] as? Double)
+        }
+
+        modal.buttons["Show lyrics"].tap()
+        let loading = modal.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@", "Loading lyrics…")
+        ).firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        tapNativeChrome(app.buttons["fixture-release-held-lyrics"], in: app)
+        let retry = modal.buttons["Retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        capture("Large lyrics failure before explicit Retry", in: app)
+        let window = mainWindow(in: app)
+        let viewport = window.frame.intersection(modal.frame)
+        let compact = modal.staticTexts["Network error"]
+        let failure = modal.descendants(matching: .any).matching(
+            NSPredicate(
+                format: "label == %@ OR label CONTAINS %@", "Network error", "Couldn’t load lyrics")
+        ).firstMatch
+        XCTAssertTrue(failure.exists)
+        if compact.exists || (viewport.height <= 700 && viewport.width < viewport.height) {
+            XCTAssertTrue(compact.exists && compact.isHittable)
+            XCTAssertEqual(compact.label, "Network error")
+            XCTAssertEqual(
+                compact.value as? String,
+                "Couldn’t load lyrics. The network request failed. Try again explicitly.")
+            let grabber = modal.buttons["Collapse Now Playing"]
+            XCTAssertTrue(grabber.exists)
+            captureDiagnosticText(
+                "Compact lyrics failure geometry",
+                "window=\(window.frame) modal=\(modal.frame) grabber=\(grabber.frame) "
+                    + "heading=\(compact.frame) retry=\(retry.frame)")
+            XCTAssertTrue(viewport.contains(compact.frame))
+            XCTAssertGreaterThanOrEqual(compact.frame.minY, grabber.frame.maxY)
+            XCTAssertGreaterThanOrEqual(retry.frame.minY, compact.frame.maxY)
+        }
+        XCTAssertTrue(retry.isEnabled && retry.isHittable && viewport.contains(retry.frame))
+        XCTAssertTrue(attempts.waitForExistence(timeout: 5))
+        let failedAt = try XCTUnwrap(queueSnapshot(app)["elapsed"] as? Double)
+        XCTAssertGreaterThan(failedAt, start)
+        let retryAt = try verifyPlayback(after: failedAt, requests: 1)
+        XCTAssertTrue(failure.exists && retry.isHittable)
+        retry.tap()
+        let lyric = modal.buttons["Fixture lyric tone"]
+        let current = XCTNSPredicateExpectation(
+            predicate: NSPredicate(
+                format: "exists == true AND hittable == true AND selected == true AND value == %@",
+                "Current lyric"), object: lyric)
+        XCTAssertEqual(XCTWaiter.wait(for: [current], timeout: 10), .completed)
+        XCTAssertTrue(lyric.isEnabled && viewport.contains(lyric.frame))
+        XCTAssertFalse(failure.exists || retry.exists || loading.exists)
+        let recoveredAt = try verifyPlayback(after: retryAt, requests: 2)
+        capture("Large lyrics recovered on the same occurrence", in: app)
+        captureDiagnosticText(
+            "Lyrics Retry playback",
+            "start=\(start) failed=\(failedAt) retry=\(retryAt) recovered=\(recoveredAt)")
+    }
+
+    @objc func testLongLyricsScrollSeekAndAccessibleFollow() {
+        exerciseLongLyrics(probeEdges: false)
+    }
+
+    @objc func testLongLyricsModalTypeAndHitEdges() {
+        exerciseLongLyrics(probeEdges: true)
+    }
+
+    private func exerciseLongLyrics(probeEdges: Bool) {
+        continueAfterFailure = false
+        let app = launch(
+            .init(
+                productionShell: true, largeText: true, canonicalDownloadState: "full",
+                longPlayback: true, compactFixtureControls: true, queuePresentation: true,
+                lyricsPresentation: true, heldLyrics: true, scrollLyrics: true))
+        selectTab("Library", in: app)
+        openCanonicalCollection("album", fromDownloads: false, in: app)
+        tapVisible(app.buttons["collection-track-0"], in: app)
+        openNowPlaying(app)
+        let modal = app.descendants(matching: .any)["foundation-now-playing"]
+        let state = app.staticTexts["fixture-player-queue-snapshot"]
+        func assertPlaying() {
+            let playing = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label CONTAINS %@", #""state":"playing""#),
+                object: state)
+            XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed)
+        }
+        assertPlaying()
+        let before = queueSnapshot(app)
+        let selected = before["selected"] as? String
+        let queue = before["queue"] as? [String]
+        XCTAssertNotNil(selected)
+        XCTAssertNotEqual(selected, "none")
+        XCTAssertNotNil(queue)
+        modal.buttons["Show lyrics"].tap()
+        let loading = modal.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@", "Loading lyrics…")
+        ).firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        let release = app.buttons["fixture-release-held-lyrics"]
+        tapNativeChrome(release, in: app)
+        let released = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "released"), object: release)
+        XCTAssertEqual(XCTWaiter.wait(for: [released], timeout: 5), .completed)
+
+        let first = modal.buttons["Verse 1"]
+        let second = modal.buttons["Verse 2"]
+        var heights: [CGFloat] = []
+        func assertCurrent(_ row: XCUIElement) {
+            let current = XCTNSPredicateExpectation(
+                predicate: NSPredicate(
+                    format: "exists == true AND hittable == true AND selected == true "
+                        + "AND value == %@",
+                    "Current lyric"), object: row)
+            XCTAssertEqual(XCTWaiter.wait(for: [current], timeout: 10), .completed)
+            XCTAssertTrue(mainWindow(in: app).frame.contains(row.frame))
+            XCTAssertTrue(row.isEnabled)
+            heights.append(row.frame.height)
+        }
+        assertCurrent(first)
+        XCTAssertTrue(second.exists && second.isHittable && second.isEnabled)
+        XCTAssertFalse(second.isSelected)
+        let typeSize = before["modalTypeSize"] as? String
+        capture("Loaded timed lyrics before gesture", in: app)
+        captureDiagnosticText(
+            "Modal text size and first lyric",
+            "Dynamic Type \(typeSize ?? "unknown") first \(first.frame) second \(second.frame)")
+        if probeEdges {
+            let window = mainWindow(in: app)
+            let viewport = window.frame.intersection(modal.frame)
+            var results: [Bool] = []
+            for (verse, offset, start) in [(2, CGFloat(-21.5), 300.0), (3, CGFloat(21.5), 360.0)] {
+                let row = modal.buttons["Verse \(verse)"]
+                XCTAssertTrue(row.exists && row.isEnabled && row.isHittable && !row.isSelected)
+                let frame = row.frame
+                let point = CGPoint(x: frame.midX, y: frame.midY + offset)
+                let panel = modal.scrollViews.containing(.button, identifier: "Verse \(verse)")
+                    .firstMatch
+                guard panel.exists, panel.frame.contains(point), viewport.contains(point) else {
+                    XCTFail("Proposed edge is outside the visible lyric panel")
+                    return
+                }
+                window.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(
+                        CGVector(dx: point.x - window.frame.minX, dy: point.y - window.frame.minY)
+                    ).tap()
+                let changed = XCTNSPredicateExpectation(
+                    predicate: NSPredicate(
+                        format: "selected == true AND value == %@", "Current lyric"),
+                    object: row)
+                let activated = XCTWaiter.wait(for: [changed], timeout: 3) == .completed
+                let snapshot = queueSnapshot(app)
+                let elapsed = snapshot["elapsed"] as? Double ?? -1
+                capture("Verse \(verse) edge probe", in: app)
+                captureDiagnosticText(
+                    "Verse \(verse) edge result",
+                    "frame \(frame) point \(point) selected \(activated) elapsed \(elapsed)")
+                results.append(activated && elapsed >= start - 0.25 && elapsed < start + 60)
+                XCTAssertEqual(snapshot["selected"] as? String, selected)
+                XCTAssertEqual(snapshot["queue"] as? [String], queue)
+            }
+            XCTAssertEqual(results, [true, true], "Both edge taps must seek to the requested row")
+            XCTAssertEqual(typeSize, "accessibility3")
+            return
+        }
+        second.tap()
+        assertCurrent(second)
+        assertPlaying()
+        XCTAssertGreaterThanOrEqual(queueSnapshot(app)["elapsed"] as? Double ?? -1, 299.75)
+        capture("Large lyrics selected row after a native timed seek", in: app)
+
+        let follow = modal.buttons["Follow current lyric"]
+        let lyrics = modal.scrollViews.containing(.button, identifier: "Verse 2").firstMatch
+        func scrollAway() {
+            XCTAssertTrue(lyrics.exists && lyrics.isHittable)
+            lyrics.swipeUp()
+            XCTAssertTrue(follow.waitForExistence(timeout: 3) && follow.isHittable)
+            XCTAssertFalse(second.exists && second.isHittable)
+        }
+        XCTAssertFalse(follow.exists)
+        scrollAway()
+        follow.tap()
+        assertCurrent(second)
+        XCTAssertFalse(follow.exists)
+        scrollAway()
+        // The second return must come from the native idle-follow policy.
+        assertCurrent(second)
+        XCTAssertFalse(follow.exists)
+        assertPlaying()
+        let after = queueSnapshot(app)
+        XCTAssertEqual(after["selected"] as? String, selected)
+        XCTAssertEqual(after["queue"] as? [String], queue)
+        XCTAssertEqual(after["intent"] as? Bool, true)
+        XCTAssertGreaterThan(after["elapsed"] as? Double ?? -1, 300)
+        capture("Large lyrics automatic follow restored after manual scrolling", in: app)
+        XCTAssertEqual(typeSize, "accessibility3")
+        XCTAssertEqual(heights.count, 4)
+        for height in heights { XCTAssertGreaterThanOrEqual(height, 44) }
     }
 
     @objc func testMissingLyricsShowsUnavailableControlAfterClosingPane() {

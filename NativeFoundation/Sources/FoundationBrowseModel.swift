@@ -136,7 +136,20 @@ final class FoundationBrowseModel: ObservableObject {
         guard let collectionOwner,
             actions.acceptsCatalogAccount(collectionOwner.sourceScope)
         else { return [] }
-        let snapshot = admittedCollectionOccurrences
+        return visibleCollectionOccurrences(
+            projecting: admittedCollectionOccurrences, using: actions,
+            albumID: albumID, isAvailable: isAvailable)
+    }
+
+    /// Use the emitted payload during Published willSet, rather than its old getter.
+    func visibleCollectionOccurrences(
+        projecting snapshot: [CollectionOccurrence],
+        using actions: FoundationLibraryActions, albumID: String? = nil,
+        isAvailable: @escaping (FoundationItem) -> Bool = { _ in true }
+    ) -> [CollectionOccurrence] {
+        guard let collectionOwner, actions.acceptsCatalogAccount(collectionOwner.sourceScope),
+            snapshot.allSatisfy({ $0.id.owner == collectionOwner })
+        else { return [] }
         let indices = actions.visibleTrackSourceIndices(
             snapshot.map(\.item), albumID: albumID, isAvailable: isAvailable)
         return indices.map { snapshot[$0] }
@@ -232,6 +245,17 @@ final class FoundationBrowseModel: ObservableObject {
     var hasConnectionIssue: Bool { errorCategory == .network }
     @Published private(set) var errorMessage: String?
     private(set) var loaded = false
+
+    /// Home reserves space before its first visible request. Other views wait for
+    /// the request to start. On Mac, keep a completed page (even an empty one)
+    /// in place during refresh instead of inserting a temporary second layout.
+    func needsContentPlaceholder(reservingInitialSpace: Bool = false) -> Bool {
+        #if os(macOS)
+            guard !loaded else { return false }
+        #endif
+        return isLoading || (reservingInitialSpace && !loaded)
+    }
+
     private(set) var isRetainedSnapshot = false
     private var revision = UUID()
     private var writePermit = FoundationPageWritePermit()
@@ -242,6 +266,27 @@ final class FoundationBrowseModel: ObservableObject {
     private var initialLoadWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     var pendingInitialLoadDemandCount: Int { initialLoadWaiters.count }
     private var pendingRequest = Request.initial
+    #if os(macOS)
+        private var homeVisit: UUID?
+
+        /// A new Home visit may validate a retained page against its normal TTL.
+        /// Viewport movement only resumes unfinished work or an explicit invalidation.
+        func loadHomePage(
+            visit: UUID, allowsNetwork: Bool, using loader: (Int) async throws -> FoundationPage
+        ) async {
+            guard !Task.isCancelled else { return }
+            if allowsNetwork {
+                if loaded, isLoading, !hasLiveLoad {
+                    // A canceled provider can still be unwinding as the view returns.
+                    request(.refresh)
+                }
+                if loaded, homeVisit == visit, case .initial = pendingRequest { return }
+                homeVisit = visit
+            }
+            await loadPending(
+                allowsNetwork: allowsNetwork, waitForInitialLoad: true, using: loader)
+        }
+    #endif
     private(set) var retryRequest = Request.initial
 
     var hasFreshCachedContent: Bool {
@@ -257,6 +302,22 @@ final class FoundationBrowseModel: ObservableObject {
     private var catalogBudget: FoundationCatalogBudget
     private let catalogLimits: FoundationCatalogBudget
     private var cachedRawPrefix: [FoundationItem] = []
+    private var songsMetadataScope: String?
+
+    /// Only a committed provider prefix from this account and library is reusable.
+    /// The raw cursor must not depend on local visibility or duplicate suppression.
+    func retainedSongsPage(metadataScope: String) -> FoundationPage? {
+        guard songsMetadataScope == metadataScope, loaded, !isLoading, !isRetainedSnapshot,
+            case .initial = pendingRequest, errorMessage == nil, deduplicatesCatalogItems,
+            !sortsCatalogByTitle, searchContinuation == nil,
+            cachedRawPrefix.allSatisfy({ $0.kind == .track }),
+            Set(cachedRawPrefix.map(\.id)).count == cachedRawPrefix.count
+        else { return nil }
+        let count = cachedRawPrefix.count
+        let next = catalogBudget.retainedItems > count ? count : nextStartIndex
+        return .init(items: cachedRawPrefix, nextStartIndex: next)
+    }
+
     private var lastRefreshAttempt: Date?
     private let now: () -> Date
     private let refreshInterval: TimeInterval
@@ -314,6 +375,18 @@ final class FoundationBrowseModel: ObservableObject {
         return sortsCatalogByTitle ? FoundationAlphabetAnchors.sorted(unique) : unique
     }
 
+    #if os(macOS)
+        // A revision is single use: starting any read or replacing the collection
+        // invalidates the ticket before the list-owned task can consume it again.
+        var playlistReadAheadTicket: UUID? {
+            guard collectionOwner?.kind == .playlist, loaded, !isLoading,
+                !isRetainedSnapshot, errorMessage == nil, case .initial = pendingRequest,
+                let nextStartIndex, nextStartIndex > 0, rawItems.count < 10_000
+            else { return nil }
+            return revision
+        }
+    #endif
+
     /// One visible demand fetches one bounded server page. Errors require explicit retry.
     func loadNextPage(
         ifActive isActive: Bool = true, allowsNetwork: Bool = true,
@@ -334,6 +407,16 @@ final class FoundationBrowseModel: ObservableObject {
     ) async {
         guard isActive(), allowsNetwork(), hasMorePages, !Task.isCancelled else { return }
         let demandEpoch = initialDemandEpoch
+        #if os(macOS)
+            // A footer can arrive while the list is already reading this page.
+            // Join that cursor without turning its completion into fresh demand.
+            let joinedCursor: Int?
+            if collectionOwner?.kind == .playlist, isLoading, case .more = retryRequest {
+                joinedCursor = nextStartIndex
+            } else {
+                joinedCursor = nil
+            }
+        #endif
         if !loaded, errorMessage == nil {
             // A category footer may appear before its overview seed is settled.
             // Join the existing initial owner instead of consuming and losing demand.
@@ -342,11 +425,106 @@ final class FoundationBrowseModel: ObservableObject {
                 waitForInitialLoad: true, using: loader)
         }
         for await _ in $isLoading.filter({ !$0 }).values {
+            #if os(macOS)
+                if let joinedCursor, nextStartIndex != joinedCursor { return }
+            #endif
             guard !Task.isCancelled, demandEpoch == initialDemandEpoch,
                 isActive(), allowsNetwork()
             else { return }
             await loadNextPage(ifActive: isActive(), allowsNetwork: allowsNetwork(), using: loader)
             return
+        }
+    }
+
+    // A search may already have exhausted the old snapshot when the appearance
+    // task starts replacing it. Wake that search once, never on individual pages.
+    @Published private(set) var playlistAppearanceRefreshID = UUID()
+    private var abandonedPlaylistRefresh: UUID?
+
+    func refreshCollection(using loader: (Int) async throws -> FoundationPage) async {
+        guard !Task.isCancelled else { return }
+        if collectionOwner?.kind == .playlist { playlistAppearanceRefreshID = UUID() }
+        await load(.refresh, using: loader)
+    }
+
+    /// Explicit search demand completes only this existing playlist owner. It joins
+    /// another consumer's current page and never cancels that consumer on dismissal.
+    @Published private(set) var playlistSearchCoverageMessage: String?
+
+    func loadPlaylistForSearch(
+        ifActive: @MainActor () -> Bool,
+        allowsNetwork: @MainActor () -> Bool,
+        using loader: @escaping (Int) async throws -> FoundationPage
+    ) async {
+        guard collectionOwner?.kind == .playlist, !deduplicatesCatalogItems,
+            ifActive(), allowsNetwork(), !Task.isCancelled
+        else { return }
+        let owner = collectionOwner
+        let epoch = initialDemandEpoch
+        playlistSearchCoverageMessage = nil
+        guard rawItems.count <= 10_000 else {
+            playlistSearchCoverageMessage =
+                "Search could not cover this entire playlist within the supported size limit."
+            return
+        }
+        let boundedLoader: (Int) async throws -> FoundationPage = { [self] offset in
+            let page = try await loader(offset)
+            try Task.checkCancellation()
+            guard collectionOwner == owner, initialDemandEpoch == epoch else {
+                throw CancellationError()
+            }
+            let retained = offset == 0 ? 0 : rawItems.count
+            guard page.items.count <= 100, retained <= 10_000,
+                page.items.count <= 10_000 - retained,
+                page.items.allSatisfy({ $0.kind == .track })
+            else { throw FoundationPlaylistError.tooLarge }
+            if let next = page.nextStartIndex {
+                guard !page.items.isEmpty, next == offset + page.items.count else {
+                    throw FoundationLibraryError.invalidResponse
+                }
+            }
+            return page
+        }
+        // A retained snapshot can be loaded and have no cursor while a replacement
+        // first page is in flight. Wait for that publication before trusting either.
+        // A cancelled provider may still be unwinding after its write permit expired.
+        while loaded, isLoading, executingLoads.contains(revision) {
+            await waitForExecutingLoad()
+            guard !Task.isCancelled, ifActive(), allowsNetwork(), collectionOwner == owner,
+                initialDemandEpoch == epoch, errorMessage == nil
+            else { return }
+        }
+        // The demanded/joined current page consumes the first budget slot too.
+        var pages = 1
+        if abandonedPlaylistRefresh == revision {
+            await load(.refresh, using: boundedLoader)
+        } else {
+            await loadPending(
+                ifActive: ifActive(), allowsNetwork: allowsNetwork(),
+                waitForInitialLoad: true, using: boundedLoader)
+        }
+        while hasMorePages {
+            guard !Task.isCancelled, ifActive(), allowsNetwork(), collectionOwner == owner,
+                initialDemandEpoch == epoch, errorMessage == nil
+            else { return }
+            guard pages < 100, rawItems.count < 10_000 else {
+                playlistSearchCoverageMessage =
+                    "Search could not cover this entire playlist within the supported size limit."
+                return
+            }
+            let offset = nextStartIndex
+            let count = rawItems.count
+            await loadNextVisiblePage(
+                ifActive: ifActive, allowsNetwork: allowsNetwork, using: boundedLoader)
+            guard !Task.isCancelled, ifActive(), allowsNetwork(), collectionOwner == owner,
+                initialDemandEpoch == epoch, errorMessage == nil
+            else { return }
+            pages += 1
+            if hasMorePages, nextStartIndex == offset, rawItems.count == count {
+                playlistSearchCoverageMessage =
+                    "The remaining playlist tracks could not be loaded. Retry before searching the entire playlist."
+                return
+            }
         }
     }
 
@@ -402,7 +580,9 @@ final class FoundationBrowseModel: ObservableObject {
         writePermit.revoke()
         revision = UUID()
         cachedRawPrefix = []
+        songsMetadataScope = nil
         publishRawItems(deduplicatesCatalogItems ? uniqueCatalogItems(snapshot) : snapshot)
+        playlistSearchCoverageMessage = nil
         nextStartIndex = nil
         searchFallbackCursor = nil
         searchRefreshCoverageMessage = nil
@@ -423,13 +603,18 @@ final class FoundationBrowseModel: ObservableObject {
     }
 
     func clearRetainedData() {
+        #if os(macOS)
+            homeVisit = nil
+        #endif
         invalidateInitialDemands()
         favoriteRefreshCandidates = []
         favoriteRefreshRead = nil
         writePermit.revoke()
         revision = UUID()
         cachedRawPrefix = []
+        songsMetadataScope = nil
         publishRawItems([])
+        playlistSearchCoverageMessage = nil
         nextStartIndex = nil
         searchFallbackCursor = nil
         searchRefreshCoverageMessage = nil
@@ -458,6 +643,7 @@ final class FoundationBrowseModel: ObservableObject {
         writePermit.revoke()
         revision = UUID()
         pendingRequest = request
+        playlistSearchCoverageMessage = nil
         isLoading = false
     }
 
@@ -467,7 +653,7 @@ final class FoundationBrowseModel: ObservableObject {
 
     func loadPending(
         ifActive isActive: Bool = true, allowsNetwork: Bool = true,
-        waitForInitialLoad: Bool = false,
+        waitForInitialLoad: Bool = false, songsScope: String? = nil,
         using loader: (Int) async throws -> FoundationPage
     ) async {
         guard isActive, !Task.isCancelled else {
@@ -500,7 +686,7 @@ final class FoundationBrowseModel: ObservableObject {
             request = .refresh
         }
         pendingRequest = .initial
-        await load(request, using: loader)
+        await load(request, songsScope: songsScope, using: loader)
     }
 
     private func waitForExecutingLoad() async {
@@ -532,10 +718,12 @@ final class FoundationBrowseModel: ObservableObject {
     }
 
     /// Activation loads one page; further membership comes only from visible demand.
-    func loadCatalogPage(using loader: (Int) async throws -> FoundationPage) async {
+    func loadCatalogPage(
+        songsScope: String? = nil, using loader: (Int) async throws -> FoundationPage
+    ) async {
         if case .initial = pendingRequest, errorMessage != nil { return }
         if isRetainedSnapshot { request(.refresh) }
-        await loadPending(using: loader)
+        await loadPending(songsScope: songsScope, using: loader)
     }
 
     /// The view owns this loop; disappearing/offline transitions cancel its network work.
@@ -554,7 +742,10 @@ final class FoundationBrowseModel: ObservableObject {
         }
     }
 
-    func load(_ request: Request, using loader: (Int) async throws -> FoundationPage) async {
+    func load(
+        _ request: Request, songsScope: String? = nil,
+        using loader: (Int) async throws -> FoundationPage
+    ) async {
         guard !Task.isCancelled else {
             #if DEBUG
                 FoundationJournal.shared.record(
@@ -631,9 +822,24 @@ final class FoundationBrowseModel: ObservableObject {
         if !isRetainedSeed { lastRefreshAttempt = now() }
         errorMessage = nil
         errorCategory = nil
+        var publishedPlaylistPage = false
         executingLoads.insert(owner)
         defer {
-            if revision == owner { isLoading = false }
+            if revision == owner {
+                #if os(macOS)
+                    if homeVisit != nil, case .refresh = request, Task.isCancelled,
+                        !publishedPlaylistPage
+                    {
+                        pendingRequest = .refresh
+                    }
+                #endif
+                if case .refresh = request, collectionOwner?.kind == .playlist,
+                    Task.isCancelled, !publishedPlaylistPage
+                {
+                    abandonedPlaylistRefresh = owner
+                }
+                isLoading = false
+            }
             executingLoads.remove(owner)
             resumeInitialLoadWaiters()
         }
@@ -745,6 +951,7 @@ final class FoundationBrowseModel: ObservableObject {
                         ? uniqueCatalogItems(rawItems + visibleItems) : rawItems + visibleItems,
                     appending: visibleItems)
             } else {
+                songsMetadataScope = isRetainedSeed ? nil : songsScope
                 if !isRetainedSeed { cachedRawPrefix = Array(page.items.prefix(200)) }
                 publishRawItems(
                     deduplicatesCatalogItems ? uniqueCatalogItems(page.items) : page.items)
@@ -775,6 +982,7 @@ final class FoundationBrowseModel: ObservableObject {
                 }
             }
             loaded = true
+            publishedPlaylistPage = true
             isRetainedSnapshot = false
             if initialSeedPage != nil { searchSeedLease?.settle() }
             onLoadSettled?()
@@ -845,6 +1053,60 @@ final class FoundationBrowseModel: ObservableObject {
                     "browse disposition=failure \(FoundationTrace.fields)")
             #endif
         }
+    }
+}
+
+/// One detail presentation caches matching occurrence rows only when its query or
+/// admitted catalog changes. Playback-clock invalidation cannot rerun text matching.
+@MainActor
+final class FoundationPlaylistTrackSearch: ObservableObject {
+    struct Context: Equatable {
+        let metadataScope: String
+        let playlistID: String
+    }
+    struct Row: Identifiable, Equatable {
+        let occurrence: FoundationBrowseModel.CollectionOccurrence
+        let sourceIndex: Int
+        var id: FoundationBrowseModel.CollectionOccurrence.ID { occurrence.id }
+    }
+    @Published var query = "" { didSet { if query != oldValue { project() } } }
+    @Published private(set) var rows: [Row] = []
+    private(set) var context: Context?
+    private var source: [Row] = []
+    var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func bind(context: Context, occurrences: [FoundationBrowseModel.CollectionOccurrence]) {
+        if self.context != context {
+            self.context = context
+            source = []
+            if !rows.isEmpty { rows = [] }
+            query = ""
+        }
+        let next = occurrences.enumerated().map {
+            Row(occurrence: $0.element, sourceIndex: $0.offset)
+        }
+        guard next != source else { return }
+        source = next
+        project()
+    }
+
+    private func project() {
+        let term = term
+        guard term.isEmpty || source.count <= 10_000 else {
+            if !rows.isEmpty { rows = [] }
+            return
+        }
+        let next =
+            term.isEmpty
+            ? source
+            : source.filter { row in
+                let item = row.occurrence.item
+                return [
+                    item.title, item.subtitle, item.album?.title ?? "", item.artist?.title ?? "",
+                ]
+                .contains { $0.localizedStandardContains(term) }
+            }
+        if next != rows { rows = next }
     }
 }
 

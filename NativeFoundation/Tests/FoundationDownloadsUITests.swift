@@ -101,7 +101,7 @@ final class FoundationDownloadsUITests: XCTestCase {
     }
 
     func openFixturePlaylist(_ app: XCUIApplication) {
-        app.buttons["Playlists"].tap()
+        tapVisible(app.buttons["downloads-category-playlist"], in: app)
         XCTAssertTrue(app.navigationBars["Playlists"].waitForExistence(timeout: 5))
         let playlist = app.buttons.matching(
             NSPredicate(format: "label BEGINSWITH %@", "Fixture Playlist")
@@ -347,6 +347,8 @@ final class FoundationDownloadsUITests: XCTestCase {
         let original = scroll.frame.intersection(mainWindow(in: app).frame)
         var top = original.minY
         var bottom = original.maxY
+        var left = original.minX
+        var right = original.maxX
         for bar in root.navigationBars.allElementsBoundByIndex {
             let frame = bar.frame
             if frame.intersects(original), frame.maxY < original.maxY { top = max(top, frame.maxY) }
@@ -372,7 +374,17 @@ final class FoundationDownloadsUITests: XCTestCase {
         let tabBar = root.tabBars.firstMatch
         if tabBar.exists {
             let frame = tabBar.frame
-            if frame.intersects(original) { bottom = min(bottom, frame.minY) }
+            if frame.intersects(original) {
+                if frame.height > frame.width {
+                    if frame.midX < original.midX {
+                        left = max(left, frame.maxX)
+                    } else {
+                        right = min(right, frame.minX)
+                    }
+                } else {
+                    bottom = min(bottom, frame.minY)
+                }
+            }
         }
         let miniPlayer = root.buttons["Show Now Playing"]
         if miniPlayer.exists {
@@ -392,7 +404,7 @@ final class FoundationDownloadsUITests: XCTestCase {
         // Keep drags away from chrome, but a visible button may validly sit closer to it.
         let margin = gestureInset ? min(12, height * 0.05) : 0
         return CGRect(
-            x: original.minX, y: top + margin, width: original.width,
+            x: left, y: top + margin, width: max(0, right - left),
             height: max(0, height - 2 * margin))
     }
 

@@ -72,8 +72,20 @@ enum FoundationSignOutPolicy {
     struct FoundationIsolatedTestHost: App {
         var body: some Scene {
             WindowGroup {
-                #if os(macOS)
-                    if ProcessInfo.processInfo.arguments.contains("-foundationTesting"),
+                #if DEBUG && os(macOS)
+                    if let context = FoundationLocalCatalogProofContext.admitted(
+                        arguments: ProcessInfo.processInfo.arguments,
+                        environment: ProcessInfo.processInfo.environment,
+                        bundle: Bundle.main.bundleIdentifier
+                    ) {
+                        FoundationIsolatedLocalCatalogScene(context: context)
+                    } else if let context = FoundationHomePerformanceContext.admitted(
+                        arguments: ProcessInfo.processInfo.arguments,
+                        environment: ProcessInfo.processInfo.environment,
+                        bundle: Bundle.main.bundleIdentifier
+                    ) {
+                        FoundationIsolatedHomePerformanceScene(context: context)
+                    } else if ProcessInfo.processInfo.arguments.contains("-foundationTesting"),
                         ProcessInfo.processInfo.arguments.contains(
                             "-foundationRootLyricsRetirement")
                     {
@@ -102,15 +114,20 @@ enum FoundationSignOutPolicy {
             @NSApplicationDelegateAdaptor(FoundationHandoffApplicationDelegate.self) private
                 var handoffDelegate
         #endif
-        @Environment(\.scenePhase) private var scenePhase
         @StateObject private var model = FoundationAppRuntime.model
-        @State private var localLibrary = FoundationLocalLibraryModel.appOwned()
 
+        // Leave selected-folder access dormant until after 1.0. Only isolated
+        // fixtures supply a local library. Normal windows use the native Jellyfin index.
         var body: some Scene {
             WindowGroup {
                 #if DEBUG && os(iOS) && targetEnvironment(simulator)
                     if FoundationDownloadsTestHarness.enabled {
-                        if ProcessInfo.processInfo.arguments.contains("-fixtureCleanup") {
+                        if FoundationAppRuntime.isTesting,
+                            ProcessInfo.processInfo.arguments.contains("-foundationUnitHost")
+                        {
+                            // Validate the global runtime without starting a second fixture owner.
+                            Color.clear
+                        } else if ProcessInfo.processInfo.arguments.contains("-fixtureCleanup") {
                             FoundationDownloadsTestCleanup()
                         } else if ProcessInfo.processInfo.arguments.contains("-fixtureAccount") {
                             FoundationAccountUITestHarness()
@@ -119,26 +136,10 @@ enum FoundationSignOutPolicy {
                         }
                     } else {
                         FoundationRootView(model: model)
-                            .environment(\.foundationLocalLibrary, localLibrary)
-                            .task(id: scenePhase) {
-                                guard scenePhase == .active else { return }
-                                #if DEBUG
-                                    guard !FoundationAppRuntime.isTesting else { return }
-                                #endif
-                                await localLibrary.restore().value
-                            }
                             .frame(minWidth: 320, minHeight: 480)
                     }
                 #else
                     FoundationRootView(model: model)
-                        .environment(\.foundationLocalLibrary, localLibrary)
-                        .task(id: scenePhase) {
-                            guard scenePhase == .active else { return }
-                            #if DEBUG
-                                guard !FoundationAppRuntime.isTesting else { return }
-                            #endif
-                            await localLibrary.restore().value
-                        }
                         #if os(macOS)
                             .frame(minWidth: 1080, minHeight: 640)
                         #else
@@ -483,6 +484,7 @@ struct FoundationAppRuntimeIsolation {
     let diagnostic: @Sendable (String) -> Void
     let taskStarted: (Task<Void, Never>) -> Void
     let revocationStarted: (Task<Bool, Never>) -> Void
+    var playbackSessionWrite: FoundationPlaybackSessionPersistence.Write? = nil
     var retention: FoundationAccountRetention? = nil
     var verifyInventoryFiles: FoundationDownloads.FileVerifier? = nil
     var leaseWaitStarted: (() -> Void)? = nil
@@ -672,6 +674,7 @@ final class FoundationAppModel: ObservableObject {
     private var signOutServerResult: Bool?
     private var signOutPinsCleared = false
     private var signOutPlaybackCleared = false
+    private var signOutPlaybackSaveFailed = false
     private var retiredDownloadRetry: Task<Void, Never>?
     private var signOutCleanupTask: Task<Void, Never>?
     private var cleanupStatusTask: Task<Void, Never>?
@@ -819,6 +822,7 @@ final class FoundationAppModel: ObservableObject {
                 deferredMacSignIn = true
                 return
             }
+            if !requiresSignIn { player?.checkpointPlaybackSession() }
             player?.stop()
             requiresSignIn = true
             primaryGenres?.cancel()
@@ -838,6 +842,12 @@ final class FoundationAppModel: ObservableObject {
         didSet { signOutNoticeGeneration &+= 1 }
     }
     private var playbackSessionSubscription: AnyCancellable?
+    private var playbackSessionPersistence: FoundationPlaybackSessionPersistence?
+    private var playbackSessionRetirement:
+        Task<FoundationPlaybackSessionPersistence.FlushOutcome, Never>?
+    private var playbackSessionRetirementID: UUID?
+    private var playbackSessionRetirementPending = false
+    private var flushingPlaybackForTermination = false
     @Published private(set) var accountInspectionIssue: FoundationSignOutInspection?
     @Published private(set) var uncertainSignOutRequiresRestart = false
     @Published private(set) var isStartingDurableSignOut = false
@@ -860,6 +870,7 @@ final class FoundationAppModel: ObservableObject {
     private var widgetRetirement: Task<Void, Never>?
 
     isolated deinit {
+        _ = retirePlaybackSessionPersistence()
         startupTask?.cancel()
         coldNativeFlight?.task.cancel()
         coldNativeStatusTask?.cancel()
@@ -2029,11 +2040,66 @@ final class FoundationAppModel: ObservableObject {
     }
 
     func prepareForScene(isActive: Bool) async {
-        guard isActive else { return }
+        guard isActive else {
+            if !requiresSignIn { player?.checkpointPlaybackSession() }
+            _ = await playbackSessionPersistence?.flush()
+            return
+        }
         _ = await ensureReady()
         if downloads != nil || retiredDownloadOwner != nil {
             retryPendingBackgroundDownloadEvents()
         }
+    }
+
+    func flushPlaybackSession(forTermination: Bool = false) async
+        -> FoundationPlaybackSessionPersistence.FlushOutcome
+    {
+        if forTermination { flushingPlaybackForTermination = true }
+        defer { if forTermination { flushingPlaybackForTermination = false } }
+        if !requiresSignIn { player?.checkpointPlaybackSession() }
+        guard let owner = playbackSessionPersistence else {
+            return await playbackSessionRetirement?.value ?? .saved
+        }
+        let result = await owner.flush()
+        // A retired account's failure cannot describe the replacement account's session.
+        guard playbackSessionPersistence === owner else {
+            return await playbackSessionPersistence?.flush() ?? .saved
+        }
+        return result
+    }
+
+    func finishPlaybackTermination() { _ = retirePlaybackSessionPersistence() }
+
+    var needsPlaybackTerminationFlush: Bool {
+        guard let owner = playbackSessionPersistence else {
+            return playbackSessionRetirementPending
+        }
+        return owner.needsTerminationFlush
+    }
+
+    @discardableResult
+    private func retirePlaybackSessionPersistence()
+        -> Task<FoundationPlaybackSessionPersistence.FlushOutcome, Never>?
+    {
+        playbackSessionSubscription = nil
+        guard let owner = playbackSessionPersistence else { return playbackSessionRetirement }
+        playbackSessionPersistence = nil
+        let id = UUID()
+        playbackSessionRetirementID = id
+        playbackSessionRetirementPending = true
+        let drain = owner.retireAndDrain()
+        let retirement = Task { [weak self] in
+            let outcome = await drain.value
+            if self?.playbackSessionRetirementID == id {
+                self?.playbackSessionRetirementPending = false
+            }
+            return outcome
+        }
+        playbackSessionRetirement = retirement
+        if let isolation {
+            isolation.taskStarted(Task { _ = await retirement.value })
+        }
+        return retirement
     }
 
     /// Close publication synchronously; sign-out joins this exact optional work before clearing.
@@ -2392,6 +2458,8 @@ final class FoundationAppModel: ObservableObject {
                 }
             }
             guard self.ownsRetiredCleanup(initial.id) else { return }
+            _ = await self.playbackSessionRetirement?.value
+            guard self.ownsRetiredCleanup(initial.id) else { return }
             if let drain = self.retiredActionDrain { await drain.value }
             guard self.ownsRetiredCleanup(initial.id) else { return }
             var result = initial
@@ -2604,8 +2672,11 @@ final class FoundationAppModel: ObservableObject {
             downloadFailed ? "Downloads couldn’t be removed." : "Downloads removed."
         let serverResult =
             serverAccepted ? "Server sign-out confirmed." : "Server sign-out unconfirmed."
+        let unsaved =
+            signOutPlaybackSaveFailed
+            ? " Latest playback changes could not be saved before removal." : ""
         signOutNotice =
-            "Signed out on this device. \(pinResult) \(sessionResult) \(downloadResult) \(serverResult)"
+            "Signed out on this device. \(pinResult) \(sessionResult)\(unsaved) \(downloadResult) \(serverResult)"
     }
 
     func cancelCredentialUpgrade() {
@@ -2649,6 +2720,9 @@ final class FoundationAppModel: ObservableObject {
             throw FoundationLibraryError.unavailable
         }
         let scope = Self.sourceScope(for: session)
+        guard playbackSessionPersistence == nil || playbackSessionPersistence?.scope == scope else {
+            throw FoundationDownloadAccountError.cleanupPending
+        }
         if awaitsCredentialUpgrade {
             if !allowScopeDiscard, try accountRetention.inventory(scope) == .unmatched {
                 let ticket = UUID()
@@ -2816,23 +2890,24 @@ final class FoundationAppModel: ObservableObject {
         let cache = FoundationArtworkCache(
             scope: scope, root: isolation?.storage.artwork, networkAdmission: admission)
         let pages = FoundationCatalogPageCache(scope: scope, root: isolation?.storage.pages)
+        #if os(macOS)
+            let streamingQuality = playbackPreferences.macStreamingQualityProvider()
+        #else
+            let streamingQuality: @Sendable () async -> FoundationStreamingQuality = {
+                [weak self, playbackPreferences] in
+                let model = self
+                return await MainActor.run {
+                    let path =
+                        model?.accountEpoch == epoch
+                        ? model?.connectivity?.streamingPath : nil
+                    return playbackPreferences.resolvedStreamingQuality(
+                        for: path ?? FoundationStreamingPath())
+                }
+            }
+        #endif
         let library = FoundationJellyfinLibrary(
             session: session, deviceName: FoundationClientDeviceName.current,
-            streamingQuality: { [weak self, playbackPreferences] in
-                #if os(macOS)
-                    return await playbackPreferences.resolvedStreamingQuality(
-                        for: FoundationStreamingPath())
-                #else
-                    let model = self
-                    return await MainActor.run {
-                        let path =
-                            model?.accountEpoch == epoch
-                            ? model?.connectivity?.streamingPath : nil
-                        return playbackPreferences.resolvedStreamingQuality(
-                            for: path ?? FoundationStreamingPath())
-                    }
-                #endif
-            },
+            streamingQuality: streamingQuality,
             load: isolation?.load ?? FoundationJellyfinLibrary.nativeLoad,
             artworkCache: cache, catalogPageCache: pages, networkAdmission: admission)
         return .init(admission: admission, cache: cache, pages: pages, library: library)
@@ -2843,6 +2918,32 @@ final class FoundationAppModel: ObservableObject {
         prepared: PreparedAccountLibrary? = nil, retainingDownloads: FoundationDownloads? = nil
     ) {
         let isolation = isolation
+        let retainedPersistence = playbackSessionPersistence.flatMap {
+            $0.scope == sourceScope && $0.acceptsWrites ? $0 : nil
+        }
+        guard playbackSessionPersistence == nil || retainedPersistence != nil else {
+            credentialError = FoundationDownloadAccountError.cleanupPending.errorDescription
+            return
+        }
+        // Reauthentication keeps this account's in-memory intent, including a value
+        // whose latest disk write is pending or failed. Never roll it back from disk.
+        let retainedPlayback: FoundationPlaybackSessionPersistence.Restoration?
+        if retainedPersistence != nil, let player {
+            if !requiresSignIn { player.checkpointPlaybackSession() }
+            let snapshot = FoundationPlaybackSnapshot(player: player)
+            let prior = retainedPersistence?.latestRestoration
+            // The authentication overlay deliberately stopped this player. Its
+            // checkpoint belongs to this same occurrence, never to a newer selection.
+            let stoppedAuthenticationPosition =
+                requiresSignIn
+                    && prior?.snapshot.selectedEntryID == snapshot.selectedEntryID
+                ? prior?.position : nil
+            retainedPlayback = .init(
+                snapshot: snapshot,
+                position: stoppedAuthenticationPosition ?? player.savedPlaybackPosition)
+        } else {
+            retainedPlayback = retainedPersistence?.latestRestoration
+        }
         continueListeningDismissals.configure(
             scope: FoundationMusicLibraryStore.digest(sourceScope + "\0" + session.deviceID))
         if library != nil { handoff.invalidate() }
@@ -2997,10 +3098,14 @@ final class FoundationAppModel: ObservableObject {
                 transfer: transfer, monitorConnectivity: false,
                 convertedTransfer: convertedTransfer,
                 requestedQuality: { [weak playbackPreferences] in
-                    playbackPreferences?.downloadQuality ?? .original
+                    playbackPreferences?.refresh()
+                    return playbackPreferences?.downloadQuality ?? .original
                 },
                 systemManagedDownloads: { [weak playbackPreferences] in
                     playbackPreferences?.systemManagedDownloads ?? false
+                },
+                downloadOptionsRevision: { [weak playbackPreferences] in
+                    playbackPreferences?.downloadOptionsRevision ?? 0
                 },
                 nativeTransfer: nativeTransfer, nativeRetirement: nativeRetirement,
                 allowNativeCleanup: !isolated,
@@ -3043,11 +3148,10 @@ final class FoundationAppModel: ObservableObject {
         }
         let preferences = playbackPreferences
         downloads.setAllowsCellular(preferences.allowsCellularDownloads)
-        let resolveResource: @Sendable (FoundationItem) async throws -> FoundationPlaybackResource =
-            { item in
-                try await downloads.playbackResource(
-                    for: item, allowsRemoteFallback: !connectivity.localOnly)
-            }
+        let resolveResource: FoundationPlayer.ResourceResolver = { item in
+            try await downloads.playbackResource(
+                for: item, allowsRemoteFallback: !connectivity.localOnly)
+        }
         if let isolation {
             self.player = FoundationPlayer(
                 resolve: { try await library.playbackURL(for: $0) },
@@ -3064,7 +3168,12 @@ final class FoundationAppModel: ObservableObject {
                 makeItem: { preferences.makePlayerItem(for: $0) },
                 reportingAllowed: { !connectivity.localOnly })
         }
-        player?.observePlaybackProtection { protected, revision in
+        player?.observePlaybackProtection {
+            [weak self, weak observed = self.player, weak downloads] protected, revision in
+            // A retained downloads manager can outlive a player during account recovery.
+            if let observed, self?.player === observed, self?.downloads === downloads {
+                downloads?.setPlaybackProtected(protected && observed.state != .playing)
+            }
             Task { await admission.updatePlaybackProtection(protected, revision: revision) }
         }
         currentArtworkLocalOnly = connectivity.localOnly
@@ -3119,15 +3228,72 @@ final class FoundationAppModel: ObservableObject {
             let store = FoundationPlaybackSessionStore(
                 scope: sourceScope,
                 root: isolation?.storage.playback ?? FoundationPlaybackSessionStore.defaultRoot)
-            do {
-                if let snapshot = try store.load() { player.restoreSession(snapshot) }
-            } catch {
-                credentialError = "Saved playback session could not be read on this device."
+            let persistence: FoundationPlaybackSessionPersistence
+            if let retainedPersistence {
+                persistence = retainedPersistence
+                if let retainedPlayback {
+                    _ = player.restoreSavedSession(
+                        retainedPlayback.snapshot, position: retainedPlayback.position)
+                }
+            } else {
+                var initial: FoundationPlaybackSessionStore.Record?
+                do {
+                    initial = try store.loadRecord()
+                    if let record = initial {
+                        _ = player.restoreSavedSession(record.snapshot, position: record.position)
+                        if record.checkpointFailed {
+                            credentialError =
+                                "Saved queue restored, but its latest playback position could not be read."
+                        }
+                    }
+                } catch {
+                    credentialError = "Saved playback session could not be read on this device."
+                }
+                persistence = FoundationPlaybackSessionPersistence(
+                    store: store, initial: initial, accountLease: accountOwnership,
+                    write: isolation?.playbackSessionWrite
+                ) { [weak self] id, failure in
+                    guard let self, self.playbackSessionPersistence?.id == id,
+                        self.library?.catalogAccountIdentity == sourceScope,
+                        !self.flushingPlaybackForTermination
+                    else { return }
+                    let message =
+                        failure == .queue
+                        ? "Playback session could not be saved on this device."
+                        : "Playback position could not be saved on this device."
+                    if self.credentialError != message { self.credentialError = message }
+                }
+                playbackSessionRetirement = nil
+                playbackSessionRetirementID = nil
+                playbackSessionRetirementPending = false
             }
-            playbackSessionSubscription = player.sessionChanged.sink { [weak self, weak player] in
-                guard let self, let player else { return }
-                if !store.save(FoundationPlaybackSnapshot(player: player)) {
-                    self.credentialError = "Playback session could not be saved on this device."
+            playbackSessionPersistence = persistence
+            playbackSessionSubscription = Publishers.Merge(
+                player.sessionChanged.map { true }, player.sessionCheckpointRequested.map { false }
+            ).sink { [weak self, weak player, weak persistence] queueChanged in
+                guard let self, let player, let persistence, self.player === player,
+                    self.playbackSessionPersistence === persistence, self.accountEpoch == epoch,
+                    self.library?.catalogAccountIdentity == sourceScope
+                else { return }
+                // Full values are captured on the player's actor. Encoding, protection
+                // and file replacement belong exclusively to the detached writer.
+                if !queueChanged, persistence.queueSaveFailed {
+                    if let occurrence = player.selectedEntryID,
+                        let position = player.savedPlaybackPosition
+                    {
+                        persistence.submitCheckpoint(occurrence: occurrence, position: position)
+                    }
+                    // Never turn this fenced checkpoint into a needsSnapshot retry.
+                    return
+                }
+                if queueChanged || persistence.needsSnapshot(for: player.selectedEntryID) {
+                    persistence.submitSnapshot(
+                        FoundationPlaybackSnapshot(player: player),
+                        position: player.savedPlaybackPosition)
+                } else if let occurrence = player.selectedEntryID,
+                    let position = player.savedPlaybackPosition
+                {
+                    persistence.submitCheckpoint(occurrence: occurrence, position: position)
                 }
             }
             let artwork = FoundationCurrentArtwork(
@@ -3601,6 +3767,7 @@ final class FoundationAppModel: ObservableObject {
             player?.stop()
             if let stop = player?.sessionTask { isolation?.taskStarted(stop) }
         }
+        let playbackRetirement = retirePlaybackSessionPersistence()
         invalidateAccountReadiness()
         let epoch = accountEpoch
         let catalogRetirement = retireCatalogOwners()
@@ -3637,6 +3804,7 @@ final class FoundationAppModel: ObservableObject {
         signOutServerResult = nil
         signOutPinsCleared = pinsCleared
         signOutPlaybackCleared = false
+        signOutPlaybackSaveFailed = false
         let cleanup = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -3646,6 +3814,12 @@ final class FoundationAppModel: ObservableObject {
                     self.signOutCleanupError = message
                 }
                 self.finishCleanupProgress(progressID)
+            }
+            let playbackOutcome = await playbackRetirement?.value
+            guard self.ownsRetiredCleanup(retired.id) else { return }
+            if case .failed = playbackOutcome {
+                self.signOutPlaybackSaveFailed = true
+                self.updateSignOutNotice()
             }
             if let drain = self.retiredActionDrain {
                 #if FOUNDATION_ISOLATED_TEST_HOST
@@ -3846,6 +4020,10 @@ struct FoundationRootView: View {
                 .environmentObject(downloads)
                 .environmentObject(connectivity)
                 .environmentObject(model.playbackPreferences)
+                .modifier(
+                    FoundationDownloadOptionsResolution(
+                        downloads: downloads, preferences: model.playbackPreferences)
+                )
                 .id(ObjectIdentifier(actions))
                 .task(id: "\(connectivity.localOnly)-\(connectivity.successfulRetryRevision)") {
                     guard !connectivity.localOnly else { return }
@@ -3896,11 +4074,17 @@ struct FoundationRootView: View {
             }
         #endif
         .onChange(of: scenePhase) { _, phase in
+            if phase != .active && FoundationDownloadOptions.supportsManagedOriginal {
+                model.downloads?.leaveOriginalForeground(temporaryInterruption: phase == .inactive)
+            }
             if phase == .active {
                 model.handoff.reassertCurrentActivityAfterForeground()
                 model.refreshWidgetPresentation()
                 model.playbackPreferences.refresh()
-                model.downloads?.reconcilePlaylists()
+                if FoundationDownloadOptions.supportsManagedOriginal {
+                    model.downloads?.resumeOriginalAdmission()
+                }
+                model.downloads?.reconcilePlaylists(afterForeground: true)
                 Task { await model.preparePrimaryGenresIfNeeded() }
             }
         }
@@ -4233,91 +4417,6 @@ struct FoundationSignInView: View {
                 }
             }
         }
-    }
-}
-
-/// Persistent personal metadata belongs in protected, backup-excluded account files.
-@MainActor
-struct FoundationPlaybackSessionStore {
-    enum StorageError: LocalizedError {
-        case cleanupFailed, invalidSnapshot
-        var errorDescription: String? {
-            switch self {
-            case .cleanupFailed: "Saved playback sessions could not be removed from this device."
-            case .invalidSnapshot: "Saved playback session could not be read on this device."
-            }
-        }
-    }
-    let scope: String
-    var root: URL = Self.defaultRoot
-    static var defaultRoot: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Velacanto/PlaybackSessions", isDirectory: true)
-    }
-    var directory: URL { root.appendingPathComponent(scope, isDirectory: true) }
-    var file: URL { directory.appendingPathComponent("session-v1.json") }
-
-    func load() throws -> FoundationPlaybackSnapshot? {
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let value = try JSONDecoder().decode(
-            FoundationPlaybackSnapshot.self, from: Data(contentsOf: file))
-        guard value.isValid else { throw StorageError.invalidSnapshot }
-        return value
-    }
-
-    func save(_ snapshot: FoundationPlaybackSnapshot) -> Bool {
-        guard snapshot.isValid else { return false }
-        do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true)
-            try Self.protect(root)
-            try Self.protect(directory)
-            let data = try JSONEncoder().encode(snapshot)
-            #if os(iOS)
-                try data.write(
-                    to: file,
-                    options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            #else
-                try data.write(to: file, options: .atomic)
-            #endif
-            try Self.protect(file)
-            return true
-        } catch { return false }
-    }
-
-    private static func protect(_ url: URL) throws {
-        var protectedURL = url
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try protectedURL.setResourceValues(values)
-        try FileManager.default.setAttributes(
-            [
-                .posixPermissions: url.hasDirectoryPath ? 0o700 : 0o600
-            ], ofItemAtPath: url.path)
-        #if os(iOS)
-            try FileManager.default.setAttributes(
-                [
-                    .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
-                ], ofItemAtPath: url.path)
-        #endif
-    }
-
-    static func clearScope(_ scope: String, root: URL = defaultRoot) async -> Bool {
-        await FoundationScopedAccountRemoval.removeAsync(root: root, scope: scope)
-    }
-
-    static func clear(retaining scope: String? = nil, root: URL = defaultRoot) -> Bool {
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: root.path) else { return true }
-        do {
-            let directories = try manager.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: nil)
-            for directory in directories where directory.lastPathComponent != scope {
-                try manager.removeItem(at: directory)
-            }
-            return try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                .allSatisfy { $0.lastPathComponent == scope }
-        } catch { return false }
     }
 }
 

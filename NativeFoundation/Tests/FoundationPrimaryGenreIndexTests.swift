@@ -89,7 +89,7 @@ final class FoundationPrimaryGenreIndexTests: XCTestCase {
         do {
             try await index.append(page([["C"]], start: 1, total: 3, next: 2), generation: refresh)
             XCTFail("Catalog changed during the census")
-        } catch { XCTAssertEqual(error as? Index.Failure, .invalidPage) }
+        } catch { XCTAssertEqual(error as? Index.Failure, .songCountChanged) }
         let retained = await index.snapshot(for: try scope())
         XCTAssertEqual(retained, accepted)
     }

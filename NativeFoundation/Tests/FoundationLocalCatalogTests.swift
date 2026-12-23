@@ -149,6 +149,77 @@ final class FoundationLocalCatalogTests: XCTestCase {
         XCTAssertEqual(mismatched.state, .corrupt)
     }
 
+    func testRestoreRejectsReplacedDirectoryAndSupportsRecovery() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let source = UUID()
+        let index = FoundationLocalCatalogIndex(storage: fixture.store)
+        let absentStore = await index.restore(sourceID: source)
+        XCTAssertEqual(absentStore.state, .empty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.store.path))
+        try FileManager.default.createDirectory(
+            at: fixture.store, withIntermediateDirectories: true)
+        let absentIndex = await index.restore(sourceID: source)
+        XCTAssertEqual(absentIndex.state, .empty)
+        let file = fixture.store.appendingPathComponent(source.uuidString + ".json")
+        let original = try JSONEncoder().encode(
+            FoundationLocalCatalog(sourceID: source, state: .empty))
+        try original.write(to: file, options: .atomic)
+        let retained = fixture.temporary.appendingPathComponent("retained-index")
+        try FileManager.default.moveItem(at: fixture.store, to: retained)
+        let replacement = Data([9])
+        try replacement.write(to: fixture.store)
+
+        let invalid = await index.restore(sourceID: source)
+        XCTAssertEqual(invalid.state, .corrupt)
+        XCTAssertTrue(invalid.records.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fixture.store), replacement)
+        XCTAssertEqual(
+            try Data(contentsOf: retained.appendingPathComponent(file.lastPathComponent)), original)
+
+        try FileManager.default.removeItem(at: fixture.store)
+        try FileManager.default.moveItem(at: retained, to: fixture.store)
+        let recovered = await index.restore(sourceID: source)
+        XCTAssertEqual(recovered.state, .empty)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testRestoreRejectsRedirectedIndexStorageAndPreservesEvidence() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let source = UUID()
+        let outside = fixture.temporary.appendingPathComponent("unrelated-index")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let record = FoundationLocalCatalog.Record(
+            id: source.uuidString + ":" + String(repeating: "a", count: 64),
+            relativePath: "Unrelated.mp3", title: "Unrelated", byteCount: 1,
+            modified: Date(timeIntervalSince1970: 1), missing: false)
+        let catalog = FoundationLocalCatalog(sourceID: source, state: .ready, records: [record])
+        XCTAssertTrue(catalog.isValid)
+        let bytes = try JSONEncoder().encode(catalog)
+        let file = outside.appendingPathComponent(source.uuidString + ".json")
+        try bytes.write(to: file, options: .atomic)
+        try FileManager.default.createSymbolicLink(
+            at: fixture.store, withDestinationURL: outside)
+        let index = FoundationLocalCatalogIndex(storage: fixture.store)
+
+        let redirected = await index.restore(sourceID: source)
+        XCTAssertEqual(redirected.state, .corrupt)
+        XCTAssertTrue(redirected.records.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertTrue(
+            try fixture.store.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
+
+        try FileManager.default.removeItem(at: fixture.store)
+        try FileManager.default.removeItem(at: outside)
+        try FileManager.default.createSymbolicLink(
+            at: fixture.store, withDestinationURL: outside)
+        let dangling = await index.restore(sourceID: source)
+        XCTAssertEqual(dangling.state, .corrupt)
+        XCTAssertTrue(dangling.records.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.path))
+    }
+
     func testIndexRejectsTraversalAndCannotWriteInsideSelectedMusicFolder() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

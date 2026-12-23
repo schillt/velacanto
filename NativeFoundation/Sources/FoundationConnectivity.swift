@@ -10,12 +10,33 @@ final class FoundationConnectivity: ObservableObject {
     @Published private(set) var localOnly = false
     @Published private(set) var offlineMode = false
     @Published private(set) var statusMessage: String?
+    @Published private(set) var retryFailure: FoundationLibraryError?
     @Published private(set) var isRetrying = false
     @Published private(set) var successfulRetryRevision = 0
     var hasConnectionIssue: Bool { !localOnly && status == .available && statusMessage != nil }
     @Published private(set) var usesWiFiOrWired = false
     @Published private(set) var usesCellular = false
     var isConnected: Bool { !offlineMode && status == .available }
+    var recoveryTitle: String {
+        switch retryFailure {
+        case .authentication: "Account Access Needed"
+        case .secureConnection: "Secure Connection Failed"
+        case .credentials: "Saved Sign-In Unavailable"
+        case .invalidServer: "Server Address Needed"
+        case .invalidResponse: "Unsupported Server Response"
+        default: "No Connection"
+        }
+    }
+    var recoverySymbol: String {
+        switch retryFailure {
+        case .authentication: "person.crop.circle.badge.exclamationmark"
+        case .secureConnection: "lock.shield"
+        case .credentials: "key"
+        case .invalidServer: "server.rack"
+        case .invalidResponse: "exclamationmark.triangle"
+        default: "wifi.exclamationmark"
+        }
+    }
     var streamingPath: FoundationStreamingPath {
         guard isLive else { return FoundationStreamingPath() }
         return FoundationStreamingPath(
@@ -114,6 +135,7 @@ final class FoundationConnectivity: ObservableObject {
 
     private func publish(_ next: Status) {
         status = next
+        retryFailure = nil
         localOnly = offlineMode || next == .unavailable || next == .restricted
         switch next {
         case .checking: statusMessage = "Checking connection…"
@@ -138,21 +160,33 @@ final class FoundationConnectivity: ObservableObject {
     }
 
     func retryOnline() async {
-        guard isLive, !offlineMode, !isRetrying else { return }
+        guard isLive, !offlineMode, !isRetrying, !Task.isCancelled else { return }
         isRetrying = true
         defer { isRetrying = false }
         let epoch = generation
         do {
             try await retry()
-            guard isLive, epoch == generation else { return }
+            guard isLive, epoch == generation, !Task.isCancelled else { return }
             settleTask?.cancel()
             publish(.available)
             successfulRetryRevision += 1
-        } catch is CancellationError {
-            return
         } catch {
-            guard isLive, epoch == generation else { return }
-            statusMessage = "Server unavailable. Downloaded music is in Library."
+            guard isLive, epoch == generation, !Task.isCancelled else { return }
+            let failure = FoundationLibraryError.category(error)
+            guard failure != .cancelled else { return }
+            retryFailure = failure
+            switch failure {
+            case .authentication:
+                statusMessage =
+                    "Sign in again or check your account permissions. Downloaded music is in Library."
+            case .secureConnection:
+                statusMessage =
+                    "A secure connection could not be established. Check the server address and connection. Downloaded music is in Library."
+            case .credentials, .invalidServer, .invalidResponse:
+                statusMessage = failure.localizedDescription + " Downloaded music is in Library."
+            default:
+                statusMessage = "Server unavailable. Downloaded music is in Library."
+            }
         }
     }
 

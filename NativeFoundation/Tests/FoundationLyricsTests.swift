@@ -17,6 +17,62 @@ final class FoundationLyricsTests: XCTestCase {
         serverURL: URL(string: "https://example.invalid/proxy/")!, accessToken: "synthetic",
         userID: "00000000000000000000000000000002", deviceID: "synthetic")
 
+    func testLayoutTaskCancellationPreservesPendingPresentationRequest() async {
+        let probe = Probe()
+        let library = FoundationJellyfinLibrary(session: session) { request in
+            _ = await probe.increment()
+            await probe.wait()
+            return (
+                Data(#"{"Lyrics":[{"Text":"Survives layout change"}]}"#.utf8),
+                Self.response(request, status: 200)
+            )
+        }
+        let model = FoundationLyricsModel()
+        let entered = expectation(description: "presentation-owned lyrics request entered")
+        await probe.acknowledgeNextEntry(entered)
+        let outgoing = Task { await model.load(item: item, library: library) { true } }
+        defer { model.cancel() }
+        guard await waitForHeldLyrics(entered, probe: probe, task: outgoing) else { return }
+        outgoing.cancel()
+        // A new structural branch attaches while the original provider remains held.
+        let incoming = Task { await model.load(item: item, library: library) { true } }
+        guard await waitForLyricsTask(incoming, probe: probe) else { return }
+        await probe.finish()
+        guard await waitForLyricsTask(outgoing, probe: probe) else { return }
+        XCTAssertTrue(model.isActive)
+        XCTAssertEqual(model.state, .loaded(.init(text: "Survives layout change")))
+        let count = await probe.count
+        XCTAssertEqual(count, 1, "Reattaching the same presentation must not refetch")
+    }
+
+    func testLayoutTaskCancellationKeepsFailureActionable() async {
+        let probe = Probe()
+        let library = FoundationJellyfinLibrary(session: session) { request in
+            let count = await probe.increment()
+            if count == 1 { await probe.wait() }
+            return (
+                Data(#"{"Lyrics":[{"Text":"Recovered after layout change"}]}"#.utf8),
+                Self.response(request, status: count == 1 ? 500 : 200)
+            )
+        }
+        let model = FoundationLyricsModel()
+        let entered = expectation(description: "failure-path lyrics request entered")
+        await probe.acknowledgeNextEntry(entered)
+        let outgoing = Task { await model.load(item: item, library: library) { true } }
+        defer { model.cancel() }
+        guard await waitForHeldLyrics(entered, probe: probe, task: outgoing) else { return }
+        outgoing.cancel()
+        await probe.finish()
+        guard await waitForLyricsTask(outgoing, probe: probe) else { return }
+        XCTAssertEqual(
+            model.state, .failed(.unavailable), "A layout cancellation cannot strand Loading")
+        model.prepareRetry()
+        await model.load(item: item, library: library) { true }
+        XCTAssertEqual(model.state, .loaded(.init(text: "Recovered after layout change")))
+        let count = await probe.count
+        XCTAssertEqual(count, 2, "Only explicit Retry makes another request")
+    }
+
     func testOfflineSuspensionRejectsLateLyricsAndRetainsAlreadyLoadedWords() async {
         let probe = Probe()
         let library = FoundationJellyfinLibrary(session: session) { request in
@@ -105,6 +161,86 @@ final class FoundationLyricsTests: XCTestCase {
     }
 
     #if os(macOS)
+        func testMountedLyricsStructuralReflowPreservesLoadedPresentation() async {
+            let probe = Probe()
+            let library = FoundationJellyfinLibrary(session: session) { request in
+                _ = await probe.increment()
+                return (
+                    Data(#"{"Lyrics":[{"Text":"Stable through reflow"}]}"#.utf8),
+                    Self.response(request, status: 200)
+                )
+            }
+            let entry = FoundationQueueEntry(item: item)
+            let player = FoundationPlayer(
+                resolve: { _ in throw FoundationLibraryError.unavailable }, activateSession: {},
+                deactivateSession: {}, observeSystemEvents: false)
+            player.restoreSession(
+                .init(
+                    entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false,
+                    repeatMode: .off))
+            let model = FoundationLyricsModel()
+            await model.load(item: item, library: library) { player.selectedEntryID == entry.id }
+            let layout = LyricsReflowState()
+            let initial = expectation(description: "initial lyrics branch appeared")
+            let removed = expectation(description: "outgoing lyrics branch disappeared")
+            let reattached = expectation(description: "incoming lyrics branch appeared")
+            let connectivity = FoundationConnectivity(monitorConnectivity: false, retry: {})
+            let host = LyricsReflowHost(
+                layout: layout,
+                content: FoundationLyricsView(
+                    item: item, entryID: entry.id, library: library, player: player, model: model),
+                initial: { initial.fulfill() }, removed: { removed.fulfill() },
+                reattached: { reattached.fulfill() }
+            ).environmentObject(connectivity)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 340, height: 600), styleMask: [.titled],
+                backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: host)
+            window.orderFront(nil)
+            defer {
+                model.cancel()
+                window.close()
+                player.stop()
+            }
+            guard await XCTWaiter.fulfillment(of: [initial], timeout: 5) == .completed else {
+                XCTFail("Initial lyrics branch did not mount")
+                return
+            }
+            layout.wide = true
+            guard await XCTWaiter.fulfillment(of: [removed, reattached], timeout: 5) == .completed
+            else {
+                XCTFail("Structural reflow did not replace the mounted lyrics branch")
+                return
+            }
+            XCTAssertTrue(
+                model.isActive, "A structural child disappearance cannot retire its owner")
+            XCTAssertEqual(model.state, .loaded(.init(text: "Stable through reflow")))
+            let count = await probe.count
+            XCTAssertEqual(count, 1)
+            XCTAssertEqual(player.selectedEntryID, entry.id)
+        }
+
+        private final class LyricsReflowState: ObservableObject {
+            @Published var wide = false
+        }
+
+        private struct LyricsReflowHost: View {
+            @ObservedObject var layout: LyricsReflowState
+            let content: FoundationLyricsView
+            let initial: () -> Void
+            let removed: () -> Void
+            let reattached: () -> Void
+
+            var body: some View {
+                if layout.wide {
+                    HStack { content }.onAppear(perform: reattached)
+                } else {
+                    VStack { content }.onAppear(perform: initial).onDisappear(perform: removed)
+                }
+            }
+        }
+
         func testMountedMacLyricsLoadsNewTrackWithoutClosingInspector() async {
             let first = FoundationQueueEntry(item: item)
             let other = FoundationItem(
@@ -268,6 +404,20 @@ final class FoundationLyricsTests: XCTestCase {
             await probe.finish()
             guard await waitForLyricsTask(task, probe: probe) else { return }
             XCTAssertNotEqual(model.state, .loaded(FoundationLyrics(text: "Obsolete")))
+            XCTAssertEqual(model.state, .idle, "No request remains to complete Loading")
+            let replacement = FoundationJellyfinLibrary(session: session) { request in
+                (
+                    Data(#"{"Lyrics":[{"Text":"Reattached"}]}"#.utf8),
+                    Self.response(request, status: 200)
+                )
+            }
+            await model.load(item: item, library: replacement) { true }
+            if dismissed {
+                XCTAssertFalse(model.isActive)
+                XCTAssertEqual(model.state, .idle)
+            } else {
+                XCTAssertEqual(model.state, .loaded(FoundationLyrics(text: "Reattached")))
+            }
         }
     }
 

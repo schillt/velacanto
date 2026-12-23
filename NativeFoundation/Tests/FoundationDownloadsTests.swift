@@ -149,6 +149,15 @@ final class FoundationDownloadsTests: XCTestCase {
         }
     }
 
+    /// These fixtures inspect captured intent without executing an acquisition.
+    /// Explicit injection models their supported fake native backend on Mac too.
+    private var intentOnlyNativeTransfer: FoundationDownloads.NativeTransfer {
+        { _, _, _, _ in
+            XCTFail("Intent-only fixture must not acquire a native asset")
+            throw FoundationDownloadError.response
+        }
+    }
+
     func testDownloadQualityPreferenceDefaultsPersistsAndRejectsUnknownValues() throws {
         let name = "DownloadQuality-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -178,7 +187,8 @@ final class FoundationDownloadsTests: XCTestCase {
             scope: "management-intent", library: library, root: downloadRoot,
             transfer: transfer, monitorConnectivity: false,
             requestedQuality: { preferences.downloadQuality },
-            systemManagedDownloads: { preferences.systemManagedDownloads })
+            systemManagedDownloads: { preferences.systemManagedDownloads },
+            nativeTransfer: intentOnlyNativeTransfer)
         downloads.download(item("one"))
         preferences.setDownloadQuality(.aac192)
         preferences.setSystemManagedDownloads(true)
@@ -204,8 +214,8 @@ final class FoundationDownloadsTests: XCTestCase {
         defaults.set(true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
         let preferences = FoundationPlaybackPreferences(defaults: defaults)
         XCTAssertEqual(preferences.downloadQuality, .original)
-        XCTAssertFalse(preferences.systemManagedDownloads)
-        XCTAssertFalse(
+        XCTAssertTrue(preferences.systemManagedDownloads)
+        XCTAssertTrue(
             defaults.bool(forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey))
         let bytes = Data("original source bytes - never AAC converted".utf8)
         let track = item("original-conflict")
@@ -227,7 +237,14 @@ final class FoundationDownloadsTests: XCTestCase {
                 throw FoundationDownloadError.response
             })
         defer { manager.invalidate() }
+        XCTAssertNil(manager.optionsRequest, "Bootstrap must not present a choice")
         manager.download(track)
+        XCTAssertTrue(manager.owners.isEmpty)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { preferences.applyDownloadOptions($0, systemManagementAvailable: true) })
         manager.updateConnectivity(isAllowed: true)
         try await waitUntil { manager.isReady(track) }
         let resource = try await manager.playbackResource(for: track, allowsRemoteFallback: false)
@@ -237,7 +254,7 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(manager.owners.first?.systemManaged, false)
     }
 
-    func testExternalOriginalPreferenceRefreshPublishesOffBeforeNewOriginalAdmission() throws {
+    func testExternalOriginalPreferenceRefreshRequiresChoiceBeforeNewOriginalAdmission() throws {
         let name = "OriginalRefresh-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
@@ -250,19 +267,70 @@ final class FoundationDownloadsTests: XCTestCase {
             root: try root(),
             transfer: transfer, monitorConnectivity: false,
             requestedQuality: { preferences.downloadQuality },
-            systemManagedDownloads: { preferences.systemManagedDownloads })
+            systemManagedDownloads: { preferences.systemManagedDownloads },
+            nativeTransfer: intentOnlyNativeTransfer)
         defer { manager.invalidate() }
         defaults.set("original", forKey: FoundationPlaybackPreferences.downloadQualityKey)
         defaults.set(true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
         preferences.refresh()
+        XCTAssertEqual(preferences.downloadQuality, .original)
+        XCTAssertTrue(preferences.systemManagedDownloads)
+        XCTAssertNil(manager.optionsRequest)
         manager.download(track)
-        XCTAssertEqual(manager.owners.first?.requestedQuality, .original)
-        XCTAssertEqual(manager.owners.first?.systemManaged, false)
-        XCTAssertFalse(
+        XCTAssertTrue(manager.owners.isEmpty)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        manager.dismissDownloadOptions(requestID: request.id)
+        XCTAssertTrue(preferences.systemManagedDownloads, "Cancel preserves the unresolved intent")
+        XCTAssertTrue(
             defaults.bool(forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey))
-        preferences.setDownloadQuality(.aac320)
-        XCTAssertFalse(preferences.systemManagedDownloads)  // Changing quality never opts back in.
-        preferences.setSystemManagedDownloads(true)
+        manager.download(track)
+        let replacement = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNotEqual(replacement.id, request.id)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .aac320, systemManaged: true)
+            ) { _ in
+                XCTFail("Cancelled request cannot change preferences")
+                return true
+            })
+        XCTAssertTrue(
+            manager.resolveDownloadOptions(
+                requestID: replacement.id, options: .init(quality: .aac192, systemManaged: true)
+            ) { preferences.applyDownloadOptions($0, systemManagementAvailable: true) })
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .aac192)
+        XCTAssertEqual(manager.owners.first?.systemManaged, true)
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertEqual(FoundationPlaybackPreferences(defaults: defaults).downloadQuality, .aac192)
+        XCTAssertTrue(FoundationPlaybackPreferences(defaults: defaults).systemManagedDownloads)
+    }
+
+    func testExternalUnsupportedOptionsDoNotRerouteExistingValidRetryOrReacquisition() throws {
+        let name = "ExistingDownloadOptions-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let preferences = FoundationPlaybackPreferences(defaults: defaults)
+        XCTAssertTrue(
+            preferences.applyDownloadOptions(
+                .init(quality: .aac128, systemManaged: true), systemManagementAvailable: true))
+        let track = item("captured-valid-options")
+        let manager = FoundationDownloads(
+            scope: "captured-options", library: DownloadsLibrary(tracks: [track]), root: try root(),
+            transfer: transfer, monitorConnectivity: false,
+            requestedQuality: { preferences.downloadQuality },
+            systemManagedDownloads: { preferences.systemManagedDownloads },
+            nativeTransfer: intentOnlyNativeTransfer)
+        defer { manager.invalidate() }
+        manager.download(track)
+        defaults.set("original", forKey: FoundationPlaybackPreferences.downloadQualityKey)
+        preferences.refresh()
+        XCTAssertTrue(preferences.systemManagedDownloads)
+        manager.retry(ownerID: "track:" + track.id)
+        manager.downloadAgain(track)
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertEqual(manager.owners.count, 1)
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .aac128)
+        XCTAssertEqual(manager.owners.first?.systemManaged, true)
+        XCTAssertEqual(preferences.downloadQuality, .original)
         XCTAssertTrue(preferences.systemManagedDownloads)
     }
 
@@ -281,7 +349,8 @@ final class FoundationDownloadsTests: XCTestCase {
             scope: "prior-aac-intent", library: DownloadsLibrary(tracks: [track]), root: try root(),
             transfer: transfer, monitorConnectivity: false,
             requestedQuality: { preferences.downloadQuality },
-            systemManagedDownloads: { preferences.systemManagedDownloads })
+            systemManagedDownloads: { preferences.systemManagedDownloads },
+            nativeTransfer: intentOnlyNativeTransfer)
         defer { manager.invalidate() }
         manager.download(track)
         preferences.setDownloadQuality(.original)
@@ -332,7 +401,20 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(
             manager.errorMessage,
             FoundationDownloadError.originalSystemManagementUnavailable.errorDescription)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(request.requiresNewRequest)
+        XCTAssertTrue(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { preferences.applyDownloadOptions($0, systemManagementAvailable: true) })
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .original)
+        XCTAssertEqual(
+            manager.owners.first?.systemManaged, true, "Saving never reroutes a legacy owner")
+        XCTAssertFalse(manager.isReady(track))
+        manager.retry(ownerID: "track:" + track.id)
+        XCTAssertNotNil(manager.optionsRequest)
         manager.remove(ownerID: "track:" + track.id)
+        XCTAssertNil(manager.optionsRequest)
         manager.download(track)
         try await waitUntil { manager.isReady(track) }
         XCTAssertEqual(manager.owners.first?.requestedQuality, .original)
@@ -341,24 +423,1096 @@ final class FoundationDownloadsTests: XCTestCase {
 
     func testSystemManagedOriginalRejectsWithoutProgressiveOrNativeFallback() async throws {
         let track = item("original-no-substitution")
+        let library = DownloadsLibrary(tracks: [track])
+        let storageRoot = try root()
         let downloads = FoundationDownloads(
-            scope: "native-original", library: DownloadsLibrary(tracks: [track]), root: try root(),
+            scope: "native-original", library: library, root: storageRoot,
             transfer: { _, _, _, _ in XCTFail("No progressive fallback") },
             monitorConnectivity: false,
-            systemManagedDownloads: { true },
+            convertedTransfer: { _, _, _, _ in
+                XCTFail("No AAC fallback")
+                throw FoundationDownloadError.response
+            }, systemManagedDownloads: { true },
             nativeTransfer: { _, _, _, _ in
                 XCTFail("Original must not enter the HLS transport")
                 throw FoundationDownloadError.response
             })
+        defer { downloads.invalidate() }
         downloads.download(track)
         downloads.updateConnectivity(isConnected: true, usesWiFi: true)
-        try await waitUntil { downloads.owners.first?.state == .failed }
+        XCTAssertTrue(downloads.owners.isEmpty)
+        XCTAssertNotNil(downloads.optionsRequest)
         XCTAssertFalse(downloads.isReady(track))
-        XCTAssertEqual(
-            downloads.errorMessage,
-            FoundationDownloadError.originalSystemManagementUnavailable.errorDescription)
-        downloads.invalidate()
+        let sources = await library.downloadSourceIDs
+        XCTAssertTrue(sources.isEmpty)
+        let persisted = try FoundationDownloadStorage.load(
+            directory: FoundationDownloadStorage.directory(
+                scope: "native-original", root: storageRoot))
+        XCTAssertTrue(persisted.owners.isEmpty)
+        XCTAssertNotNil(downloads.errorMessage)
     }
+
+    func testDownloadOptionsUnsupportedDraftAndUnavailablePlatformNeverWritePreferences() throws {
+        let name = "DownloadOptionsDraft-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let preferences = FoundationPlaybackPreferences(defaults: defaults)
+        var draft = FoundationDownloadOptions(quality: .original, systemManaged: true)
+        XCTAssertFalse(preferences.applyDownloadOptions(draft, systemManagementAvailable: true))
+        XCTAssertNil(defaults.object(forKey: FoundationPlaybackPreferences.downloadQualityKey))
+        XCTAssertNil(
+            defaults.object(forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey))
+        draft.quality = .aac128
+        XCTAssertFalse(preferences.applyDownloadOptions(draft, systemManagementAvailable: false))
+        XCTAssertEqual(preferences.downloadQuality, .original)
+        XCTAssertFalse(preferences.systemManagedDownloads)
+        for quality in FoundationDownloadQuality.allCases {
+            XCTAssertTrue(
+                preferences.applyDownloadOptions(
+                    .init(quality: quality, systemManaged: false), systemManagementAvailable: false)
+            )
+            XCTAssertEqual(
+                FoundationPlaybackPreferences(defaults: defaults).downloadQuality, quality)
+            XCTAssertFalse(FoundationPlaybackPreferences(defaults: defaults).systemManagedDownloads)
+        }
+    }
+
+    private var intentTrack: FoundationItem { item("00000000000000000000000000000001") }
+
+    private func intentLibrary(user: String = "00000000000000000000000000000002")
+        -> FoundationJellyfinLibrary
+    {
+        FoundationJellyfinLibrary(
+            session: FoundationSession(
+                serverURL: URL(string: "https://example.invalid/jellyfin")!,
+                accessToken: "fixture-token", userID: user, deviceID: "fixture-device")
+        ) { _ in
+            XCTFail("Inspecting a pending choice must not request metadata or media")
+            throw FoundationLibraryError.unavailable
+        }
+    }
+
+    private func intentManager(_ library: FoundationJellyfinLibrary, scope: String? = nil)
+        throws -> FoundationDownloads
+    {
+        FoundationDownloads(
+            scope: scope ?? library.catalogAccountIdentity, library: library, root: try root(),
+            transfer: { _, _, _, _ in XCTFail("Unexpected file transfer") },
+            monitorConnectivity: false, systemManagedDownloads: { true },
+            nativeTransfer: intentOnlyNativeTransfer)
+    }
+
+    private func restoredAgainManager(
+        _ selected: FoundationItem, managed: Bool = true
+    ) throws -> (FoundationDownloads, URL) {
+        let storage = try root()
+        let library = intentLibrary()
+        let directory = FoundationDownloadStorage.directory(
+            scope: library.catalogAccountIdentity, root: storage)
+        var saved = FoundationDownloadManifest()
+        saved.owners = [
+            .init(
+                id: selected.kind.rawValue + ":" + selected.id, item: .init(selected),
+                tracks: [.init(intentTrack)], paused: true, expanded: true,
+                requestedQuality: .original, systemManaged: managed)
+        ]
+        saved.excludedTrackIDs = [intentTrack.id]
+        try FoundationDownloadStorage.prepare(directory)
+        try FoundationDownloadStorage.save(saved, directory: directory)
+        let manager = FoundationDownloads(
+            scope: library.catalogAccountIdentity, library: library, root: storage,
+            transfer: { _, _, _, _ in XCTFail("Unexpected file transfer") },
+            monitorConnectivity: false, nativeTransfer: intentOnlyNativeTransfer)
+        return (manager, directory)
+    }
+
+    func testOriginalReviewPreferenceCannotAuthorizeTransferOrAffectOrdinaryFiles() throws {
+        let suite = "Review-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = FoundationPlaybackPreferences(defaults: defaults)
+        let draft = FoundationDownloadOptions(quality: .original, systemManaged: true)
+        XCTAssertFalse(draft.isSupported(systemManagementAvailable: true))
+        XCTAssertFalse(prefs.applyDownloadOptions(draft, systemManagementAvailable: true))
+        XCTAssertFalse(
+            prefs.applyDownloadOptions(
+                draft, systemManagementAvailable: false, allowManagedOriginal: true))
+        XCTAssertFalse(prefs.systemManagedDownloads)
+        XCTAssertTrue(
+            prefs.applyDownloadOptions(
+                draft, systemManagementAvailable: true, allowManagedOriginal: true))
+        let restored = FoundationPlaybackPreferences(defaults: defaults)
+        XCTAssertTrue(restored.systemManagedDownloads)
+        XCTAssertEqual(restored.downloadQuality, .original)
+        let track = item("ordinary")
+        let manager = FoundationDownloads(
+            scope: suite, library: DownloadsLibrary(tracks: [track]), root: try root(),
+            transfer: transfer, monitorConnectivity: false,
+            requestedQuality: { restored.downloadQuality },
+            systemManagedDownloads: { restored.systemManagedDownloads },
+            nativeTransfer: intentOnlyNativeTransfer)
+        defer { manager.invalidate() }
+        manager.download(track)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(request.canAssessSong)
+        XCTAssertTrue(manager.owners.isEmpty)
+        manager.dismissDownloadOptions(requestID: request.id)
+        XCTAssertTrue(
+            restored.applyDownloadOptions(
+                .init(quality: .original, systemManaged: false), systemManagementAvailable: true))
+        manager.download(track)
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .original)
+        XCTAssertEqual(manager.owners.first?.systemManaged, false)
+    }
+
+    func testOriginalReviewExplicitAlternativesArePerRequestAndNeverImplicitForCollections() throws
+    {
+        for kind in [FoundationItem.Kind.track, .album, .playlist] {
+            for choice in [
+                FoundationDownloadOptions(quality: .original, systemManaged: false),
+                FoundationDownloadOptions(quality: .aac192, systemManaged: true),
+            ] {
+                let selected = item("choice", kind: kind)
+                let manager = FoundationDownloads(
+                    scope: "review", library: DownloadsLibrary(tracks: [item("track")]),
+                    root: try root(), transfer: transfer, monitorConnectivity: false,
+                    systemManagedDownloads: { true }, nativeTransfer: intentOnlyNativeTransfer)
+                defer { manager.invalidate() }
+                manager.download(selected)
+                let stale = try XCTUnwrap(manager.optionsRequest)
+                manager.dismissDownloadOptions(requestID: stale.id)
+                manager.download(selected)
+                let request = try XCTUnwrap(manager.optionsRequest)
+                XCTAssertEqual(request.canAssessSong, kind == .track)
+                XCTAssertTrue(request.hasOneTimeAlternatives)
+                XCTAssertFalse(
+                    manager.resolveOriginalAlternative(requestID: stale.id, options: choice))
+                XCTAssertFalse(
+                    manager.resolveOriginalAlternative(
+                        requestID: request.id, options: request.initial))
+                XCTAssertTrue(manager.owners.isEmpty)
+                XCTAssertTrue(
+                    manager.resolveOriginalAlternative(requestID: request.id, options: choice))
+                XCTAssertNil(manager.optionsRequest)
+                XCTAssertEqual(manager.owners.first?.requestedQuality, choice.quality)
+                XCTAssertEqual(manager.owners.first?.systemManaged, choice.systemManaged)
+                manager.download(item("next"))
+                XCTAssertEqual(manager.optionsRequest?.initial, request.initial)
+                XCTAssertEqual(manager.owners.count, 1)
+            }
+        }
+    }
+
+    func testOriginalReviewNeverReplacesRetainedOwnerWithAnAlternative() throws {
+        let (manager, _) = try restoredAgainManager(intentTrack)
+        defer { manager.invalidate() }
+        let owner = try XCTUnwrap(manager.owners.first)
+        manager.retry(ownerID: owner.id)
+        let retry = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertFalse(retry.canAssessSong)
+        XCTAssertFalse(retry.hasOneTimeAlternatives)
+        manager.downloadAgain(intentTrack)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(request.canAssessSong)
+        XCTAssertFalse(request.hasOneTimeAlternatives)
+        XCTAssertFalse(
+            manager.resolveOriginalAlternative(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)))
+        XCTAssertEqual(manager.owners.first?.reconciliationIdentity, owner.reconciliationIdentity)
+        XCTAssertNotNil(manager.pendingOriginalIntent(requestID: request.id))
+    }
+
+    func testExistingOriginalAgainRequiresFreshChoiceAndSavePreservesExclusion() throws {
+        for kind in [FoundationItem.Kind.track, .album, .playlist] {
+            let selected = item(intentTrack.id, kind: kind)
+            let (manager, directory) = try restoredAgainManager(selected)
+            defer { manager.invalidate() }
+            let owner = try XCTUnwrap(manager.owners.first)
+            manager.retry(ownerID: owner.id)
+            let retry = try XCTUnwrap(manager.optionsRequest)
+            XCTAssertNil(manager.pendingOriginalIntent(requestID: retry.id))
+            manager.downloadAgain(selected)
+            let request = try XCTUnwrap(manager.optionsRequest)
+            XCTAssertTrue(request.requiresNewRequest)
+            let intent = try XCTUnwrap(manager.pendingOriginalIntent(requestID: request.id))
+            XCTAssertEqual(intent.ownerID, owner.id)
+            XCTAssertEqual(intent.requestID, request.id)
+            XCTAssertFalse(intent.matches(owner, library: intentLibrary()))
+            var replacement = owner
+            replacement.reconciliationIdentity = request.id
+            XCTAssertTrue(intent.matches(replacement, library: intentLibrary()))
+            XCTAssertTrue(
+                manager.resolveDownloadOptions(
+                    requestID: request.id, options: .init(quality: .original, systemManaged: false)
+                ) { _ in true })
+            XCTAssertNil(manager.pendingOriginalIntent(requestID: request.id))
+            XCTAssertEqual(manager.owners.count, 1)
+            XCTAssertEqual(
+                manager.owners.first?.reconciliationIdentity, owner.reconciliationIdentity)
+            let saved = try FoundationDownloadStorage.load(directory: directory)
+            XCTAssertEqual(saved.excludedTrackIDs, [intentTrack.id])
+            XCTAssertEqual(saved.owners.first?.paused, true)
+            XCTAssertEqual(saved.owners.first?.systemManaged, true)
+        }
+    }
+
+    func testExistingOriginalAgainExpiresOnCancellationRemovalAndHandoff() throws {
+        let selected = item("00000000000000000000000000000003", kind: .playlist)
+        let (manager, directory) = try restoredAgainManager(selected)
+        defer { manager.invalidate() }
+        let owner = try XCTUnwrap(manager.owners.first)
+        func fresh() throws -> UUID {
+            manager.downloadAgain(selected)
+            let id = try XCTUnwrap(manager.optionsRequest?.id)
+            XCTAssertNotNil(manager.pendingOriginalIntent(requestID: id))
+            return id
+        }
+        let cancelled = try fresh()
+        manager.cancel(ownerID: owner.id)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: cancelled))
+        let removed = try fresh()
+        manager.removeSelected(ownerIDs: [], trackIDs: [intentTrack.id])
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: removed))
+        let old = try fresh()
+        let pending = try fresh()
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: old))
+        let token = try XCTUnwrap(manager.beginAccountHandoff())
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: pending))
+        XCTAssertTrue(manager.cancelAccountHandoff(token))
+        let stale = try fresh()
+        manager.remove(ownerID: owner.id)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: stale))
+        XCTAssertEqual(
+            try FoundationDownloadStorage.load(directory: directory).excludedTrackIDs,
+            [intentTrack.id])
+    }
+
+    func testExistingOriginalAgainSaveFailureRollsBackSharedEnqueueIdentity() throws {
+        // Exercise the shared retained-owner enqueue path without inventing an Original permit.
+        let (manager, directory) = try restoredAgainManager(intentTrack, managed: false)
+        defer { manager.invalidate() }
+        let owner = try XCTUnwrap(manager.owners.first)
+        let target = directory.appendingPathComponent("manifest.json")
+        let saved = try Data(contentsOf: target)
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        manager.downloadAgain(intentTrack)
+        XCTAssertNotNil(manager.errorMessage)
+        XCTAssertEqual(manager.owners.first?.reconciliationIdentity, owner.reconciliationIdentity)
+        XCTAssertEqual(manager.owners.first?.state, owner.state)
+        try FileManager.default.removeItem(at: target)
+        try saved.write(to: target)
+        manager.downloadAgain(intentTrack)
+        XCTAssertNotEqual(
+            manager.owners.first?.reconciliationIdentity, owner.reconciliationIdentity)
+        XCTAssertEqual(manager.owners.count, 1)
+        let updated = try FoundationDownloadStorage.load(directory: directory)
+        XCTAssertEqual(updated.owners.first?.paused, false)
+        XCTAssertFalse(updated.excludedTrackIDs?.contains(intentTrack.id) == true)
+    }
+
+    func testOriginalIntentBindsExactRequestOwnerAndCatalogWithoutAdmission() throws {
+        let library = intentLibrary()
+        let manager = try intentManager(library)
+        defer { manager.invalidate() }
+        for kind in [FoundationItem.Kind.track, .album, .playlist] {
+            let selected = item(intentTrack.id, kind: kind)
+            manager.download(selected)
+            let request = try XCTUnwrap(manager.optionsRequest)
+            let intent = try XCTUnwrap(manager.pendingOriginalIntent(requestID: request.id))
+            XCTAssertEqual(intent.requestID, request.id)
+            XCTAssertEqual(intent.ownerID, kind.rawValue + ":" + selected.id)
+            XCTAssertEqual(intent.account, library.catalogAccountIdentity)
+            XCTAssertEqual(intent.catalog, library.catalogScopeID)
+            XCTAssertTrue(manager.owners.isEmpty)
+            XCTAssertFalse(manager.hasPendingNativeCleanup)
+            XCTAssertFalse(
+                manager.resolveDownloadOptions(requestID: request.id, options: request.initial) {
+                    _ in
+                    XCTFail("A request snapshot is never an Original permit")
+                    return true
+                })
+            var owner = FoundationDownloadOwner(
+                id: intent.ownerID, reconciliationIdentity: intent.requestID, item: selected,
+                tracks: [], state: .queued, requestedQuality: .original, systemManaged: true)
+            XCTAssertTrue(intent.matches(owner, library: library))
+            XCTAssertFalse(intent.matches(owner, library: library.scoped(to: "other")))
+            XCTAssertFalse(
+                intent.matches(
+                    owner, library: intentLibrary(user: "00000000000000000000000000000003")))
+            owner.requestedQuality = .aac192
+            XCTAssertFalse(intent.matches(owner, library: library))
+            owner.requestedQuality = .original
+            owner.systemManaged = false
+            XCTAssertFalse(intent.matches(owner, library: library))
+            owner.systemManaged = true
+            owner.item = item("00000000000000000000000000000004", kind: kind)
+            XCTAssertFalse(intent.matches(owner, library: library))
+            owner.item = selected
+            owner.reconciliationIdentity = UUID()
+            XCTAssertFalse(intent.matches(owner, library: library))
+            manager.dismissDownloadOptions(requestID: request.id)
+            XCTAssertNil(manager.pendingOriginalIntent(requestID: request.id))
+        }
+    }
+
+    func testOriginalIntentExpiresOnReplacementRemovalOrFileSelection() throws {
+        let manager = try intentManager(intentLibrary())
+        defer { manager.invalidate() }
+        let track = intentTrack
+        manager.download(track)
+        let first = try XCTUnwrap(manager.optionsRequest)
+        manager.downloadAgain(track)
+        let second = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: first.id))
+        XCTAssertNotNil(manager.pendingOriginalIntent(requestID: second.id))
+        manager.removeSelected(ownerIDs: [], trackIDs: [track.id])
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: second.id))
+        manager.download(track)
+        let excluded = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: excluded.id))
+        manager.downloadAgain(track)
+        let fresh = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNotNil(manager.pendingOriginalIntent(requestID: fresh.id))
+        XCTAssertTrue(
+            manager.resolveDownloadOptions(
+                requestID: fresh.id, options: .init(quality: .original, systemManaged: false)
+            ) { _ in
+                XCTAssertNil(manager.pendingOriginalIntent(requestID: fresh.id))
+                return true
+            })
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: fresh.id))
+        XCTAssertEqual(manager.owners.first?.systemManaged, false)
+        XCTAssertNotEqual(manager.owners.first?.reconciliationIdentity, fresh.id)
+    }
+
+    func testOriginalIntentRejectsForeignSourcesUnavailableScopeAndHandoff() throws {
+        let library = intentLibrary()
+        let wrong = try intentManager(library, scope: "foreign")
+        let unavailable = try intentManager(library.scoped(to: nil, available: false))
+        let manager = try intentManager(library)
+        defer {
+            wrong.invalidate()
+            unavailable.invalidate()
+            manager.invalidate()
+        }
+        for rejected in [wrong, unavailable] {
+            rejected.download(intentTrack)
+            let pending = try XCTUnwrap(rejected.optionsRequest)
+            XCTAssertNil(rejected.pendingOriginalIntent(requestID: pending.id))
+        }
+        var foreign = intentTrack
+        foreign.catalogSource = .local(sourceID: UUID())
+        manager.download(foreign)
+        let rejected = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: rejected.id))
+        manager.download(intentTrack)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertNotNil(manager.pendingOriginalIntent(requestID: request.id))
+        let token = try XCTUnwrap(manager.beginAccountHandoff())
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: request.id))
+        XCTAssertTrue(manager.rebindSameAccountLibrary(library.scoped(to: "changed"), token: token))
+        XCTAssertTrue(manager.commitSameAccountRebind(token))
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: request.id))
+        manager.download(intentTrack)
+        let fresh = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertEqual(
+            manager.pendingOriginalIntent(requestID: fresh.id)?.catalog,
+            library.scoped(to: "changed").catalogScopeID)
+        manager.invalidate()
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: fresh.id))
+    }
+
+    func testOriginalIntentRestoredCollectionCannotClearExclusionsOrExpand() async throws {
+        let track = intentTrack
+        let playlist = item("00000000000000000000000000000003", kind: .playlist)
+        let storage = try root()
+        let directory = FoundationDownloadStorage.directory(scope: "cold", root: storage)
+        let ownerID = "playlist:" + playlist.id
+        var manifest = FoundationDownloadManifest()
+        manifest.owners = [
+            .init(
+                id: ownerID, item: .init(playlist), tracks: [], paused: false, expanded: false,
+                reacquiresExcludedTracks: true, systemManaged: true)
+        ]
+        manifest.excludedTrackIDs = [track.id]
+        try FoundationDownloadStorage.prepare(directory)
+        try FoundationDownloadStorage.save(manifest, directory: directory)
+        let library = DownloadsLibrary(tracks: [track])
+        let manager = FoundationDownloads(
+            scope: "cold", library: library, root: storage,
+            transfer: { _, _, _, _ in XCTFail("Restored a file grant") },
+            monitorConnectivity: false, nativeTransfer: intentOnlyNativeTransfer)
+        defer { manager.invalidate() }
+        manager.updateConnectivity(isAllowed: true)
+        try await waitUntil { manager.owners.first?.state == .failed }
+        let offsets = await library.playlistOffsets
+        XCTAssertTrue(offsets.isEmpty)
+        let saved = try FoundationDownloadStorage.load(directory: directory)
+        XCTAssertEqual(saved.excludedTrackIDs, [track.id])
+        XCTAssertEqual(saved.owners.first?.expanded, false)
+        XCTAssertTrue(saved.files.isEmpty)
+        XCTAssertFalse(manager.hasPendingNativeCleanup)
+        manager.retry(ownerID: ownerID)
+        let retry = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(retry.requiresNewRequest)
+        XCTAssertNil(manager.pendingOriginalIntent(requestID: retry.id))
+    }
+
+    private final class ChoiceState {
+        var options = FoundationDownloadOptions(quality: .original, systemManaged: true)
+        var visible = true
+    }
+
+    private func choiceManager(
+        _ state: ChoiceState, tracks: [FoundationItem], scope: String = "choice",
+        storage: URL? = nil
+    ) throws -> FoundationDownloads {
+        let directory = try storage ?? root()
+        return FoundationDownloads(
+            scope: scope, library: DownloadsLibrary(tracks: tracks), root: directory,
+            transfer: transfer, monitorConnectivity: false,
+            requestedQuality: { state.options.quality },
+            systemManagedDownloads: { state.options.systemManaged },
+            nativeTransfer: intentOnlyNativeTransfer,
+            projectTracks: { items, _ in state.visible ? items : [] })
+    }
+
+    func testPendingChoiceDoesNotRetryOwnerAddedWhileChoosing() throws {
+        let track = item("superseded-choice")
+        let state = ChoiceState()
+        let manager = try choiceManager(state, tracks: [track])
+        defer { manager.invalidate() }
+        manager.downloadAgain(track)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        state.options = .init(quality: .aac128, systemManaged: false)
+        manager.download(track)
+        let owner = try XCTUnwrap(manager.owners.first)
+        manager.cancel(ownerID: owner.id)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { _ in
+                XCTFail("Stale choice must not reach preference writer")
+                return true
+            })
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertEqual(manager.owners.first?.state, .cancelled)
+        XCTAssertEqual(manager.owners.first?.reconciliationIdentity, owner.reconciliationIdentity)
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .aac128)
+    }
+
+    func testPendingChoicePinsSelectionAcrossPublishedDefaultChanges() throws {
+        for again in [false, true] {
+            let track = item("pinned-choice")
+            let state = ChoiceState()
+            let manager = try choiceManager(state, tracks: [track])
+            defer { manager.invalidate() }
+            if again { manager.downloadAgain(track) } else { manager.download(track) }
+            let request = try XCTUnwrap(manager.optionsRequest)
+            let selected = FoundationDownloadOptions(quality: .aac192, systemManaged: true)
+            XCTAssertTrue(
+                manager.resolveDownloadOptions(requestID: request.id, options: selected) { pair in
+                    XCTAssertEqual(pair, selected)
+                    state.options = .init(quality: .original, systemManaged: false)
+                    manager.download(track)
+                    manager.downloadAgain(track)
+                    XCTAssertTrue(manager.owners.isEmpty)
+                    return true
+                })
+            XCTAssertEqual(manager.owners.count, 1)
+            XCTAssertEqual(manager.owners.first?.requestedQuality, selected.quality)
+            XCTAssertEqual(manager.owners.first?.systemManaged, selected.systemManaged)
+            XCTAssertNil(manager.optionsRequest)
+        }
+    }
+
+    func testPendingChoiceReentrantSavePreservesReplacementRequest() throws {
+        let first = item("pending-first")
+        let second = item("pending-second")
+        let manager = try choiceManager(ChoiceState(), tracks: [first, second])
+        defer { manager.invalidate() }
+        manager.download(first)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        let selected = FoundationDownloadOptions(quality: .original, systemManaged: false)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: request.id, options: selected) { pair in
+                XCTAssertFalse(
+                    manager.resolveDownloadOptions(requestID: request.id, options: pair) { _ in
+                        XCTFail("Request is already being resolved")
+                        return true
+                    })
+                manager.download(second)
+                return true
+            })
+        XCTAssertEqual(manager.optionsRequest?.item.id, second.id)
+        XCTAssertTrue(manager.owners.isEmpty)
+    }
+
+    func testPendingChoiceRechecksProjectionDismissalAndAccountAfterWrite() throws {
+        let track = item("choice-account")
+        let state = ChoiceState()
+        let manager = try choiceManager(state, tracks: [track])
+        defer { manager.invalidate() }
+        let pair = FoundationDownloadOptions(quality: .original, systemManaged: false)
+        manager.download(track)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        state.visible = false
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: request.id, options: pair) { _ in
+                XCTFail("Hidden track is no longer eligible")
+                return true
+            })
+        XCTAssertNil(manager.optionsRequest)
+        state.visible = true
+        manager.download(track)
+        let projected = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: projected.id, options: pair) { _ in
+                state.visible = false
+                return true
+            })
+        XCTAssertNil(manager.optionsRequest)
+        state.visible = true
+        manager.download(track)
+        let dismissed = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: dismissed.id, options: pair) { _ in
+                manager.dismissDownloadOptions(requestID: dismissed.id)
+                return true
+            })
+        manager.download(track)
+        let retired = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: retired.id, options: pair) { _ in
+                XCTAssertNotNil(manager.beginAccountHandoff())
+                return true
+            })
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertTrue(manager.owners.isEmpty)
+    }
+
+    func testPendingChoiceCannotClearNewerRepeatedOrUnknownMemberRemoval() throws {
+        let track = item("choice-removed")
+        let storage = try root()
+        let manager = try choiceManager(ChoiceState(), tracks: [track], storage: storage)
+        defer { manager.invalidate() }
+        let directory = FoundationDownloadStorage.directory(scope: "choice", root: storage)
+        let pair = FoundationDownloadOptions(quality: .original, systemManaged: false)
+        manager.removeSelected(ownerIDs: [], trackIDs: [track.id])
+        manager.downloadAgain(track)
+        let repeated = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: repeated.id, options: pair) { _ in
+                manager.removeSelected(ownerIDs: [], trackIDs: [track.id])
+                return true
+            })
+        manager.downloadAgain(item("choice-list", kind: .playlist))
+        let collection = try XCTUnwrap(manager.optionsRequest)
+        manager.removeSelected(ownerIDs: [], trackIDs: [track.id])
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(requestID: collection.id, options: pair) { _ in
+                XCTFail("New removal supersedes unknown membership")
+                return true
+            })
+        manager.downloadAgain(track)
+        let fresh = try XCTUnwrap(manager.optionsRequest)
+        manager.removeSelected(ownerIDs: [], trackIDs: ["other"])
+        XCTAssertEqual(manager.optionsRequest?.id, fresh.id)
+        XCTAssertTrue(manager.owners.isEmpty)
+        XCTAssertEqual(
+            try FoundationDownloadStorage.load(directory: directory).excludedTrackIDs,
+            [track.id, "other"])
+    }
+
+    func testPendingChoiceRequiresSameLegacyOwnerAfterBulkRemoval() throws {
+        let storage = try root()
+        let track = item("legacy-choice")
+        let directory = FoundationDownloadStorage.directory(scope: "legacy", root: storage)
+        var manifest = FoundationDownloadManifest()
+        manifest.owners = [
+            .init(
+                id: "track:" + track.id, item: .init(track), tracks: [.init(track)], paused: true,
+                expanded: true, requestedQuality: .original, systemManaged: true)
+        ]
+        try FoundationDownloadStorage.prepare(directory)
+        try FoundationDownloadStorage.save(manifest, directory: directory)
+        let manager = try choiceManager(
+            ChoiceState(), tracks: [track], scope: "legacy", storage: storage)
+        defer { manager.invalidate() }
+        let id = try XCTUnwrap(manager.owners.first?.id)
+        manager.retry(ownerID: id)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(request.requiresNewRequest)
+        manager.removeSelected(ownerIDs: [id], trackIDs: [])
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { _ in
+                XCTFail("Removed owner must not write new preferences")
+                return true
+            })
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertTrue(manager.owners.isEmpty)
+    }
+
+    func testDownloadAgainConflictPreservesExclusionUntilExplicitResolution() throws {
+        let name = "DownloadAgainOptions-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("original", forKey: FoundationPlaybackPreferences.downloadQualityKey)
+        defaults.set(true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
+        let preferences = FoundationPlaybackPreferences(defaults: defaults)
+        let track = item("excluded-choice")
+        let storageRoot = try root()
+        let directory = FoundationDownloadStorage.directory(
+            scope: "again-choice", root: storageRoot)
+        var manifest = FoundationDownloadManifest()
+        manifest.excludedTrackIDs = [track.id]
+        try FoundationDownloadStorage.prepare(directory)
+        try FoundationDownloadStorage.save(manifest, directory: directory)
+        let manager = FoundationDownloads(
+            scope: "again-choice", library: DownloadsLibrary(tracks: [track]), root: storageRoot,
+            transfer: transfer, monitorConnectivity: false,
+            requestedQuality: { preferences.downloadQuality },
+            systemManagedDownloads: { preferences.systemManagedDownloads })
+        defer { manager.invalidate() }
+        manager.downloadAgain(track)
+        XCTAssertTrue(manager.owners.isEmpty)
+        XCTAssertEqual(
+            try FoundationDownloadStorage.load(directory: directory).excludedTrackIDs, [track.id])
+        let request = try XCTUnwrap(manager.optionsRequest)
+        XCTAssertTrue(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { preferences.applyDownloadOptions($0, systemManagementAvailable: true) })
+        XCTAssertEqual(manager.owners.first?.requestedQuality, .original)
+        XCTAssertEqual(manager.owners.first?.systemManaged, false)
+        XCTAssertFalse(
+            try FoundationDownloadStorage.load(directory: directory).excludedTrackIDs?.contains(
+                track.id) ?? false)
+    }
+
+    func testDownloadOptionsCancelReacquisitionAndRetiredAccountCannotResumeOrWrite() throws {
+        let name = "DownloadOptionsAccount-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("original", forKey: FoundationPlaybackPreferences.downloadQualityKey)
+        defaults.set(true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
+        let preferences = FoundationPlaybackPreferences(defaults: defaults)
+        let track = item("blocked-again")
+        let manager = FoundationDownloads(
+            scope: "options-retired", library: DownloadsLibrary(tracks: [track]), root: try root(),
+            transfer: transfer, monitorConnectivity: false,
+            requestedQuality: { preferences.downloadQuality },
+            systemManagedDownloads: { preferences.systemManagedDownloads })
+        defer { manager.invalidate() }
+        manager.downloadAgain(track)
+        XCTAssertTrue(manager.owners.isEmpty)
+        let cancelled = try XCTUnwrap(manager.optionsRequest)
+        manager.dismissDownloadOptions(requestID: cancelled.id)
+        XCTAssertTrue(preferences.systemManagedDownloads)
+        manager.downloadAgain(track)
+        let request = try XCTUnwrap(manager.optionsRequest)
+        manager.dismissDownloadOptions(requestID: cancelled.id)
+        XCTAssertEqual(
+            manager.optionsRequest?.id, request.id, "Stale dismissal preserves new choice")
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: true)
+            ) { _ in
+                XCTFail("Unsupported pair cannot reach the writer")
+                return true
+            })
+        let token = try XCTUnwrap(manager.beginAccountHandoff())
+        XCTAssertNil(manager.optionsRequest)
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .original, systemManaged: false)
+            ) { _ in
+                XCTFail("Retiring account cannot change app preferences")
+                return true
+            })
+        XCTAssertTrue(manager.accountHandoffIsCurrent(token))
+        manager.invalidate()
+        XCTAssertFalse(
+            manager.resolveDownloadOptions(
+                requestID: request.id, options: .init(quality: .aac320, systemManaged: true)
+            ) { _ in
+                XCTFail("Stale account cannot change app preferences")
+                return true
+            })
+        XCTAssertTrue(preferences.systemManagedDownloads)
+        XCTAssertTrue(manager.owners.isEmpty)
+    }
+
+    #if os(macOS)
+        func testMacExternalAACSystemStorageRequiresExplicitFileChoiceBeforeAdmission() async throws
+        {
+            let name = "MacDownloadOptions-" + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            defaults.set("aac192", forKey: FoundationPlaybackPreferences.downloadQualityKey)
+            defaults.set(true, forKey: FoundationPlaybackPreferences.systemManagedDownloadsKey)
+            let preferences = FoundationPlaybackPreferences(defaults: defaults)
+            let track = item("mac-aac-choice")
+            let library = DownloadsLibrary(tracks: [track])
+            let storageRoot = try root()
+            let scope = "mac-aac-choice"
+            let manager = FoundationDownloads(
+                scope: scope, library: library, root: storageRoot,
+                transfer: { _, _, _, _ in XCTFail("No file fallback before consent") },
+                monitorConnectivity: false,
+                convertedTransfer: { _, _, _, _ in
+                    XCTFail("No AAC file conversion before consent")
+                    throw FoundationDownloadError.response
+                }, requestedQuality: { preferences.downloadQuality },
+                systemManagedDownloads: { preferences.systemManagedDownloads })
+            defer { manager.invalidate() }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(track)
+            XCTAssertTrue(manager.owners.isEmpty)
+            let request = try XCTUnwrap(manager.optionsRequest)
+            XCTAssertEqual(request.initial, .init(quality: .aac192, systemManaged: true))
+            let nativeReads = await library.nativeProposalIDs
+            let sourceReads = await library.downloadSourceIDs
+            XCTAssertTrue(nativeReads.isEmpty)
+            XCTAssertTrue(sourceReads.isEmpty)
+            let directory = FoundationDownloadStorage.directory(scope: scope, root: storageRoot)
+            XCTAssertTrue(try FoundationDownloadStorage.load(directory: directory).owners.isEmpty)
+            manager.dismissDownloadOptions(requestID: request.id)
+            XCTAssertEqual(preferences.downloadQuality, .aac192)
+            XCTAssertTrue(preferences.systemManagedDownloads)
+            manager.downloadAgain(track)
+            XCTAssertTrue(manager.owners.isEmpty)
+            let retryChoice = try XCTUnwrap(manager.optionsRequest)
+            XCTAssertFalse(
+                manager.resolveDownloadOptions(
+                    requestID: retryChoice.id, options: .init(quality: .aac192, systemManaged: true)
+                ) { _ in
+                    XCTFail("Unavailable Mac native route cannot reach preference writer")
+                    return true
+                })
+            manager.updateConnectivity(isAllowed: false)
+            XCTAssertTrue(
+                manager.resolveDownloadOptions(
+                    requestID: retryChoice.id,
+                    options: .init(quality: .aac192, systemManaged: false)
+                ) { preferences.applyDownloadOptions($0, systemManagementAvailable: false) })
+            XCTAssertEqual(manager.owners.first?.requestedQuality, .aac192)
+            XCTAssertEqual(manager.owners.first?.systemManaged, false)
+            XCTAssertEqual(preferences.downloadQuality, .aac192)
+            XCTAssertFalse(preferences.systemManagedDownloads)
+            XCTAssertNil(manager.optionsRequest)
+
+            let legacyScope = "mac-aac-legacy-choice"
+            let legacyDirectory = FoundationDownloadStorage.directory(
+                scope: legacyScope, root: storageRoot)
+            var manifest = FoundationDownloadManifest()
+            manifest.owners = [
+                .init(
+                    id: "track:" + track.id, item: .init(track), tracks: [.init(track)],
+                    paused: true, expanded: true, requestedQuality: .aac128, systemManaged: true)
+            ]
+            try FoundationDownloadStorage.prepare(legacyDirectory)
+            try FoundationDownloadStorage.save(manifest, directory: legacyDirectory)
+            let legacy = FoundationDownloads(
+                scope: legacyScope, library: library, root: storageRoot,
+                transfer: transfer, monitorConnectivity: false)
+            defer { legacy.invalidate() }
+            legacy.retry(ownerID: "track:" + track.id)
+            XCTAssertTrue(try XCTUnwrap(legacy.optionsRequest).requiresNewRequest)
+            XCTAssertEqual(legacy.owners.first?.requestedQuality, .aac128)
+            XCTAssertEqual(legacy.owners.first?.systemManaged, true)
+        }
+    #endif
+
+    #if os(macOS)
+        /// Opt-in mounted-volume test. The coordinator creates only a disposable 128 MiB
+        /// APFS image; no phone or host filesystem is filled and no error is injected.
+        func testActualAPFSOutOfSpacePreservesDownloadsAndRecoversAfterFreeingSpace() async throws {
+            let environment = ProcessInfo.processInfo.environment
+            guard let path = environment["VELACANTO_PRESSURE_VOLUME"],
+                let token = environment["VELACANTO_PRESSURE_TOKEN"],
+                let volumeID = environment["VELACANTO_PRESSURE_UUID"]
+            else {
+                throw XCTSkip(
+                    "Run explicitly with scripts/run-storage-pressure-test.py; requires an isolated APFS image"
+                )
+            }
+            guard
+                Bundle.main.bundleIdentifier == "com.chameleonenterprise.velacanto.isolationtesting"
+            else {
+                XCTFail("Pressure test requires the disposable isolation host")
+                return
+            }
+            let volume = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+            let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+            guard
+                volume.pathComponents.starts(
+                    with: home.appendingPathComponent("tmp").resolvingSymlinksInPath()
+                        .pathComponents),
+                volume.lastPathComponent == "volume",
+                try String(
+                    contentsOf: volume.appendingPathComponent("fixture-token"), encoding: .utf8)
+                    == token
+            else {
+                XCTFail("Unrecognized pressure fixture mount")
+                return
+            }
+            let first = try ActualStoragePressureFixture.snapshot(volume)
+            let parent = try ActualStoragePressureFixture.snapshot(
+                volume.deletingLastPathComponent())
+            guard first.capacity <= 128 * 1_024 * 1_024, first.capacity > 0,
+                first.device != parent.device, first.apfs,
+                parent.available >= 2 * 1_024 * 1_024 * 1_024,
+                try volume.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString?
+                    .lowercased() == volumeID.lowercased()
+            else {
+                XCTFail("Pressure fixture is not the bounded isolated APFS volume")
+                return
+            }
+            let storageRoot = volume.appendingPathComponent("downloads")
+            let scope = "actual-filesystem-pressure"
+            let directory = FoundationDownloadStorage.directory(scope: scope, root: storageRoot)
+            try FoundationDownloadStorage.prepare(directory)
+            let retained = item("retained")
+            let incoming = item("incoming")
+            let retainedURL = directory.appendingPathComponent("retained.mp3")
+            let retainedBytes = Data("verified retained audio".utf8)
+            try retainedBytes.write(to: retainedURL)
+            try FoundationDownloadStorage.protect(retainedURL)
+            let stored = FoundationStoredDownloadItem(retained)
+            var manifest = FoundationDownloadManifest()
+            manifest.owners = [
+                .init(
+                    id: "track:" + retained.id, item: stored, tracks: [stored], paused: true,
+                    expanded: true)
+            ]
+            manifest.files[retained.id] = .init(
+                name: retainedURL.lastPathComponent, bytes: Int64(retainedBytes.count),
+                digest: try FoundationDownloadStorage.digest(retainedURL))
+            try FoundationDownloadStorage.save(manifest, directory: directory)
+            let gate = DownloadGate()
+            let attempts = NativeDownloadVerificationFixture()
+            let failure = ActualStoragePressureFixture.WriteEvidence()
+            let manager = FoundationDownloads(
+                scope: scope, library: DownloadsLibrary(tracks: [retained, incoming]),
+                root: storageRoot,
+                transfer: { _, target, _, _ in
+                    attempts.recordVerification()
+                    if attempts.verifications == 1 { await gate.wait() }
+                    do {
+                        try Data(repeating: 0x7b, count: 2 * 1_024 * 1_024).write(to: target)
+                    } catch {
+                        failure.record(error)
+                        throw error
+                    }
+                }, monitorConnectivity: false)
+            let filler = volume.appendingPathComponent("pressure-filler")
+            addTeardownBlock { @MainActor in
+                try? FileManager.default.removeItem(at: filler)
+                await gate.resume()
+                manager.invalidate()
+                try await self.waitForFixtureWork("actual pressure owner", manager: manager) {
+                    await manager.retireOwnedFixtureTasksForTesting()
+                }
+            }
+            try await waitUntil { !manager.isLoading }
+            XCTAssertTrue(manager.isReady(retained))
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(incoming)
+            guard await gate.waitForStart() else {
+                XCTFail("Local transfer did not reach pressure gate")
+                return
+            }
+            let savedBefore = try Data(
+                contentsOf: directory.appendingPathComponent("manifest.json"))
+            let fill = try await Task.detached(priority: .utility) {
+                try ActualStoragePressureFixture.fill(filler)
+            }.value
+            XCTAssertEqual(
+                fill.errno, ENOSPC, "Require real kernel ENOSPC, not a synthetic failure")
+            XCTAssertLessThanOrEqual(fill.bytes, 128 * 1_024 * 1_024)
+            var attempted = try FoundationDownloadStorage.load(directory: directory)
+            attempted.excludedTrackIDs = ["must-not-publish"]
+            do {
+                try FoundationDownloadStorage.save(attempted, directory: directory)
+                XCTFail("Production atomic manifest writer must fail on the exhausted volume")
+            } catch {
+                XCTAssertTrue(ActualStoragePressureFixture.isOutOfSpace(error))
+            }
+            XCTAssertEqual(
+                try Data(contentsOf: directory.appendingPathComponent("manifest.json")), savedBefore
+            )
+            await gate.resume()
+            try await waitUntil {
+                manager.owners.first(where: { $0.id == "track:" + incoming.id })?.state == .failed
+            }
+            XCTAssertTrue(failure.outOfSpace)
+            XCTAssertFalse(manager.isReady(incoming))
+            XCTAssertNotNil(manager.errorMessage)
+            XCTAssertTrue(manager.isReady(retained))
+            XCTAssertEqual(try Data(contentsOf: retainedURL), retainedBytes)
+            XCTAssertNil(
+                try FoundationDownloadStorage.load(directory: directory).files[incoming.id])
+            let exhausted = try ActualStoragePressureFixture.snapshot(volume)
+            try FileManager.default.removeItem(at: filler)
+            let recovered = try ActualStoragePressureFixture.snapshot(volume)
+            XCTAssertGreaterThan(recovered.available, exhausted.available)
+            manager.retry(ownerID: "track:" + incoming.id)
+            try await waitUntil { manager.isReady(incoming) }
+            XCTAssertTrue(manager.isReady(retained))
+            XCTAssertEqual(attempts.verifications, 2)
+            XCTAssertEqual(try Data(contentsOf: retainedURL), retainedBytes)
+            let final = try FoundationDownloadStorage.load(directory: directory)
+            XCTAssertNotNil(final.files[incoming.id])
+            XCTAssertEqual(final.files[retained.id]?.digest, manifest.files[retained.id]?.digest)
+            XCTAssertEqual(final.files[retained.id]?.name, manifest.files[retained.id]?.name)
+            XCTAssertEqual(final.files[retained.id]?.bytes, manifest.files[retained.id]?.bytes)
+            let report: [String: Any] = [
+                "platform": "macOS-isolated-APFS", "physicalIOSPressure": false,
+                "capacityBytes": first.capacity, "initialAvailableBytes": first.available,
+                "fillerBytes": fill.bytes, "fillerErrno": fill.errno,
+                "fillerMilliseconds": fill.milliseconds,
+                "exhaustedAvailableBytes": exhausted.available,
+                "recoveredAvailableBytes": recovered.available,
+                "transferOutOfSpace": failure.outOfSpace,
+                "attempts": attempts.verifications,
+            ]
+            let attachment = XCTAttachment(
+                data: try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
+                uniformTypeIdentifier: "public.json")
+            attachment.name = "Actual isolated filesystem pressure metrics"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    #endif
+
+    #if os(iOS)
+        /// Coordinator-only opt-in on the designated disposable physical iPhone.
+        /// The open, unlinked filler is automatically reclaimed if this process dies.
+        func testPhysicalIOSGlobalStoragePressureAwaitingCoordinatorRelease() async throws {
+            #if targetEnvironment(simulator)
+                throw XCTSkip("Real device global-pressure check; never run on Simulator")
+            #else
+                let environment = ProcessInfo.processInfo.environment
+                guard let mode = environment["VELACANTO_PHYSICAL_PRESSURE_MODE"] else {
+                    throw XCTSkip("Explicit spare-device controller is required")
+                }
+                guard
+                    Bundle.main.bundleIdentifier
+                        == "com.chameleonenterprise.velacanto.isolationtesting",
+                    PhysicalIOSStoragePressure.machine() == "iPhone14,4",
+                    ["measure", "fill"].contains(mode)
+                else {
+                    XCTFail("Physical pressure host/device fence failed")
+                    return
+                }
+                let initial = try PhysicalIOSStoragePressure.snapshot()
+                guard initial.capacity > 0, initial.capacity <= 128 * 1_024 * 1_024 * 1_024 else {
+                    XCTFail("Unexpected device capacity")
+                    return
+                }
+                PhysicalIOSStoragePressure.report(stage: "measured", snapshot: initial)
+                if mode == "measure" { return }
+                guard
+                    environment["VELACANTO_DISPOSABLE_DEVICE_PRESSURE"] == "explicitly-authorized",
+                    let token = environment["VELACANTO_PHYSICAL_PRESSURE_TOKEN"],
+                    UUID(uuidString: token) != nil,
+                    let requestedCeiling = UInt64(
+                        environment["VELACANTO_PHYSICAL_PRESSURE_CEILING"] ?? ""),
+                    requestedCeiling > 0, requestedCeiling <= initial.capacity
+                else {
+                    XCTFail("Missing explicit bounded physical pressure authorization")
+                    return
+                }
+                // The first bounded run reclaimed 1.2288 GB and statfs moved in
+                // 409.6 MB steps. Calibrate this resource workload once at admission;
+                // never expand the budget while filling or exceed the controller cap.
+                let ceiling = min(
+                    requestedCeiling,
+                    min(initial.capacity, initial.available + 2 * 1_024 * 1_024 * 1_024))
+                PhysicalIOSStoragePressure.report(
+                    stage: "admitted", snapshot: initial,
+                    writeCeilingBytes: ceiling, requestedCeilingBytes: requestedCeiling)
+                let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "VelaCantoPhysicalPressure-" + token)
+                guard !FileManager.default.fileExists(atPath: fixture.path) else {
+                    XCTFail("Refuse existing pressure fixture")
+                    return
+                }
+                try FileManager.default.createDirectory(
+                    at: fixture, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: fixture) }
+                let control = fixture.appendingPathComponent("control")
+                try FileManager.default.createDirectory(
+                    at: control, withIntermediateDirectories: false)
+                let reserve = fixture.appendingPathComponent("reserve")
+                try Data(repeating: 0x7c, count: 256 * 1_024).write(to: reserve)
+                let filler = fixture.appendingPathComponent("filler")
+                let descriptor = filler.path.withCString {
+                    open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                }
+                guard descriptor >= 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                var descriptorOpen = true
+                defer { if descriptorOpen { close(descriptor) } }
+                guard filler.path.withCString({ unlink($0) }) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                let task = Task.detached(priority: .utility) {
+                    try PhysicalIOSStoragePressure.fill(descriptor, ceiling: ceiling)
+                }
+                let filled = try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+                guard filled.code == ENOSPC else {
+                    XCTFail("Pressure requires an actual kernel ENOSPC")
+                    return
+                }
+                // Only this preallocated fixture reserve is freed; report the resulting
+                // actual free bytes rather than claiming the volume is still exactly full.
+                try FileManager.default.removeItem(at: reserve)
+                let pressured = try PhysicalIOSStoragePressure.snapshot()
+                PhysicalIOSStoragePressure.report(
+                    stage: "ready", snapshot: pressured,
+                    bytes: filled.bytes, error: filled.code, milliseconds: filled.milliseconds)
+                let release = control.appendingPathComponent("release")
+                let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+                while true {
+                    try Task.checkCancellation()
+                    if (try? String(contentsOf: release, encoding: .utf8)) == token { break }
+                    guard ContinuousClock.now < deadline else {
+                        XCTFail("Coordinator release deadline exceeded; closing anonymous filler")
+                        return
+                    }
+                    // Bounded external-controller acknowledgement. Foregrounding the
+                    // isolation host resumes this task if the OS suspended it.
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                close(descriptor)
+                descriptorOpen = false
+                var recovered = try PhysicalIOSStoragePressure.snapshot()
+                let recoveryDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while recovered.available <= pressured.available,
+                    ContinuousClock.now < recoveryDeadline
+                {
+                    try Task.checkCancellation()
+                    try await Task.sleep(for: .milliseconds(250))
+                    recovered = try PhysicalIOSStoragePressure.snapshot()
+                }
+                XCTAssertGreaterThan(recovered.available, pressured.available)
+                PhysicalIOSStoragePressure.report(
+                    stage: "released", snapshot: recovered,
+                    bytes: filled.bytes, error: filled.code, milliseconds: filled.milliseconds)
+            #endif
+        }
+    #endif
 
     func testNativeOutOfSpaceFailurePersistsPausedIntentWithoutFalseReady() async throws {
         // Inject an error; this does not fill storage or exercise an AVAssetDownloadTask.
@@ -2145,14 +3299,32 @@ final class FoundationDownloadsTests: XCTestCase {
 
     func testExplicitRetryRevalidatesQuarantinedNativeWithoutReacquiringOrFalseReady() async throws
     {
-        try await checkNativeRevalidation(useRetry: true)
+        try await checkNativeRevalidation(.retry)
     }
 
     func testForegroundRevalidatesQuarantinedNativeWithoutReacquiringOrFalseReady() async throws {
-        try await checkNativeRevalidation(useRetry: false)
+        try await checkNativeRevalidation(.foreground)
     }
 
-    private func checkNativeRevalidation(useRetry: Bool) async throws {
+    func testDownloadAgainWaitsForFullNativeVerification() async throws {
+        try await checkNativeRevalidation(.again)
+    }
+
+    func testDownloadAgainRejectsResolvableButUnplayablePackage() async throws {
+        try await checkNativeRevalidation(.againRejected)
+    }
+
+    func testSceneActivationRecoversNativeTrackAndPlaylistRefreshWithdrawsStaleReadiness()
+        async throws
+    {
+        try await checkNativeRevalidation(.scene)
+    }
+
+    private enum NativeRecovery: Sendable {
+        case retry, foreground, scene, again, againRejected
+    }
+
+    private func checkNativeRevalidation(_ recovery: NativeRecovery) async throws {
         let storageRoot = try root()
         let scope = "native-revalidation"
         let directory = FoundationDownloadStorage.directory(scope: scope, root: storageRoot)
@@ -2185,7 +3357,7 @@ final class FoundationDownloadsTests: XCTestCase {
             },
             verifyInventoryFiles: { files, _ in
                 if !files.isEmpty { fixture.recordVerification() }
-                return fixture.available ? files : [:]
+                return fixture.available && recovery != .againRejected ? files : [:]
             })
         try await waitUntil { !manager.isLoading }
         manager.updateConnectivity(isAllowed: true)
@@ -2193,16 +3365,50 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(manager.owners.first?.state, .failed)
         let before = fixture.verifications
         fixture.makeAvailable()
-        if useRetry {
+        switch recovery {
+        case .retry:
             manager.retry(ownerID: "track:" + track.id)
-        } else {
+        case .foreground:
             manager.refreshPresentation()
+        case .scene:
+            manager.reconcilePlaylists(afterForeground: true)
+            manager.reconcilePlaylists(afterForeground: true)
+        case .again, .againRejected:
+            manager.downloadAgain(track)
         }
         // Ownership alone doesn't publish ready synchronously; full verifier must finish.
         XCTAssertFalse(manager.isReady(track))
-        try await waitUntil { manager.isReady(track) }
-        XCTAssertEqual(manager.owners.first?.state, .ready)
+        XCTAssertTrue(manager.downloadedSongs.isEmpty)
+        if recovery == .againRejected {
+            try await waitUntil {
+                fixture.verifications > before && manager.errorMessage != nil
+            }
+            XCTAssertFalse(manager.isReady(track))
+            XCTAssertTrue(manager.downloadedSongs.isEmpty)
+            XCTAssertEqual(manager.owners.first?.state, .failed)
+        } else {
+            try await waitUntil { manager.isReady(track) }
+            XCTAssertEqual(manager.owners.first?.state, .ready)
+        }
         XCTAssertEqual(fixture.verifications, before + 1)
+        if recovery == .scene {
+            XCTAssertEqual(manager.owners.first?.availability, .ready)
+            fixture.makeUnavailable()
+            manager.reconcilePlaylists()
+            XCTAssertFalse(manager.isReady(track))
+            XCTAssertTrue(manager.downloadedSongs.isEmpty)
+            XCTAssertEqual(manager.owners.first?.availability, .unavailable)
+            XCTAssertEqual(manager.owners.first?.state, .failed)
+            #if DEBUG
+                XCTAssertNil(manager.inventoryTaskForTesting)
+            #endif
+            fixture.makeAvailable()
+            manager.reconcilePlaylists(afterForeground: true)
+            XCTAssertFalse(manager.isReady(track))
+            try await waitUntil { manager.isReady(track) }
+            XCTAssertEqual(manager.owners.first?.availability, .ready)
+            XCTAssertEqual(fixture.verifications, before + 2)
+        }
         let persisted = try FoundationDownloadStorage.load(directory: directory)
         XCTAssertEqual(persisted.files[track.id]?.nativePackage?.bookmark, package.bookmark)
         XCTAssertFalse(persisted.excludedTrackIDs?.contains(track.id) == true)
@@ -2487,12 +3693,796 @@ final class FoundationDownloadsTests: XCTestCase {
                 home: home, resources: { _ in throw CocoaError(.fileReadNoPermission) }))
     }
 
+    #if DEBUG
+        func testNativeMetadataDiagnosticContainsOnlyFixedReportFields() throws {
+            var report = FoundationManagedPackageMetadata.Report()
+            report.bound = true
+            report.stage = .directory
+            report.error = .init(domain: .cocoa, code: 260)
+            let event = FoundationManagedPackageMetadata.diagnosticEvent(report)
+            let prefix = "download.native stage=metadata report="
+            XCTAssertTrue(event.hasPrefix(prefix))
+            let data = try XCTUnwrap(String(event.dropFirst(prefix.count)).data(using: .utf8))
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(fields["stage"] as? String, "directory")
+            XCTAssertEqual(fields["bound"] as? Bool, true)
+            XCTAssertEqual(fields["nativeCacheQueried"] as? Bool, false)
+            XCTAssertEqual(fields["receiptWritten"] as? Bool, false)
+            let error = try XCTUnwrap(fields["error"] as? [String: Any])
+            XCTAssertEqual(Set(error.keys), ["domain", "code"])
+            XCTAssertEqual(error["domain"] as? String, "cocoa")
+            XCTAssertEqual(error["code"] as? Int, 260)
+            XCTAssertLessThanOrEqual(data.count, 8192)
+            for key in ["nativeURL", "canonicalURL", "bookmark", "sessionIdentifier", "scope"] {
+                XCTAssertNil(fields[key])
+            }
+        }
+    #endif
+
+    func testNativeAbsenceRejectsIssuedAliasWhileCompletedBookmarkTargetExists() throws {
+        typealias Metadata = FoundationManagedPackageMetadata
+        let home = try root()
+        let namespace = home.appendingPathComponent("Library/com.apple.UserManagedAssets.synthetic")
+        let target = namespace.appendingPathComponent("asset.movpkg")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let bookmark = try target.bookmarkData(
+            options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+        let parentBookmark = try namespace.bookmarkData(
+            options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+        let issuedHome = home.appendingPathComponent("issued-alias")
+        let issuedNamespace = issuedHome.appendingPathComponent(
+            "Library/com.apple.UserManagedAssets.synthetic")
+        let issued = issuedNamespace.appendingPathComponent("asset.movpkg")
+        let package = FoundationNativeDownloadPackage(
+            nativeURL: issued, bookmark: bookmark, sessionIdentifier: "synthetic",
+            namespaceBookmark: parentBookmark)
+        func resources(_ url: URL) throws -> [URLResourceKey: Any] {
+            let mapped: URL
+            if url.path == issuedNamespace.path {
+                mapped = namespace
+            } else if url.path == issuedHome.path {
+                mapped = home
+            } else if url.path == issuedHome.appendingPathComponent("Library").path {
+                mapped = home.appendingPathComponent("Library")
+            } else {
+                mapped = url
+            }
+            var values = try Metadata.resources(mapped)
+            values[.generationIdentifierKey] = Data([1]) as NSData
+            return values
+        }
+        var rejectedProbes = 0
+        XCTAssertFalse(
+            package.provesMissing(
+                home: home, resources: resources,
+                absent: { _ in
+                    rejectedProbes += 1
+                    return true
+                },
+                resolveBookmark: { data in
+                    if data == bookmark { throw CocoaError(.fileReadNoPermission) }
+                    XCTFail("Permission failure must not use an absence fallback")
+                    return namespace
+                }))
+        let differentLeaf = FoundationNativeDownloadPackage(
+            nativeURL: issuedNamespace.appendingPathComponent("different.movpkg"),
+            bookmark: bookmark, sessionIdentifier: "synthetic", namespaceBookmark: parentBookmark)
+        XCTAssertFalse(
+            differentLeaf.provesMissing(
+                home: home, resources: resources,
+                absent: { _ in
+                    rejectedProbes += 1
+                    return true
+                },
+                resolveBookmark: { data in
+                    if data == bookmark { throw CocoaError(.fileNoSuchFile) }
+                    return namespace
+                }))
+        let foreignNamespace = home.appendingPathComponent(
+            "Library/com.apple.UserManagedAssets.foreign")
+        try FileManager.default.createDirectory(
+            at: foreignNamespace, withIntermediateDirectories: true)
+        XCTAssertFalse(
+            package.provesMissing(
+                home: home, resources: resources,
+                absent: { _ in
+                    rejectedProbes += 1
+                    return true
+                },
+                resolveBookmark: { data in
+                    if data == bookmark { throw CocoaError(.fileNoSuchFile) }
+                    return foreignNamespace
+                }))
+        XCTAssertEqual(rejectedProbes, 0)
+        var probes: [String] = []
+        XCTAssertFalse(
+            package.provesMissing(
+                home: home, resources: resources,
+                absent: {
+                    probes.append($0.path)
+                    return true
+                },
+                resolveBookmark: { _ in target }))
+        XCTAssertEqual(probes, [target.path, target.path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        // Even an alias that returns ENOENT cannot overrule Foundation presence.
+        XCTAssertThrowsError(
+            try package.removeOwnedPackage(
+                resolved: .available(target), remove: { _ in }, resources: resources,
+                absent: { _ in true }))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        try package.removeOwnedPackage(
+            resolved: .available(target), resources: resources)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testInterruptedNativeAliasAbsenceRetiresReceiptAndAllowsFreshAllocation() throws {
+        typealias Metadata = FoundationManagedPackageMetadata
+        let home = try root()
+        let namespace = home.appendingPathComponent("Library/com.apple.UserManagedAssets.synthetic")
+        try FileManager.default.createDirectory(at: namespace, withIntermediateDirectories: true)
+        let target = namespace.appendingPathComponent("cancelled.movpkg")
+        let parentBookmark = try namespace.bookmarkData(
+            options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+        let issued = home.appendingPathComponent(
+            "issued-alias/Library/com.apple.UserManagedAssets.synthetic/cancelled.movpkg")
+        let directory = FoundationDownloadStorage.directory(scope: "cancel-retry", root: home)
+        try FoundationDownloadStorage.prepare(directory)
+        let identifier =
+            "dev.novoluxor.velacanto.offline." + directory.lastPathComponent + "."
+            + UUID().uuidString
+        let store = FoundationNativeAllocationStore(
+            directory: directory, sessionIdentifier: identifier, trackID: "synthetic")
+        try store.reserve()
+        try store.beginCreating()
+        try store.bindCreatedTask(taskIdentifier: 1)
+        try store.beginResuming(taskIdentifier: 1)
+        func resources(_ url: URL) throws -> [URLResourceKey: Any] {
+            var values = try Metadata.resources(url)
+            values[.generationIdentifierKey] = Data([1]) as NSData
+            return values
+        }
+        let parentValues = try resources(namespace)
+        try store.announce(
+            issued, taskIdentifier: 1, snapshot: { _ in parentBookmark },
+            namespaceProof: { _ in true }, resources: { _ in parentValues },
+            embedded: { _ in parentValues })
+        XCTAssertNil(try store.load().package)
+        try store.retire(resolve: { package in
+            // The cancelled OS allocation is absent in the bound namespace. A raw
+            // issued alias cannot establish this; it must not block a later retry.
+            package.provesMissing(
+                home: home, resources: resources,
+                absent: { $0.path == target.path }, resolveBookmark: { _ in namespace })
+                ? .provenMissing : .unverifiable
+        })
+        XCTAssertEqual(try store.load().retired, true)
+        let retry = FoundationNativeAllocationStore(
+            directory: directory,
+            sessionIdentifier:
+                "dev.novoluxor.velacanto.offline." + directory.lastPathComponent + "."
+                + UUID().uuidString,
+            trackID: "synthetic")
+        try retry.reserve()
+        try retry.beginCreating()
+        try retry.bindCreatedTask(taskIdentifier: 2)
+        try retry.beginResuming(taskIdentifier: 2)
+        XCTAssertEqual(try retry.load().phase, .resuming)
+        XCTAssertEqual(try retry.load().taskIdentifier, 2)
+        XCTAssertEqual(try store.load().retired, true)
+    }
+
+    func testFinalizedPartialIssuedAliasUsesPinnedNamespaceForRemoval() throws {
+        typealias Metadata = FoundationManagedPackageMetadata
+        let home = try root()
+        let namespace = home.appendingPathComponent("Library/com.apple.UserManagedAssets.alias")
+        let target = namespace.appendingPathComponent("partial.movpkg")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: target.appendingPathComponent("partial"))
+        // AVFoundation's issued address can retain a nofollow/container alias while
+        // its pinned namespace bookmark resolves the current, owned directory.
+        let issued = URL(fileURLWithPath: "/.nofollow" + target.path)
+        let directory = FoundationDownloadStorage.directory(scope: "partial-alias", root: home)
+        try FoundationDownloadStorage.prepare(directory)
+        let store = FoundationNativeAllocationStore(
+            directory: directory,
+            sessionIdentifier: "dev.novoluxor.velacanto.offline." + directory.lastPathComponent
+                + "." + UUID().uuidString, trackID: "synthetic")
+        try store.reserve()
+        try store.beginCreating()
+        try store.bindCreatedTask(taskIdentifier: 1)
+        try store.beginResuming(taskIdentifier: 1)
+        func resources(_ url: URL) throws -> [URLResourceKey: Any] {
+            // Foundation may recognize .nofollow on macOS; model the measured
+            // original-address ownership failure explicitly without assuming absence.
+            if url.pathComponents.contains(".nofollow") {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            var values = try Metadata.resources(url)
+            values[.generationIdentifierKey] = Data([1]) as NSData
+            return values
+        }
+        XCTAssertFalse(
+            FoundationNativeDownloadPackage.ownsNamespace(issued, home: home, resources: resources))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        let parentValues = try resources(namespace)
+        let bookmark = try namespace.bookmarkData(
+            options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+        try store.announce(
+            issued, taskIdentifier: 1, snapshot: { _ in bookmark },
+            namespaceProof: { _ in true }, resources: { _ in parentValues },
+            embedded: { _ in parentValues })
+        XCTAssertThrowsError(
+            try store.retire(home: home, resources: resources, resolve: { _ in .unverifiable }))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertNil(try store.load().retired)
+        let mismatched = FoundationNativeDownloadPackage(
+            nativeURL: issued.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("com.apple.UserManagedAssets.other")
+                .appendingPathComponent(target.lastPathComponent),
+            bookmark: Data(), sessionIdentifier: store.sessionIdentifier,
+            namespaceBookmark: bookmark)
+        var mismatchedTargetReads = 0
+        XCTAssertThrowsError(
+            try mismatched.removeInterruptedAllocation(
+                home: home,
+                resources: { url in
+                    if url.path == target.path { mismatchedTargetReads += 1 }
+                    return try resources(url)
+                }, remove: { _ in XCTFail("Mismatched saved namespace must not remove payload") }))
+        XCTAssertEqual(mismatchedTargetReads, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        try store.retire(
+            allowPartialAllocation: true, home: home, resources: resources,
+            resolve: { _ in .unverifiable })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertTrue(try store.load().hasProvenRetirement)
+        XCTAssertNil(try store.load().package)
+    }
+
+    func testPartialNativeRetirementRequiresFinalityAndPreservesFailedCompletionAuthority() throws {
+        typealias Metadata = FoundationManagedPackageMetadata
+        let home = try root()
+        let namespace = home.appendingPathComponent("Library/com.apple.UserManagedAssets.partial")
+        let target = namespace.appendingPathComponent("partial.movpkg")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let directory = FoundationDownloadStorage.directory(scope: "partial", root: home)
+        try FoundationDownloadStorage.prepare(directory)
+        let store = FoundationNativeAllocationStore(
+            directory: directory,
+            sessionIdentifier: "dev.novoluxor.velacanto.offline." + directory.lastPathComponent
+                + "." + UUID().uuidString, trackID: "synthetic")
+        try store.reserve()
+        try store.beginCreating()
+        try store.bindCreatedTask(taskIdentifier: 1)
+        try store.beginResuming(taskIdentifier: 1)
+        func resources(_ url: URL) throws -> [URLResourceKey: Any] {
+            var values = try Metadata.resources(url)
+            values[.generationIdentifierKey] = Data([1]) as NSData
+            return values
+        }
+        let parentValues = try resources(namespace)
+        let parentBookmark = try namespace.bookmarkData(
+            options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+        try store.announce(
+            target, taskIdentifier: 1, snapshot: { _ in parentBookmark },
+            namespaceProof: { _ in true }, resources: { _ in parentValues },
+            embedded: { _ in parentValues })
+        XCTAssertThrowsError(try store.retire(resolve: { _ in .unverifiable }))
+        XCTAssertThrowsError(
+            try store.retire(
+                allowPartialAllocation: true, home: try root(), resources: resources,
+                resolve: { _ in .unverifiable }))
+        let foreignDirectory = FoundationDownloadStorage.directory(
+            scope: "other-account", root: home)
+        try FoundationDownloadStorage.prepare(foreignDirectory)
+        let foreign = FoundationNativeAllocationStore(
+            directory: foreignDirectory, sessionIdentifier: store.sessionIdentifier)
+        try FileManager.default.copyItem(at: store.receiptURL, to: foreign.receiptURL)
+        XCTAssertThrowsError(
+            try foreign.retire(
+                allowPartialAllocation: true, home: home, resources: resources,
+                resolve: { _ in .unverifiable }))
+        // Bookmark resolution can return a different spelling of the temporary directory.
+        // Inject faults against the actual fixture identities before changing their metadata.
+        let targetValues = try resources(target)
+        func matches(_ values: [URLResourceKey: Any], _ fixture: [URLResourceKey: Any]) -> Bool {
+            let identity = Metadata.comparison(values, fixture)
+            return identity.file == .equal && identity.volume == .equal
+        }
+        var namespaceReplaced = false
+        var targetReads = 0
+        XCTAssertThrowsError(
+            try store.retire(
+                allowPartialAllocation: true, home: home,
+                resources: { url in
+                    var values = try resources(url)
+                    if matches(values, targetValues) { targetReads += 1 }
+                    if matches(values, parentValues) {
+                        namespaceReplaced = true
+                        values[.fileResourceIdentifierKey] =
+                            Data("replaced namespace".utf8) as NSData
+                    }
+                    return values
+                }, resolve: { _ in .unverifiable }))
+        XCTAssertTrue(namespaceReplaced)
+        XCTAssertEqual(targetReads, 0)
+        XCTAssertThrowsError(
+            try store.retire(
+                allowPartialAllocation: true, home: home,
+                resources: { url in
+                    var values = try resources(url)
+                    if matches(values, targetValues) {
+                        targetReads += 1
+                        if targetReads > 1 {
+                            values[.fileResourceIdentifierKey] =
+                                Data("replaced target".utf8) as NSData
+                        }
+                    }
+                    return values
+                }, resolve: { _ in .unverifiable }))
+        XCTAssertGreaterThanOrEqual(targetReads, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertNil(try store.load().retired)
+        for replaceNamespace in [true, false] {
+            var capturedTargetReads = 0
+            var handoff = false
+            XCTAssertThrowsError(
+                try store.retire(
+                    allowPartialAllocation: true, home: home,
+                    resources: { url in
+                        var values = try resources(url)
+                        // Replace an identity only after the original target's first
+                        // and repeat reads, during handoff to the final removal helper.
+                        if capturedTargetReads >= 2, matches(values, parentValues) {
+                            handoff = true
+                            if replaceNamespace {
+                                values[.fileResourceIdentifierKey] =
+                                    Data("handoff parent".utf8) as NSData
+                            }
+                        }
+                        if matches(values, targetValues) {
+                            capturedTargetReads += 1
+                            if handoff && !replaceNamespace {
+                                values[.fileResourceIdentifierKey] =
+                                    Data("handoff target".utf8) as NSData
+                            }
+                        }
+                        return values
+                    }, resolve: { _ in .unverifiable }))
+            XCTAssertTrue(handoff)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertNil(try store.load().retired)
+        }
+        XCTAssertThrowsError(
+            try store.sealAnnouncement(
+                target, taskIdentifier: 1,
+                snapshot: { _ in throw CocoaError(.fileReadNoPermission) },
+                namespaceProof: { _ in true }, resources: resources,
+                embedded: { _ in parentValues }, prove: { _ in true }))
+        XCTAssertEqual(try store.load().completionAttempted, true)
+        XCTAssertThrowsError(
+            try store.retire(
+                allowPartialAllocation: true, home: home, resources: resources,
+                resolve: { _ in .unverifiable }))
+        XCTAssertNil(try store.load().package)
+        XCTAssertNil(try store.load().retired)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    #if DEBUG
+        func testColdPartialRemoveAllJoinsRetirementBeforeReportingSuccess() async throws {
+            try await checkColdPartialRemoveAll(retireOwner: false, proveRetirement: true)
+        }
+
+        func testColdPartialRemoveAllRejectsUnprovedRetirement() async throws {
+            try await checkColdPartialRemoveAll(retireOwner: false, proveRetirement: false)
+        }
+
+        func testColdPartialRemoveAllCannotPublishAfterOwnerRetires() async throws {
+            try await checkColdPartialRemoveAll(retireOwner: true, proveRetirement: false)
+        }
+
+        private func checkColdPartialRemoveAll(retireOwner: Bool, proveRetirement: Bool)
+            async throws
+        {
+            typealias Metadata = FoundationManagedPackageMetadata
+            let home = try root()
+            let namespace = home.appendingPathComponent(
+                "Library/com.apple.UserManagedAssets.removeall")
+            let target = namespace.appendingPathComponent("partial.movpkg")
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            try Data([1, 2, 3]).write(to: target.appendingPathComponent("partial"))
+            let downloadRoot = home.appendingPathComponent("downloads")
+            let scope = "cold-partial-remove-all"
+            let directory = FoundationDownloadStorage.directory(scope: scope, root: downloadRoot)
+            try FoundationDownloadStorage.prepare(directory)
+            let identifier =
+                "dev.novoluxor.velacanto.offline." + directory.lastPathComponent
+                + "." + UUID().uuidString
+            let store = FoundationNativeAllocationStore(
+                directory: directory, sessionIdentifier: identifier, trackID: "synthetic")
+            try store.reserve()
+            try store.beginCreating()
+            try store.bindCreatedTask(taskIdentifier: 1)
+            try store.beginResuming(taskIdentifier: 1)
+            let stable: @Sendable (URL) throws -> [URLResourceKey: Any] = { url in
+                var values = try Metadata.resources(url)
+                values[.generationIdentifierKey] = Data([1]) as NSData
+                return values
+            }
+            let parentValues = try stable(namespace)
+            let parentBookmark = try namespace.bookmarkData(
+                options: [], includingResourceValuesForKeys: Set(Metadata.keys), relativeTo: nil)
+            try store.announce(
+                target, taskIdentifier: 1, snapshot: { _ in parentBookmark },
+                namespaceProof: { _ in true }, resources: { _ in parentValues },
+                embedded: { _ in parentValues })
+            let regular = item("retained-regular")
+            let regularURL = directory.appendingPathComponent("regular.mp3")
+            let regularBytes = Data("verified retained audio".utf8)
+            try regularBytes.write(to: regularURL)
+            try FoundationDownloadStorage.protect(regularURL)
+            let stored = FoundationStoredDownloadItem(regular)
+            var manifest = FoundationDownloadManifest()
+            manifest.owners = [
+                .init(
+                    id: "track:" + regular.id, item: stored, tracks: [stored],
+                    paused: true, expanded: true)
+            ]
+            manifest.files[regular.id] = .init(
+                name: regularURL.lastPathComponent, bytes: Int64(regularBytes.count),
+                digest: try FoundationDownloadStorage.digest(regularURL))
+            manifest.nativePendingSessions = [identifier]
+            try FoundationDownloadStorage.save(manifest, directory: directory)
+            let initialReceipt = try Data(contentsOf: store.receiptURL)
+            let gate = DownloadGate()
+            let calls = NativeDownloadVerificationFixture()
+            let retiredOwner = NativeDownloadVerificationFixture()
+            let manager = FoundationDownloads(
+                scope: scope, library: DownloadsLibrary(tracks: []), root: downloadRoot,
+                transfer: { _, _, _, _ in XCTFail("Remove All must not acquire media") },
+                monitorConnectivity: false,
+                nativeRetirement: { identifiers, _ in
+                    calls.recordVerification()
+                    // Startup finds the cold receipt but cannot retire it in this fixture.
+                    // The explicit Remove All must start its own current retirement lane.
+                    guard calls.verifications == 2 else { return [] }
+                    XCTAssertEqual(identifiers, [identifier])
+                    await gate.wait()
+                    if proveRetirement && !retiredOwner.available && !Task.isCancelled {
+                        do {
+                            try store.retire(
+                                allowPartialAllocation: true, home: home, resources: stable,
+                                resolve: { _ in .unverifiable })
+                        } catch { XCTFail("Bound partial retirement did not complete") }
+                    }
+                    // A claimed ID is deliberately insufficient without its durable tombstone.
+                    return identifiers
+                })
+            try await waitUntil { !manager.isLoading }
+            XCTAssertEqual(calls.verifications, 1)
+            let removal = Task { await manager.removeAll() }
+            addTeardownBlock { @MainActor in
+                removal.cancel()
+                await gate.resume()
+                try await self.waitForExternalFixtureTask(removal, name: "cold partial removal")
+                try await self.waitForFixtureWork("cold removal owner retirement", manager: manager)
+                {
+                    await manager.retireOwnedFixtureTasksForTesting()
+                }
+            }
+            guard await gate.waitForStart() else {
+                XCTFail("Remove All did not enter native retirement before the deadline")
+                return
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertEqual(try Data(contentsOf: store.receiptURL), initialReceipt)
+            XCTAssertEqual(
+                try FoundationDownloadStorage.load(directory: directory).nativePendingSessions,
+                [identifier])
+            if retireOwner {
+                retiredOwner.makeAvailable()
+                manager.invalidate()
+            }
+            await gate.resume()
+            try await waitForExternalFixtureTask(removal, name: "explicit cold partial removal")
+            let removed = await removal.value
+            XCTAssertEqual(
+                calls.verifications, 2,
+                "One Remove All action must join only one retirement attempt")
+            if proveRetirement && !retireOwner {
+                XCTAssertTrue(removed, "Successful joined retirement must finish Remove All itself")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+                let saved = try FoundationDownloadStorage.load(directory: directory)
+                XCTAssertTrue(saved.nativePendingSessions?.isEmpty ?? true)
+                XCTAssertTrue(saved.files.isEmpty)
+                XCTAssertTrue(saved.owners.isEmpty)
+                XCTAssertNil(manager.errorMessage)
+            } else {
+                XCTAssertFalse(removed)
+                if !retireOwner {
+                    XCTAssertTrue(manager.isReady(regular))
+                    XCTAssertEqual(try Data(contentsOf: regularURL), regularBytes)
+                    XCTAssertTrue(
+                        manager.errorMessage?.contains("Verified downloads remain available")
+                            == true)
+                }
+                XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+                XCTAssertEqual(try Data(contentsOf: store.receiptURL), initialReceipt)
+                XCTAssertEqual(
+                    try FoundationDownloadStorage.load(directory: directory).nativePendingSessions,
+                    [identifier])
+            }
+        }
+
+        func testCancelledAllocatedNativeTransferCleansPartialBeforeRetryBecomesReady() async throws
+        {
+            typealias Metadata = FoundationManagedPackageMetadata
+            let home = try root()
+            let namespace = home.appendingPathComponent("Library/com.apple.UserManagedAssets.retry")
+            try FileManager.default.createDirectory(
+                at: namespace, withIntermediateDirectories: true)
+            let downloadRoot = home.appendingPathComponent("downloads")
+            let scope = "partial-cancel-retry"
+            let track = item("native-retry")
+            let gate = DownloadGate()
+            let attempts = NativeDownloadVerificationFixture()
+            let stable: @Sendable (URL) throws -> [URLResourceKey: Any] = { url in
+                var values = try Metadata.resources(url)
+                values[.generationIdentifierKey] = Data([1]) as NSData
+                return values
+            }
+            let manager = FoundationDownloads(
+                scope: scope, library: DownloadsLibrary(tracks: [track]), root: downloadRoot,
+                transfer: { _, _, _, _ in XCTFail("Native retry must not use file fallback") },
+                monitorConnectivity: false, requestedQuality: { .aac192 },
+                systemManagedDownloads: { true },
+                nativeTransfer: { _, store, _, progress in
+                    attempts.recordVerification()
+                    let first = attempts.verifications == 1
+                    let target = namespace.appendingPathComponent(
+                        first ? "partial.movpkg" : "ready.movpkg")
+                    try FileManager.default.createDirectory(
+                        at: target, withIntermediateDirectories: true)
+                    try store.reserve()
+                    try store.beginCreating()
+                    try store.bindCreatedTask(taskIdentifier: 1)
+                    try store.beginResuming(taskIdentifier: 1)
+                    let parentValues = try stable(namespace)
+                    let parentBookmark = try namespace.bookmarkData(
+                        options: [], includingResourceValuesForKeys: Set(Metadata.keys),
+                        relativeTo: nil)
+                    try store.announce(
+                        target, taskIdentifier: 1, snapshot: { _ in parentBookmark },
+                        namespaceProof: { _ in true }, resources: { _ in parentValues },
+                        embedded: { _ in parentValues })
+                    if first {
+                        progress(1, nil)
+                        // The gate models an owned native transfer's finality boundary;
+                        // Cancel/Retry must not overlap a still-held original worker.
+                        await gate.wait()
+                        do {
+                            try Task.checkCancellation()
+                            XCTFail("The first native transfer must be cancelled")
+                        } catch {
+                            try store.retire(
+                                allowPartialAllocation: true, home: home, resources: stable,
+                                resolve: { _ in .unverifiable })
+                            XCTAssertNil(try store.load().package)
+                            throw error
+                        }
+                    }
+                    let packageBookmark = try target.bookmarkData(
+                        options: [], includingResourceValuesForKeys: Set(Metadata.keys),
+                        relativeTo: nil)
+                    let targetValues = try stable(target)
+                    try store.sealAnnouncement(
+                        target, taskIdentifier: 1, snapshot: { _ in packageBookmark },
+                        namespaceProof: { _ in true }, resources: stable,
+                        embedded: { $0 == parentBookmark ? parentValues : targetValues },
+                        prove: { _ in true })
+                    return .init(
+                        name: "synthetic.movpkg", bytes: 1, digest: "",
+                        nativePackage: try store.completedPackage(taskIdentifier: 1))
+                }, nativeResolution: { package, _ in .available(package.nativeURL) })
+            addTeardownBlock { @MainActor in
+                await gate.resume()
+                try await self.waitForFixtureWork("cancel/retry owner retirement", manager: manager)
+                {
+                    await manager.retireOwnedFixtureTasksForTesting()
+                }
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(track)
+            guard await gate.waitForStart() else {
+                XCTFail("Native allocation did not enter before the deadline")
+                return
+            }
+            let owner = try XCTUnwrap(manager.owners.first?.id)
+            manager.cancel(ownerID: owner)
+            XCTAssertEqual(manager.owners.first?.state, .cancelled)
+            manager.retry(ownerID: owner)
+            XCTAssertEqual(attempts.verifications, 1, "Retry must wait for old transfer finality")
+            await gate.resume()
+            try await waitUntil(timeout: .seconds(15)) { manager.isReady(track) }
+            XCTAssertTrue(manager.isReady(track))
+            XCTAssertEqual(attempts.verifications, 2)
+            XCTAssertNil(manager.errorMessage)
+            XCTAssertFalse(
+                FileManager.default.fileExists(
+                    atPath: namespace.appendingPathComponent("partial.movpkg").path))
+            XCTAssertTrue(
+                FileManager.default.fileExists(
+                    atPath: namespace.appendingPathComponent("ready.movpkg").path))
+            let directory = FoundationDownloadStorage.directory(scope: scope, root: downloadRoot)
+            let saved = try FoundationDownloadStorage.load(directory: directory)
+            XCTAssertEqual(saved.files.count, 1)
+            XCTAssertTrue(saved.nativePendingSessions?.isEmpty ?? true)
+            let receipts = try FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil
+            )
+            .filter { $0.lastPathComponent.hasPrefix("native-receipt-") }
+            .map {
+                try FoundationNativeAllocationStore.existingReceipt(at: $0, directory: directory)
+                    .load()
+            }
+            XCTAssertEqual(receipts.filter { $0.retired == true && $0.package == nil }.count, 1)
+        }
+    #endif
+
     func testUnverifiableNativeInventoryPreservesAuthorityAndOtherVerifiedDownloads() async throws {
         try await checkNativeInventoryResolution(provenMissing: false)
     }
 
     func testProvenNativeAbsenceAloneExcludesTrackAndPreservesOtherDownloads() async throws {
         try await checkNativeInventoryResolution(provenMissing: true)
+    }
+
+    func testDeletedOriginalColdInventoryKeepsReceiptForAccountCleanup() async throws {
+        try await checkDeletedOriginal(cold: true)
+    }
+
+    func testDeletedOriginalLiveInventoryKeepsReceiptForAccountCleanup() async throws {
+        try await checkDeletedOriginal(cold: false)
+    }
+
+    private func checkDeletedOriginal(cold: Bool) async throws {
+        typealias File = FoundationDownloadManifest.File
+        let storage = try root()
+        let library = intentLibrary()
+        let account = library.catalogAccountIdentity
+        let directory = FoundationDownloadStorage.directory(scope: account, root: storage)
+        try FoundationDownloadStorage.prepare(directory)
+        let scope = directory.lastPathComponent
+        let track = intentTrack
+        let other = item("regular")
+        let session = "dev.novoluxor.velacanto.offline." + scope + "." + UUID().uuidString
+        let url = directory.appendingPathComponent("fixture.movpkg", isDirectory: true)
+        let store = FoundationNativeAllocationStore(
+            directory: directory, sessionIdentifier: session, trackID: track.id)
+        let package = FoundationNativeDownloadPackage(
+            nativeURL: url, bookmark: Data([1]), sessionIdentifier: session,
+            namespaceBookmark: Data([2]))
+        let receipt = FoundationNativeAllocationStore.Receipt(
+            scope: scope, sessionIdentifier: session, taskIdentifier: 7, trackID: track.id,
+            nativeURL: url, phase: .allocated, namespaceBookmark: package.namespaceBookmark,
+            package: package, creationVersion: 1, completionAttempted: true)
+        try JSONEncoder().encode(receipt).write(to: store.receiptURL)
+        let timeline = File.Original.Timeline(frames: 96_017, rate: 48_000, channels: 2)
+        let proof = try File.Original(
+            timeline: timeline, name: "original-test.movpkg", bytes: 1024,
+            receipt: receipt, deliveryV1: Data(repeating: 1, count: 32))
+        let file = File(
+            name: "original-test.movpkg", bytes: 1024, digest: "", nativePackage: package,
+            nativeRendition: .init(
+                requestedQuality: .original, declaredAudioCodec: "flac", container: "hls",
+                duration: timeline.duration), original: proof)
+        try file.requireOriginalBinding(trackID: track.id, directory: directory)
+        var manifest = FoundationDownloadManifest()
+        manifest.owners = [track, other].map { value in
+            .init(
+                id: "track:" + value.id, item: .init(value), tracks: [.init(value)],
+                paused: false, expanded: true, systemManaged: value.id == track.id)
+        }
+        manifest.files[track.id] = file
+        let regular = directory.appendingPathComponent("regular.mp3")
+        let data = Data("unrelated verified audio".utf8)
+        try data.write(to: regular)
+        try FoundationDownloadStorage.protect(regular)
+        manifest.files[other.id] = .init(
+            name: "regular.mp3", bytes: Int64(data.count),
+            digest: try FoundationDownloadStorage.digest(regular))
+        try FoundationDownloadStorage.save(manifest, directory: directory)
+        let operation = UUID()
+        func candidates() async -> [FoundationScopedAccountRemoval.ColdAllocatedCandidate]? {
+            await FoundationScopedAccountRemoval.coldAllocatedCandidates(
+                root: storage, scope: scope, operation: operation)
+        }
+        let initial = await candidates()
+        XCTAssertEqual(initial?.map(\.identifier), [session])
+        let missing = NativeDownloadVerificationFixture()
+        if cold { missing.makeAvailable() }
+        let manager = FoundationDownloads(
+            scope: account, library: library, root: storage,
+            monitorConnectivity: false, nativeTransfer: intentOnlyNativeTransfer,
+            nativeResolution: { _, _ in missing.available ? .provenMissing : .unverifiable },
+            verifyInventoryFiles: { files, directory in
+                try await FoundationDownloadStorage.verifiedFiles(
+                    files.filter { $0.value.nativePackage == nil }, directory: directory)
+            })
+        defer { manager.invalidate() }
+        try await waitUntil { !manager.isLoading }
+        if !cold {
+            let uncertain = try FoundationDownloadStorage.load(directory: directory)
+            XCTAssertEqual(uncertain.files[track.id], file)
+            XCTAssertFalse(uncertain.excludedTrackIDs?.contains(track.id) == true)
+            XCTAssertFalse(manager.isReady(track))
+            XCTAssertTrue(manager.isReady(other))
+            missing.makeAvailable()
+            manager.refreshPresentation()
+        }
+        let after = try FoundationDownloadStorage.load(directory: directory)
+        XCTAssertNil(after.files[track.id])
+        XCTAssertTrue(after.excludedTrackIDs?.contains(track.id) == true)
+        XCTAssertFalse(manager.isReady(track))
+        XCTAssertTrue(manager.isReady(other))
+        XCTAssertEqual(try Data(contentsOf: regular), data)
+        try file.requireOriginalBinding(trackID: track.id, directory: directory)
+        let retained = await candidates()
+        XCTAssertEqual(retained?.map(\.identifier), [session])
+        XCTAssertEqual(retained?.first?.trackID, track.id)
+        XCTAssertEqual(retained?.first?.package, package)
+        guard let candidate = retained?.first else { return }
+        manager.invalidate()
+        let originalData = try Data(contentsOf: store.receiptURL)
+        var bad = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: originalData) as? [String: Any])
+        for (key, value) in [("taskIdentifier", 8 as Any), ("scope", "wrong" as Any)] {
+            let previous = bad[key]
+            bad[key] = value
+            try JSONSerialization.data(withJSONObject: bad).write(to: store.receiptURL)
+            let rejected = await candidates()
+            XCTAssertNil(rejected)
+            bad[key] = previous
+        }
+        try originalData.write(to: store.receiptURL)
+        if !cold {
+            var replaced = after
+            replaced.files[track.id] = manifest.files[other.id]
+            try FoundationDownloadStorage.save(replaced, directory: directory)
+        }
+        try store.recordColdFinality(
+            operation: operation, expectedTrackID: track.id, expectedPackage: package)
+        try store.retire(
+            resolve: { _ in .provenMissing },
+            remove: { _ in
+                XCTFail("No file removal is authorized for a missing package")
+            })
+        let checkpoint = await FoundationScopedAccountRemoval.publishColdAllocatedRetirement(
+            root: storage, scope: scope, operation: operation, candidate: candidate,
+            checkpoint: .afterAuthorization)
+        XCTAssertFalse(checkpoint)
+        let resumed = await candidates()
+        XCTAssertEqual(resumed?.map(\.identifier), [session])
+        let published = await FoundationScopedAccountRemoval.publishColdAllocatedRetirement(
+            root: storage, scope: scope, operation: operation, candidate: candidate)
+        XCTAssertTrue(published)
+        let retired = await candidates()
+        XCTAssertEqual(retired?.first?.manifestAlreadyPublished, true)
+        let final = try FoundationDownloadStorage.load(directory: directory)
+        XCTAssertTrue(final.excludedTrackIDs?.contains(track.id) == true)
+        XCTAssertEqual(final.files[other.id], manifest.files[other.id])
+        if !cold {
+            XCTAssertEqual(final.files[track.id], manifest.files[other.id])
+            let repeated = await FoundationScopedAccountRemoval.publishColdAllocatedRetirement(
+                root: storage, scope: scope, operation: operation, candidate: candidate)
+            XCTAssertTrue(repeated)
+            XCTAssertEqual(
+                try FoundationDownloadStorage.load(directory: directory).files[track.id],
+                manifest.files[other.id])
+        }
+        XCTAssertEqual(try Data(contentsOf: regular), data)
     }
 
     private func checkNativeInventoryResolution(provenMissing: Bool) async throws {
@@ -3230,6 +5220,134 @@ final class FoundationDownloadsTests: XCTestCase {
         _ = await manager.clearAccount()
     }
 
+    func testOfflineCategoryUsesOneLiveProjectionForSearchAndSeed() async throws {
+        var exact = item("exact")
+        exact.title = "Beacon"
+        var prefix = item("prefix")
+        prefix.title = "Beacon live"
+        var related = item("related")
+        related.title = "Night"
+        var stale = related
+        stale.title = "Former title"
+        var missing = item("missing")
+        missing.title = "Beacon Road"
+        var projections = 0
+        let manager = try await catalogFixture(
+            owners: [
+                (item("list", kind: .playlist), [related, prefix, exact, related, missing])
+            ],
+            ready: [related, prefix, exact],
+            projectTracks: { tracks, _ in
+                projections += 1
+                return tracks
+            })
+        let seed = [stale, stale, missing, prefix]
+        let query = "  beACON\n"
+        projections = 0
+        let ranked = manager.localCategoryResults(query: query, kind: .track, seed: seed)
+        XCTAssertEqual(projections, 1)
+        XCTAssertEqual(ranked.map(\.id), [exact.id, prefix.id, related.id])
+        XCTAssertEqual(ranked.last?.title, related.title)
+        XCTAssertEqual(
+            manager.localCategoryResults(query: " \n", kind: .track, seed: seed).map(\.id),
+            [prefix.id, related.id])
+        XCTAssertEqual(
+            manager.localCategoryResults(query: query, kind: .track, seed: []).map(\.id),
+            [exact.id, prefix.id])
+        manager.removeTrack(related)
+        XCTAssertFalse(manager.isReady(related))
+        XCTAssertEqual(
+            manager.localCategoryResults(query: query, kind: .track, seed: seed).map(\.id),
+            [exact.id, prefix.id])
+        let cleared = await clearFixtureOwner(manager)
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(manager.localCategoryResults(query: query, kind: .track, seed: seed).isEmpty)
+    }
+
+    func testOfflineOverviewProjectsContainersOnceButReadsCurrentMembership() async throws {
+        var one = item("one")
+        one.album = .init(id: "a", title: "Album A")
+        one.artist = .init(id: "x", title: "Artist X")
+        var two = item("two")
+        two.album = .init(id: "b", title: "Album B")
+        two.artist = .init(id: "y", title: "Artist Y")
+        let playlist = item("p", kind: .playlist)
+        var songProjections = 0
+        let manager = try await catalogFixture(
+            owners: [(playlist, [one]), (item("q", kind: .playlist), [two])],
+            ready: [one, two],
+            projectTracks: { tracks, _ in
+                // Each individual album, artist and playlist contains only one song.
+                if tracks.count == 2 { songProjections += 1 }
+                return tracks
+            })
+        let overview = FoundationDownloads.OfflineOverview(
+            downloads: manager, isCurrent: { true }, visibilityRevision: { 0 })
+        songProjections = 0
+        let songs = try overview.search(query: " Synthetic ", kind: .track, limit: 1)
+        XCTAssertEqual(songs.items.map(\.id), ["one"])
+        XCTAssertEqual(songs.nextStartIndex, 1)
+        XCTAssertEqual(songProjections, 1)
+        let albums = try overview.search(query: " Album ", kind: .album, limit: 50)
+        XCTAssertEqual(albums.items.map(\.id), ["a", "b"])
+        XCTAssertEqual(try overview.catalogItems(kind: .artist).map(\.id), ["x", "y"])
+        XCTAssertEqual(try overview.catalogItems(kind: .playlist).map(\.id), ["p", "q"])
+        let prefix = try overview.search(query: "alb", kind: .album, limit: 50)
+        XCTAssertEqual(prefix.items, albums.items)
+        XCTAssertEqual(songProjections, 2)
+
+        let model = manager.collectionModel(for: playlist)
+        model.installSnapshot([])
+        XCTAssertEqual(try overview.catalogItems(kind: .playlist).map(\.id), ["q"])
+        model.installSnapshot([one])
+        XCTAssertEqual(try overview.catalogItems(kind: .playlist).map(\.id), ["p", "q"])
+        let newList = item("remembered", kind: .playlist)
+        manager.rememberCollection(newList, tracks: [one], complete: true)
+        XCTAssertEqual(
+            try overview.catalogItems(kind: .playlist).map(\.id), ["p", "q", "remembered"])
+        manager.removeTrack(one)
+        for kind in [FoundationItem.Kind.album, .artist, .playlist, .track] {
+            XCTAssertEqual(
+                try overview.catalogItems(kind: kind), manager.localCatalogItems(kind: kind))
+        }
+        XCTAssertEqual(try overview.catalogItems(kind: .playlist).map(\.id), ["q"])
+        let cleared = await clearFixtureOwner(manager)
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(try overview.catalogItems(kind: .playlist).isEmpty)
+    }
+
+    func testOfflineOverviewRejectsStaleScopeCancellationAndChangedVisibility() async throws {
+        var song = item("song")
+        song.album = .init(id: "a", title: "Album")
+        var visibility = 0
+        var scope = "first"
+        let manager = try await catalogFixture(
+            owners: [(item("list", kind: .playlist), [song])], ready: [song],
+            projectTracks: { tracks, _ in visibility == 0 ? [] : tracks })
+        let overview = FoundationDownloads.OfflineOverview(
+            downloads: manager, isCurrent: { scope == "first" }, visibilityRevision: { visibility })
+        XCTAssertTrue(try overview.catalogItems(kind: .album).isEmpty)
+        visibility += 1
+        XCTAssertEqual(try overview.catalogItems(kind: .album).map(\.id), ["a"])
+        let cancelled = Task { @MainActor in
+            try overview.search(query: "Album", kind: .album, limit: 50)
+        }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled searches must not return the retained projection")
+        } catch is CancellationError {}
+        scope = "replacement"
+        XCTAssertThrowsError(try overview.search(query: "Album", kind: .album, limit: 50)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        let replacement = FoundationDownloads.OfflineOverview(
+            downloads: manager, isCurrent: { true }, visibilityRevision: { visibility })
+        XCTAssertEqual(try replacement.catalogItems(kind: .album).map(\.id), ["a"])
+        manager.invalidate()
+        XCTAssertTrue(try replacement.catalogItems(kind: .album).isEmpty)
+    }
+
     func testLocalSearchMatchesRelatedContainersAndOnlyPlayableSongs() async throws {
         var track = item("ready")
         track.album = .init(id: "album", title: "Synthetic album")
@@ -3571,6 +5689,225 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: account.path))
     }
 
+    #if DEBUG
+        func testPlaybackProtectionDefersExpansionUntilPauseAndKeepsCancelledOwnerPaused()
+            async throws
+        {
+            let track = item("playback-queued")
+            let cancelled = item("playback-cancelled")
+            let library = DownloadsLibrary(tracks: [track])
+            let manager = FoundationDownloads(
+                scope: "protection-pause", library: library, root: try root(),
+                transfer: transfer, monitorConnectivity: false)
+            let gate = DownloadGate()
+            let player = FoundationPlayer(
+                resolve: { _ in
+                    await gate.wait()
+                    throw FoundationLibraryError.unavailable
+                }, activateSession: {}, deactivateSession: {}, observeSystemEvents: false,
+                startPlayback: { _ in XCTFail("A paused resolver cannot start playback") })
+            addTeardownBlock { @MainActor in
+                player.stop()
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            player.observePlaybackProtection { [weak player] protected, _ in
+                manager.setPlaybackProtected(protected && player?.state != .playing)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            player.setQueue([item("playing")], selectedIndex: 0)
+            manager.download(item("playlist", kind: .playlist))
+            manager.download(cancelled)
+            manager.cancel(ownerID: "track:" + cancelled.id)
+            guard await gate.waitForStart() else { return XCTFail("Resolver never entered") }
+            try await waitUntil { manager.downloadWorkSettledForTesting }
+            let offsets = await library.playlistOffsets
+            XCTAssertTrue(offsets.isEmpty)
+            XCTAssertEqual(manager.owners.first?.state, .queued)
+            player.pause()
+            player.pause()
+            try await waitUntil { manager.isReady(track) && manager.downloadWorkSettledForTesting }
+            let starts = await library.downloadSourceIDs
+            let pages = await library.playlistOffsets
+            XCTAssertEqual(starts, [track.id])
+            XCTAssertEqual(pages, [0])
+            XCTAssertEqual(manager.owners.last?.state, .cancelled)
+        }
+
+        func testPlaybackProtectionFinishesActiveTransferThenDefersNextTrack() async throws {
+            let first = item("playing-first")
+            let next = item("queued-next")
+            let library = DownloadsLibrary(tracks: [first, next])
+            let gate = DownloadGate()
+            let manager = FoundationDownloads(
+                scope: "protection-next", library: library, root: try root(),
+                transfer: { _, destination, _, _ in
+                    await gate.wait()
+                    try Task.checkCancellation()
+                    try Data("synthetic audio".utf8).write(to: destination)
+                }, monitorConnectivity: false)
+            addTeardownBlock { @MainActor in
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(item("playlist", kind: .playlist))
+            guard await gate.waitForStart() else { return XCTFail("First transfer never entered") }
+            manager.setPlaybackProtected(true)
+            await gate.resume()
+            try await waitUntil { manager.isReady(first) && manager.downloadWorkSettledForTesting }
+            let initial = await library.downloadSourceIDs
+            XCTAssertEqual(initial, [first.id])
+            XCTAssertFalse(manager.isReady(next))
+            XCTAssertEqual(manager.owners.first?.state, .queued)
+            XCTAssertNil(manager.owners.first?.activeTrackID)
+            XCTAssertNil(manager.errorMessage)
+            manager.setPlaybackProtected(false)
+            manager.setPlaybackProtected(false)
+            try await waitUntil { manager.isReady(next) && manager.downloadWorkSettledForTesting }
+            let all = await library.downloadSourceIDs
+            XCTAssertEqual(all, [first.id, next.id])
+            XCTAssertEqual(manager.owners.first?.state, .ready)
+        }
+
+        func testPlaybackProtectionDefersOfflineArtworkInventoryUntilRelease() async throws {
+            let gate = DownloadGate()
+            let track = artworkTrack("deferred-cover")
+            let library = DownloadsLibrary(tracks: [track])
+            await library.setPlaylistGate(gate)
+            await library.setArtwork(try artworkData(width: 16, height: 16))
+            let manager = FoundationDownloads(
+                scope: "held-artwork", library: library, root: try root(),
+                transfer: transfer, monitorConnectivity: false)
+            addTeardownBlock { @MainActor in
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(item("playlist", kind: .playlist))
+            guard await gate.waitForStart() else { return XCTFail("Expansion never entered") }
+            manager.setPlaybackProtected(true)
+            let before = manager.offlineArtworkScansForTesting
+            await gate.resume()
+            try await waitUntil { manager.downloadWorkSettledForTesting }
+            XCTAssertEqual(manager.offlineArtworkScansForTesting, before)
+            XCTAssertNil(manager.artworkTask)
+            let held = await library.artworkPolicies
+            XCTAssertTrue(held.isEmpty)
+            manager.setPlaybackProtected(false)
+            manager.setPlaybackProtected(false)
+            try await waitUntil {
+                manager.isReady(track) && manager.artworkBytes > 0
+                    && manager.downloadWorkSettledForTesting
+            }
+            let resumed = await library.artworkPolicies
+            XCTAssertEqual(resumed, [false])
+            let finished = manager.offlineArtworkScansForTesting
+            manager.setPlaybackProtected(true)
+            manager.setPlaybackProtected(false)
+            XCTAssertEqual(manager.offlineArtworkScansForTesting, finished)
+        }
+
+        func testPlaybackProtectionFinishesOfflineCoverAndHoldsNextUntilEligible() async throws {
+            let first = artworkTrack("first-cover")
+            var second = artworkTrack("second-cover")
+            second.album = .init(id: "other-album", title: "Other album", primaryImageTag: "tag")
+            let library = DownloadsLibrary(tracks: [first, second])
+            let gate = DownloadGate()
+            await library.setArtwork(try artworkData(width: 16, height: 16))
+            await library.setArtworkGate(gate)
+            let manager = FoundationDownloads(
+                scope: "held-next-cover", library: library, root: try root(),
+                transfer: transfer, monitorConnectivity: false)
+            addTeardownBlock { @MainActor in
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(item("playlist", kind: .playlist))
+            guard await gate.waitForStart() else { return XCTFail("First cover never entered") }
+            try await waitUntil { manager.isReady(first) && manager.isReady(second) }
+            manager.setPlaybackProtected(true)
+            await gate.resume()
+            try await waitUntil { manager.downloadWorkSettledForTesting }
+            let held = await library.artworkPolicies
+            XCTAssertEqual(held, [false])
+            XCTAssertNotNil(manager.retainedArtworkIdentity(for: first))
+            XCTAssertNil(manager.retainedArtworkIdentity(for: second))
+            manager.updateConnectivity(isAllowed: false)
+            let scans = manager.offlineArtworkScansForTesting
+            manager.setPlaybackProtected(false)
+            XCTAssertNil(manager.artworkTask)
+            XCTAssertEqual(manager.offlineArtworkScansForTesting, scans)
+            manager.updateConnectivity(isAllowed: true)
+            try await waitUntil {
+                manager.retainedArtworkIdentity(for: second) != nil
+                    && manager.downloadWorkSettledForTesting
+            }
+            let completed = await library.artworkPolicies
+            XCTAssertEqual(completed, [false, false])
+            XCTAssertNotNil(manager.retainedArtworkIdentity(for: first))
+            XCTAssertTrue(manager.isReady(first) && manager.isReady(second))
+        }
+
+        func testPlaybackProtectionRechecksConvertedPreparationAndConnectivity() async throws {
+            let track = item("late-preparation")
+            let library = DownloadsLibrary(tracks: [track])
+            let gate = DownloadGate()
+            await library.setConversionGate(gate)
+            let manager = FoundationDownloads(
+                scope: "protection-converted", library: library, root: try root(),
+                monitorConnectivity: false, convertedTransfer: Self.syntheticConvertedTransfer,
+                requestedQuality: { .aac192 })
+            addTeardownBlock { @MainActor in
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(track)
+            guard await gate.waitForStart() else { return XCTFail("Preparation never entered") }
+            manager.setPlaybackProtected(true)
+            await gate.resume()
+            try await waitUntil { manager.downloadWorkSettledForTesting }
+            XCTAssertFalse(manager.isReady(track))
+            XCTAssertEqual(manager.owners.first?.state, .queued)
+            XCTAssertNil(manager.owners.first?.activeTrackID)
+            manager.updateConnectivity(isAllowed: false)
+            manager.setPlaybackProtected(false)
+            XCTAssertEqual(manager.owners.first?.state, .waitingForWiFi)
+            let before = await library.requestedQualities
+            XCTAssertEqual(before, [.aac192])
+            manager.updateConnectivity(isAllowed: true)
+            try await waitUntil { manager.isReady(track) && manager.downloadWorkSettledForTesting }
+            let after = await library.requestedQualities
+            XCTAssertEqual(after, [.aac192, .aac192])
+        }
+
+        func testPlaybackProtectionDefersNativeAllocationAndCannotResumeRetiredAccount()
+            async throws
+        {
+            let track = item("held-native")
+            let library = DownloadsLibrary(tracks: [track])
+            let gate = DownloadGate()
+            await library.setNativeProposalGate(gate)
+            let manager = FoundationDownloads(
+                scope: "protection-native", library: library, root: try root(),
+                monitorConnectivity: false, requestedQuality: { .aac192 },
+                systemManagedDownloads: { true }, nativeTransfer: intentOnlyNativeTransfer)
+            addTeardownBlock { @MainActor in
+                try await self.drainDownloadFixture(manager, gate: gate)
+            }
+            manager.updateConnectivity(isAllowed: true)
+            manager.download(track)
+            guard await gate.waitForStart() else { return XCTFail("Proposal never entered") }
+            manager.setPlaybackProtected(true)
+            await gate.resume()
+            try await waitUntil { manager.downloadWorkSettledForTesting }
+            XCTAssertEqual(manager.owners.first?.state, .queued)
+            XCTAssertFalse(manager.hasPendingNativeCleanup)
+            XCTAssertNil(manager.errorMessage)
+            manager.invalidate()
+            manager.setPlaybackProtected(false)
+            let proposals = await library.nativeProposalIDs
+            XCTAssertEqual(proposals, [track.id])
+        }
+    #endif
+
     func testCellularDefaultCancellationAndExplicitRetry() async throws {
         let track = item("track")
         let manager = FoundationDownloads(
@@ -3740,6 +6077,139 @@ final class FoundationDownloadsTests: XCTestCase {
     }
 
     #if os(iOS)
+        func testPhysicalIOSArtworkAndCatalogProtectionAfterReplacement() async throws {
+            #if targetEnvironment(simulator)
+                throw XCTSkip(
+                    "Simulator does not expose iOS Data Protection; requires a signed device run")
+            #else
+                let directory = try root()
+                let downloadRoot = directory.appendingPathComponent("downloads")
+                let artworkRoot = directory.appendingPathComponent("artwork")
+                let catalogRoot = directory.appendingPathComponent("catalog")
+                let scope = "physical-storage-protection"
+                let library = DownloadsLibrary(tracks: [artworkTrack("track")])
+                let manager = FoundationDownloads(
+                    scope: scope, library: library, root: downloadRoot, transfer: transfer,
+                    monitorConnectivity: false)
+                let artwork = FoundationArtworkCache(scope: scope, root: artworkRoot)
+                let catalog = FoundationCatalogPageCache(scope: scope, root: catalogRoot)
+                addTeardownBlock { @MainActor in
+                    try await self.waitForFixtureWork("physical cache cleanup", manager: manager) {
+                        let downloadsCleared = await manager.clearAccount()
+                        let artworkCleared = await artwork.invalidate(removeDisk: true)
+                        let catalogCleared = await catalog.invalidate(removeDisk: true)
+                        XCTAssertTrue(downloadsCleared)
+                        XCTAssertTrue(artworkCleared)
+                        XCTAssertTrue(catalogCleared)
+                    }
+                }
+                let downloadDirectory = FoundationDownloadStorage.directory(
+                    scope: scope, root: downloadRoot)
+                let artworkDirectory = artworkRoot.appendingPathComponent(artwork.scope)
+                let catalogDirectory = catalogRoot.appendingPathComponent(catalog.scope)
+                let pageKey = "physical-page"
+                let primaryKey = "physical-primary"
+                let pageURL = catalogDirectory.appendingPathComponent(
+                    FoundationArtworkCache.digest(pageKey) + ".page")
+                let primaryURL = catalogDirectory.appendingPathComponent(
+                    FoundationArtworkCache.digest(primaryKey) + ".primarygenres")
+                let revisionURL = artworkDirectory.appendingPathComponent("revisions.plist")
+                let primaryScope = FoundationPrimaryGenreIndex.Scope(
+                    source: try .jellyfin(scope: String(repeating: "a", count: 64)), libraryID: nil)
+                var previousArtworkURL: URL?
+                var previousRevisions: Data?
+                var previousPage: Data?
+                var previousPrimary: Data?
+                manager.updateConnectivity(isAllowed: true)
+
+                func assertProtectedFile(_ url: URL, excludedBy root: URL) throws {
+                    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                    XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeRegular)
+                    XCTAssertEqual(
+                        attributes[.protectionKey] as? FileProtectionType,
+                        .completeUntilFirstUserAuthentication)
+                    // Disposable files inherit backup exclusion from their owning directory;
+                    // an explicit per-file marker is not required for that subtree policy.
+                    XCTAssertTrue(url.path.hasPrefix(root.path + "/"))
+                    XCTAssertEqual(
+                        try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
+                            .isExcludedFromBackup, true)
+                }
+
+                for revision in 0..<2 {
+                    let track = artworkTrack("track", tag: "revision-\(revision)")
+                    let bytes = try artworkData(width: 1024, height: 512 + revision * 128)
+                    await library.setArtwork(bytes)
+                    await library.setTracks([track])
+                    let oldRevision = manager.artworkRevision
+                    if revision == 0 {
+                        manager.download(item("playlist", kind: .playlist))
+                    } else {
+                        manager.reconcilePlaylists()
+                    }
+                    try await waitUntil(timeout: .seconds(15)) {
+                        manager.isReady(track) && manager.artworkRevision > oldRevision
+                    }
+                    try await waitForFixtureWork("physical artwork persistence", manager: manager) {
+                        await manager.artworkTask?.value
+                        do {
+                            let loaded = try await artwork.result(
+                                for: track, pixels: 640, allowsNetwork: true,
+                                load: { _, _ in bytes })
+                            XCTAssertNotNil(loaded)
+                        } catch {
+                            XCTFail("Synthetic cache artwork did not load")
+                        }
+                        await artwork.flushPersistence()
+                    }
+                    let manifest = try FoundationDownloadStorage.load(directory: downloadDirectory)
+                    let retained = try XCTUnwrap(manifest.artwork?.values.first)
+                    let retainedURL = try XCTUnwrap(
+                        FoundationDownloadStorage.fileURL(
+                            retained.file, directory: downloadDirectory))
+                    try assertProtectedFile(retainedURL, excludedBy: downloadDirectory)
+                    XCTAssertEqual(
+                        try retainedURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+                            .isExcludedFromBackup, true)
+                    if let previousArtworkURL {
+                        XCTAssertNotEqual(retainedURL, previousArtworkURL)
+                        XCTAssertFalse(
+                            FileManager.default.fileExists(atPath: previousArtworkURL.path))
+                    }
+                    previousArtworkURL = retainedURL
+
+                    await catalog.write(
+                        FoundationPage(items: [track], nextStartIndex: nil), key: pageKey)
+                    let snapshot = FoundationPrimaryGenreIndex.Snapshot(
+                        scope: primaryScope, songCount: 0, censusID: UUID(), completedAt: Date(),
+                        songCountsByGenre: [:], eligibleGenreIDs: [], primaryBySongID: [:],
+                        orderedSongIDs: [])
+                    try await catalog.writePrimaryGenres(
+                        .init(snapshot: snapshot, descriptors: []), key: primaryKey,
+                        permit: .init())
+                    for url in [pageURL, primaryURL] {
+                        try assertProtectedFile(url, excludedBy: catalogDirectory)
+                    }
+                    let artworkFiles = try FileManager.default.contentsOfDirectory(
+                        at: artworkDirectory, includingPropertiesForKeys: nil)
+                    XCTAssertTrue(artworkFiles.contains { $0.pathExtension == "art" })
+                    XCTAssertTrue(artworkFiles.contains(revisionURL))
+                    for url in artworkFiles {
+                        try assertProtectedFile(url, excludedBy: artworkDirectory)
+                    }
+                    let revisions = try Data(contentsOf: revisionURL)
+                    let page = try Data(contentsOf: pageURL)
+                    let primary = try Data(contentsOf: primaryURL)
+                    if let previousRevisions { XCTAssertNotEqual(revisions, previousRevisions) }
+                    if let previousPage { XCTAssertNotEqual(page, previousPage) }
+                    if let previousPrimary { XCTAssertNotEqual(primary, previousPrimary) }
+                    previousRevisions = revisions
+                    previousPage = page
+                    previousPrimary = primary
+                }
+            #endif
+        }
+
         func testPhysicalIOSStorageProtection() async throws {
             #if targetEnvironment(simulator)
                 throw XCTSkip(
@@ -4719,6 +7189,84 @@ final class FoundationDownloadsTests: XCTestCase {
 
     #endif
 
+    func testOriginalStorageRequestUsesCoverFinishingDuringPreparation() async throws {
+        let track = artworkTrack("track")
+        let library = DownloadsLibrary(tracks: [track])
+        let gate = DownloadGate()
+        await library.setArtwork(try artworkData())
+        await library.setArtworkGate(gate)
+        let manager = FoundationDownloads(
+            scope: "fixture", library: library, root: try root(), transfer: transfer,
+            monitorConnectivity: false)
+        addTeardownBlock { @MainActor in
+            try await self.drainDownloadFixture(manager, gate: gate)
+        }
+        manager.updateConnectivity(isAllowed: true)
+        manager.download(track)
+        let entered = await gate.waitForStart()
+        XCTAssertTrue(entered)
+        let early = await manager.retainedArtwork(for: track)
+        XCTAssertNil(early)
+        let release = Task { await gate.resume() }
+        let request = try await manager.originalStorageRequest(for: track, admit: { true })
+        await release.value
+        let actual = try XCTUnwrap(request.artwork)
+        let retained = await manager.retainedArtwork(for: track)
+        XCTAssertEqual(actual, retained)
+        XCTAssertNotNil(FoundationCurrentArtwork.decode(actual))
+        XCTAssertEqual(request.trackID, track.id)
+        XCTAssertEqual(request.title, track.title)
+        let cached = try await manager.originalStorageRequest(for: track, admit: { true })
+        XCTAssertEqual(cached.artwork, actual)
+        let policies = await library.artworkPolicies
+        XCTAssertEqual(policies, [false])
+    }
+
+    func testOriginalStorageRequestDoesNotJoinSlowArtworkOrIgnoreRevocation() async throws {
+        let track = artworkTrack("track")
+        let library = DownloadsLibrary(tracks: [track])
+        let gate = DownloadGate()
+        await library.setArtworkGate(gate)
+        let manager = FoundationDownloads(
+            scope: "fixture", library: library, root: try root(), transfer: transfer,
+            monitorConnectivity: false)
+        addTeardownBlock { @MainActor in
+            try await self.drainDownloadFixture(manager, gate: gate)
+        }
+        manager.updateConnectivity(isAllowed: true)
+        manager.download(track)
+        let entered = await gate.waitForStart()
+        XCTAssertTrue(entered)
+        @MainActor final class Admission {
+            var available = true
+        }
+        let admission = Admission()
+        let revoked = Task { @MainActor in
+            manager.setPlaybackProtected(true)
+            admission.available = false
+        }
+        do {
+            _ = try await manager.originalStorageRequest(
+                for: track, admit: { admission.available })
+            XCTFail("A revoked transfer cannot start a native session")
+        } catch {
+            XCTAssertEqual(error as? FoundationDownloadError, .cancelled)
+        }
+        await revoked.value
+        manager.setPlaybackProtected(false)
+        let release = Task {
+            try? await Task.sleep(for: .seconds(3))
+            await gate.resume()
+        }
+        defer { release.cancel() }
+        let fallback = try await manager.originalStorageRequest(for: track, admit: { true })
+        XCTAssertNil(fallback.artwork)
+        XCTAssertNotNil(manager.artworkTask)
+        let policies = await library.artworkPolicies
+        XCTAssertEqual(policies, [false])
+        await gate.resume()
+    }
+
     func testArtworkSharesBoundedRenditionPersistsOfflineAndDeletesAfterFinalReference()
         async throws
     {
@@ -4737,6 +7285,14 @@ final class FoundationDownloadsTests: XCTestCase {
         try await waitUntil(timeout: .seconds(15)) {
             manager.artworkBytes > 0 && manager.owners.allSatisfy { $0.state == .ready }
         }
+        let identity = try XCTUnwrap(manager.retainedArtworkIdentity(for: first))
+        XCTAssertEqual(manager.retainedArtworkIdentity(for: second), identity)
+        XCTAssertEqual(manager.retainedArtworkIdentity(for: first.catalogArtworkItem), identity)
+        XCTAssertNil(manager.retainedArtworkIdentity(for: item("album", kind: .artist)))
+        let missing = item("unknown-cover", kind: .album)
+        XCTAssertNil(manager.retainedArtworkIdentity(for: missing))
+        let absent = await manager.retainedArtwork(for: missing)
+        XCTAssertNil(absent)
         let retained = await manager.retainedArtwork(for: first)
         let data = try XCTUnwrap(retained)
         let decoded = try XCTUnwrap(FoundationCurrentArtwork.decode(data))
@@ -4769,7 +7325,9 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(policiesAfterRelaunch, [false])
         restored.removeTrack(first)
         XCTAssertEqual(restored.artworkBytes, Int64(data.count))
+        XCTAssertEqual(restored.retainedArtworkIdentity(for: second), identity)
         restored.removeTrack(second)
+        XCTAssertNil(restored.retainedArtworkIdentity(for: second))
         XCTAssertEqual(restored.artworkBytes, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: artURL.path))
         let removedData = await restored.retainedArtwork(for: first)
@@ -4933,6 +7491,53 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(
             restored.artwork?.values.first?.file.name, oldManifest.artwork?.values.first?.file.name)
         _ = await clearFixtureOwner(manager)
+    }
+
+    func testHeldArtworkTransferUsesRemainingSharedAlbumUntilFinalExclusion() async throws {
+        let gate = DownloadGate()
+        let first = artworkTrack("first")
+        let second = artworkTrack("second")
+        let library = DownloadsLibrary(tracks: [first, second])
+        await library.setArtwork(try artworkData(width: 16, height: 16))
+        await library.setArtworkGate(gate)
+        let manager = FoundationDownloads(
+            scope: "fixture", library: library, root: try root(), transfer: transfer,
+            monitorConnectivity: false)
+        addTeardownBlock { @MainActor in
+            try await self.drainDownloadFixture(manager, gate: gate)
+        }
+        manager.updateConnectivity(isAllowed: true)
+        manager.download(item("playlist", kind: .playlist))
+        guard await gate.waitForStart() else {
+            XCTFail("Shared album artwork request did not start")
+            return
+        }
+        try await waitUntil(timeout: .seconds(15)) {
+            manager.isReady(first) && manager.isReady(second)
+        }
+        #if DEBUG
+            // Seed the first eligible reference while the provider response is held.
+            XCTAssertTrue(manager.retainsArtworkForTesting(first))
+        #endif
+        let task = try XCTUnwrap(manager.artworkTask)
+        manager.removeTrack(first)
+        XCTAssertFalse(manager.isReady(first))
+        XCTAssertTrue(manager.isReady(second))
+        XCTAssertEqual(manager.artworkBytes, 0)
+        await gate.resume()
+        try await waitForFixtureWork("shared cover commit", manager: manager) {
+            await task.value
+        }
+        let identity = try XCTUnwrap(manager.retainedArtworkIdentity(for: second))
+        XCTAssertEqual(manager.retainedArtworkIdentity(for: first.catalogArtworkItem), identity)
+        let policies = await library.artworkPolicies
+        XCTAssertEqual(policies.count, 1)
+        XCTAssertGreaterThan(manager.artworkBytes, 0)
+        manager.removeTrack(second)
+        XCTAssertEqual(manager.artworkBytes, 0)
+        XCTAssertNil(manager.retainedArtworkIdentity(for: first.catalogArtworkItem))
+        let removed = await manager.retainedArtwork(for: second)
+        XCTAssertNil(removed)
     }
 
     func testRemovedArtworkReferenceRejectsLateOptionalResponse() async throws {
@@ -5524,6 +8129,109 @@ final class FoundationDownloadsTests: XCTestCase {
         _ = await clearFixtureOwner(manager)
     }
 
+    func testSystemDeletionSupersedesPendingCollectionReacquisitionOnRelaunch() async throws {
+        try await checkSystemDeletionDuringReacquisition(cold: true)
+    }
+
+    func testSystemDeletionDuringLeaseVerificationPreservesNewerExclusion() async throws {
+        try await checkSystemDeletionDuringReacquisition(cold: false)
+    }
+
+    private func checkSystemDeletionDuringReacquisition(cold: Bool) async throws {
+        let storage = try root()
+        let scope = "system-deletion"
+        let directory = FoundationDownloadStorage.directory(scope: scope, root: storage)
+        try FoundationDownloadStorage.prepare(directory)
+        let playlist = item("collection", kind: .playlist)
+        let removed = item("external")
+        let retained = item("retained")
+        let tracks = [removed, retained, removed]
+        let bytes = Data("retained synthetic audio".utf8)
+        let local = directory.appendingPathComponent("retained.mp3")
+        try bytes.write(to: local)
+        try FoundationDownloadStorage.protect(local)
+        let package = FoundationNativeDownloadPackage(
+            nativeURL: directory.appendingPathComponent("issued.movpkg"),
+            bookmark: Data("synthetic pinned identity".utf8), sessionIdentifier: "synthetic")
+        var manifest = FoundationDownloadManifest()
+        // This is the persisted shape after Download Again, before the playlist expands.
+        manifest.owners = [
+            .init(
+                id: "playlist:" + playlist.id, item: FoundationStoredDownloadItem(playlist),
+                tracks: tracks.map(FoundationStoredDownloadItem.init), paused: false,
+                expanded: false, reacquiresExcludedTracks: true),
+            .init(
+                id: "track:" + removed.id, item: FoundationStoredDownloadItem(removed),
+                tracks: [FoundationStoredDownloadItem(removed)], paused: false, expanded: true,
+                requestedQuality: .aac192, systemManaged: true),
+        ]
+        manifest.files[retained.id] = .init(
+            name: local.lastPathComponent, bytes: Int64(bytes.count),
+            digest: try FoundationDownloadStorage.digest(local))
+        manifest.files[removed.id] = .init(
+            name: "native.movpkg", bytes: 1, digest: "", nativePackage: package)
+        try FoundationDownloadStorage.save(manifest, directory: directory)
+
+        let gate = DownloadGate()
+        let existence = NativeDownloadVerificationFixture()
+        if !cold { existence.makeAvailable() }
+        let library = DownloadsLibrary(tracks: tracks)
+        let manager = FoundationDownloads(
+            scope: scope, library: library, root: storage, transfer: transfer,
+            monitorConnectivity: false, nativeTransfer: intentOnlyNativeTransfer,
+            nativeRetirement: { _, _ in [] },
+            nativeResolution: { package, _ in
+                existence.available ? .available(package.nativeURL) : .provenMissing
+            },
+            verifyReacquisitionFiles: { files, _ in
+                if !cold { await gate.wait() }
+                return files
+            },
+            verifyInventoryFiles: { files, _ in
+                files.filter { $0.value.nativePackage == nil || existence.available }
+            })
+        try await waitUntil { !manager.isLoading }
+        XCTAssertEqual(manager.isReady(removed), !cold)
+        let lease = try await manager.playbackResource(for: retained, allowsRemoteFallback: false)
+        #if FOUNDATION_ISOLATED_TEST_HOST
+            let nativeLease =
+                cold
+                ? nil
+                : try manager.isolatedAcquireNativePlaybackLease(
+                    trackID: removed.id)
+        #endif
+        addTeardownBlock { @MainActor in
+            await gate.resume()
+            #if FOUNDATION_ISOLATED_TEST_HOST
+                await nativeLease?.release()
+            #endif
+            await lease.release()
+            try await self.drainDownloadFixture(manager, gate: gate)
+        }
+        manager.updateConnectivity(isAllowed: true)
+        if !cold {
+            guard await gate.waitForStart() else { return XCTFail("Verification never entered") }
+            existence.makeUnavailable()
+            manager.reconcilePlaylists(afterForeground: true)
+            XCTAssertFalse(manager.isReady(removed))
+            await gate.resume()
+        }
+        try await waitUntil { manager.owners.first?.state == .ready }
+        let saved = try FoundationDownloadStorage.load(directory: directory)
+        XCTAssertTrue(saved.excludedTrackIDs?.contains(removed.id) == true)
+        XCTAssertNil(saved.files[removed.id])
+        XCTAssertNil(saved.owners.first?.reacquiresExcludedTracks)
+        XCTAssertEqual(manager.knownCollectionTracks(for: playlist).map(\.id), tracks.map(\.id))
+        XCTAssertEqual(manager.browseTracks(for: playlist).map(\.id), [retained.id])
+        XCTAssertEqual(manager.availability(for: playlist), .partial(ready: 1, total: 3))
+        XCTAssertEqual(manager.availability(for: removed), .unavailable)
+        XCTAssertEqual(try Data(contentsOf: lease.url), bytes)
+        let transfers = await library.downloadSourceIDs
+        let native = await library.nativeProposalIDs
+        XCTAssertTrue(transfers.isEmpty)
+        XCTAssertTrue(native.isEmpty)
+    }
+
     func testLaterTrackRemovalCancelsPendingReacquisitionAndPreservesNewestExclusion() async throws
     {
         let track = item("track")
@@ -5691,23 +8399,48 @@ final class FoundationDownloadsTests: XCTestCase {
         showDuplicates = false
         XCTAssertEqual(manager.downloadedSongs.map(\.id), ["first"])
         XCTAssertEqual(manager.localCatalogItems(kind: .track).map(\.id), ["first"])
+        XCTAssertEqual(
+            manager.localCatalogItems(kind: .track),
+            manager.localCatalogItems().filter { $0.kind == .track })
+        XCTAssertEqual(
+            manager.localSearch(query: "synthetic", kind: .track).items.map(\.id), ["first"])
         XCTAssertEqual(manager.browseTracks(for: album).map(\.id), ["first"])
         XCTAssertEqual(manager.owners.first?.tracks.count, 2)
         XCTAssertTrue(manager.isReady(alternate))
         XCTAssertEqual(manager.storageBytes, bytes)
         showDuplicates = true
         XCTAssertEqual(manager.downloadedSongs.map(\.id), ["first", "alternate"])
+        XCTAssertEqual(manager.localCatalogItems(kind: .track).map(\.id), ["first", "alternate"])
+        XCTAssertEqual(
+            manager.localCatalogItems(kind: .track),
+            manager.localCatalogItems().filter { $0.kind == .track })
+        XCTAssertEqual(
+            manager.localSearch(query: "synthetic", kind: .track).items.map(\.id),
+            ["alternate", "first"])
+        manager.removeTrack(first)
+        XCTAssertFalse(manager.isReady(first))
+        XCTAssertTrue(manager.isReady(alternate))
+        XCTAssertEqual(manager.localCatalogItems(kind: .track).map(\.id), ["alternate"])
+        XCTAssertEqual(
+            manager.localCatalogItems(kind: .track),
+            manager.localCatalogItems().filter { $0.kind == .track })
+        XCTAssertEqual(
+            manager.localSearch(query: "synthetic", kind: .track).items.map(\.id), ["alternate"])
         _ = await manager.clearAccount()
+        XCTAssertTrue(manager.localCatalogItems().isEmpty)
+        XCTAssertTrue(manager.localCatalogItems(kind: .track).isEmpty)
+        XCTAssertTrue(manager.localSearch(query: "synthetic", kind: .track).items.isEmpty)
     }
 
     /// Load real verified fixture files while retaining distinct metadata occurrences per owner.
     private func catalogFixture(
         owners: [(FoundationItem, [FoundationItem])], ready: [FoundationItem],
+        rootOverride: URL? = nil,
         projectTracks: @escaping @MainActor ([FoundationItem], String?) -> [FoundationItem] = {
             items, _ in items
         }
     ) async throws -> FoundationDownloads {
-        let directory = try root()
+        let directory = try rootOverride ?? root()
         let account = FoundationDownloadStorage.directory(scope: "fixture", root: directory)
         try FoundationDownloadStorage.prepare(account)
         var manifest = FoundationDownloadManifest()
@@ -5738,6 +8471,228 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertNil(manager.errorMessage)
         return manager
     }
+
+    #if DEBUG
+        func testRetainedArtworkPrefilterUsesAlbumIdentityAndPreservesKindAndSource() async throws {
+            let album = item("cover:é", kind: .album)
+            var alias = item(album.id)
+            alias.album = .init(id: "another", title: "Other")
+            var track = item("late-song")
+            track.album = .init(id: "cover:e\u{301}", title: "Album")
+            let owner = item("art-filter", kind: .playlist)
+            let manager = try await catalogFixture(
+                owners: [(owner, [alias, track])], ready: [alias, track])
+            XCTAssertTrue(manager.retainsArtworkForTesting(track))
+            XCTAssertTrue(manager.retainsArtworkForTesting(album))
+            XCTAssertTrue(manager.retainsArtworkForTesting(alias))
+            XCTAssertFalse(manager.retainsArtworkForTesting(item(album.id, kind: .artist)))
+            var foreign = track
+            foreign.catalogSource = try .jellyfin(scope: String(repeating: "a", count: 64))
+            foreign.album?.catalogSource = try .jellyfin(scope: String(repeating: "b", count: 64))
+            XCTAssertFalse(manager.retainsArtworkForTesting(foreign))
+            manager.removeTrack(track)
+            XCTAssertFalse(manager.retainsArtworkForTesting(album))
+            XCTAssertTrue(manager.retainsArtworkForTesting(alias))
+        }
+
+        func testArtworkReferencesBoundedScopedAndLiveAcrossSharedExclusions() async throws {
+            var tracks: [FoundationItem] = []
+            for index in 0..<70 {
+                var track = item("reference-\(index)")
+                track.album = .init(id: "art-\(index)", title: "Cover")
+                tracks.append(track)
+            }
+            var shared = item("shared-reference")
+            shared.album = tracks[0].album
+            tracks.append(shared)
+            var oversized = item("oversized-reference")
+            oversized.album = .init(id: String(repeating: "x", count: 1_025), title: "Cover")
+            tracks.append(oversized)
+            let owner = item("art-owner", kind: .playlist)
+            let manager = try await catalogFixture(
+                owners: [(owner, tracks)], ready: [tracks[0], shared])
+            XCTAssertTrue(manager.retainsArtworkForTesting(oversized))
+            XCTAssertEqual(manager.artworkReferenceCountForTesting, 0)
+            for track in tracks.prefix(70) {
+                XCTAssertTrue(manager.retainsArtworkForTesting(track))
+                XCTAssertLessThanOrEqual(manager.artworkReferenceCountForTesting, 64)
+            }
+            XCTAssertGreaterThan(manager.artworkReferenceCountForTesting, 0)
+            XCTAssertTrue(manager.retainsArtworkForTesting(owner))
+            XCTAssertTrue(manager.retainsArtworkForTesting(tracks[0]))
+            XCTAssertFalse(manager.retainsArtworkForTesting(item("art-0", kind: .artist)))
+            XCTAssertFalse(manager.retainsArtworkForTesting(item("unrelated")))
+            manager.removeTrack(tracks[0])
+            XCTAssertTrue(manager.retainsArtworkForTesting(tracks[0]))
+            manager.removeTrack(shared)
+            XCTAssertFalse(manager.retainsArtworkForTesting(tracks[0]))
+            XCTAssertTrue(manager.retainsArtworkForTesting(tracks[1]))
+            manager.remove(ownerID: "playlist:art-owner")
+            XCTAssertFalse(manager.retainsArtworkForTesting(owner))
+            XCTAssertFalse(manager.retainsArtworkForTesting(tracks[1]))
+            let other = try await catalogFixture(owners: [(owner, [shared])], ready: [shared])
+            XCTAssertTrue(other.retainsArtworkForTesting(shared))
+            XCTAssertFalse(manager.retainsArtworkForTesting(shared))
+            let cleared = await clearFixtureOwner(other)
+            XCTAssertTrue(cleared)
+            XCTAssertEqual(other.artworkReferenceCountForTesting, 0)
+        }
+
+        func testArtworkReferencesDropOnReexpansionAndOwnerWriteback() async throws {
+            let song = artworkTrack("shared")
+            let playlist = item("expansion", kind: .playlist)
+            let manager = try await catalogFixture(owners: [(playlist, [song])], ready: [song])
+            XCTAssertTrue(manager.retainsArtworkForTesting(song))
+            XCTAssertEqual(manager.artworkReferenceCountForTesting, 1)
+            manager.cancel(ownerID: "playlist:expansion")
+            XCTAssertEqual(manager.artworkReferenceCountForTesting, 0)
+            XCTAssertTrue(manager.retainsArtworkForTesting(song))
+            manager.downloadAgain(playlist)
+            XCTAssertFalse(manager.retainsArtworkForTesting(song))
+            XCTAssertFalse(manager.retainsArtworkForTesting(playlist))
+        }
+    #endif
+
+    func testDerivedMembershipKeepsVisibilityReadinessAndCanonicalMembershipLive() async throws {
+        let album = item("live-album", kind: .album)
+        var first = item("live-first")
+        first.album = .init(id: album.id, title: album.title)
+        var second = item("live-second")
+        second.album = first.album
+        var remote = item("live-remote")
+        remote.album = first.album
+        var includesTracks = true
+        let manager = try await catalogFixture(
+            owners: [(item("live-owner", kind: .playlist), [first, second])],
+            ready: [first, second],
+            projectTracks: { tracks, _ in
+                includesTracks ? tracks : []
+            })
+        // Warm raw derived membership, then change only the reversible projection.
+        XCTAssertEqual(manager.knownCollectionTracks(for: album), [first, second])
+        XCTAssertEqual(manager.availability(for: album), .partial(ready: 2, total: 2))
+        includesTracks = false
+        XCTAssertEqual(manager.availability(for: album), .unavailable)
+        includesTracks = true
+        XCTAssertEqual(manager.availability(for: album), .partial(ready: 2, total: 2))
+        // Saved and loaded sources outrank an already-warm derived membership.
+        manager.rememberCollection(album, tracks: [first, remote], complete: true)
+        XCTAssertEqual(manager.availability(for: album), .partial(ready: 1, total: 2))
+        let canonical = manager.collectionModel(for: album)
+        await canonical.load(.refresh) { _ in .init(items: [remote], nextStartIndex: nil) }
+        XCTAssertEqual(manager.availability(for: album), .unavailable)
+        await canonical.load(.refresh) { _ in .init(items: [first], nextStartIndex: nil) }
+        XCTAssertEqual(manager.availability(for: album), .ready)
+        // Actual readiness changes without changing canonical membership.
+        manager.removeTrack(first)
+        XCTAssertEqual(manager.availability(for: album), .unavailable)
+        let cleared = await clearFixtureOwner(manager)
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(manager.knownCollectionTracks(for: album).isEmpty)
+        XCTAssertEqual(manager.availability(for: album), .unavailable)
+    }
+
+    func testDerivedMembershipOwnerRemovalRollbackAndAccountIsolation() async throws {
+        let directory = try root()
+        var first = item("shared-member")
+        first.album = .init(id: "first-album", title: "First album")
+        first.artist = .init(id: "first-artist", title: "First artist")
+        var second = first
+        second.album = .init(id: "second-album", title: "Second album")
+        second.artist = .init(id: "second-artist", title: "Second artist")
+        let firstAlbum = item("first-album", kind: .album)
+        let secondAlbum = item("second-album", kind: .album)
+        let secondArtist = item("second-artist", kind: .artist)
+        let manager = try await catalogFixture(
+            owners: [
+                (item("first-owner", kind: .playlist), [first]),
+                (item("second-owner", kind: .playlist), [second]),
+            ], ready: [first],
+            rootOverride: directory)
+        XCTAssertEqual(manager.knownCollectionTracks(for: firstAlbum), [first])
+        XCTAssertEqual(manager.knownCollectionTracks(for: secondAlbum), [second])
+        XCTAssertEqual(manager.knownCollectionTracks(for: secondArtist), [second])
+        let manifestURL = FoundationDownloadStorage.directory(scope: "fixture", root: directory)
+            .appendingPathComponent("manifest.json")
+        let saved = try Data(contentsOf: manifestURL)
+        try FileManager.default.removeItem(at: manifestURL)
+        try FileManager.default.createDirectory(at: manifestURL, withIntermediateDirectories: false)
+        // Keep this fixture recoverable if an assertion or later read throws.
+        defer {
+            if (try? manifestURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                try? FileManager.default.removeItem(at: manifestURL)
+                try? saved.write(to: manifestURL, options: .atomic)
+            }
+        }
+        manager.remove(ownerID: "playlist:second-owner")
+        XCTAssertNotNil(manager.errorMessage)
+        XCTAssertEqual(manager.owners.count, 2)
+        XCTAssertEqual(manager.knownCollectionTracks(for: secondAlbum), [second])
+        XCTAssertEqual(manager.knownCollectionTracks(for: secondArtist), [second])
+        try FileManager.default.removeItem(at: manifestURL)
+        try saved.write(to: manifestURL, options: .atomic)
+        manager.remove(ownerID: "playlist:second-owner")
+        XCTAssertEqual(manager.owners.count, 1)
+        XCTAssertTrue(manager.knownCollectionTracks(for: secondAlbum).isEmpty)
+        XCTAssertTrue(manager.knownCollectionTracks(for: secondArtist).isEmpty)
+        XCTAssertEqual(manager.knownCollectionTracks(for: firstAlbum), [first])
+        let other = try await catalogFixture(
+            owners: [(item("other-owner", kind: .playlist), [second])], ready: [second])
+        XCTAssertEqual(other.knownCollectionTracks(for: secondAlbum), [second])
+        XCTAssertTrue(other.knownCollectionTracks(for: firstAlbum).isEmpty)
+        XCTAssertTrue(manager.knownCollectionTracks(for: secondAlbum).isEmpty)
+        let cleared = await clearFixtureOwner(manager)
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(manager.knownCollectionTracks(for: firstAlbum).isEmpty)
+        XCTAssertEqual(other.knownCollectionTracks(for: secondAlbum), [second])
+        let otherCleared = await clearFixtureOwner(other)
+        XCTAssertTrue(otherCleared)
+    }
+
+    #if DEBUG
+        func testRequestedDerivedMembershipCapsEmptyMissesAndKeepsUncachedFallbackCurrent()
+            async throws
+        {
+            var first = item("memo-first")
+            first.album = .init(id: "shared-group", title: "Shared album")
+            first.artist = .init(id: "shared-group", title: "Shared artist")
+            var second = item("memo-second")
+            second.album = .init(id: "other-group", title: "Other album")
+            second.artist = first.artist
+            let album = item("shared-group", kind: .album)
+            let artist = item("shared-group", kind: .artist)
+            let otherAlbum = item("other-group", kind: .album)
+            let manager = try await catalogFixture(
+                owners: [(item("memo-owner", kind: .playlist), [first, second])],
+                ready: [first, second])
+            XCTAssertEqual(manager.knownCollectionTracks(for: album), [first])
+            XCTAssertEqual(manager.knownCollectionTracks(for: artist), [first, second])
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 2)
+            for index in 0..<40 {
+                XCTAssertTrue(
+                    manager.knownCollectionTracks(
+                        for: item("memo-missing-\(index)", kind: .album)
+                    ).isEmpty)
+            }
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 32)
+            // A full memo must still return exact uncached data, without eviction.
+            XCTAssertEqual(manager.knownCollectionTracks(for: otherAlbum), [second])
+            XCTAssertEqual(manager.knownCollectionTracks(for: otherAlbum), [second])
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 32)
+            // Public cancel writes the same paused owner and invalidates raw values.
+            manager.cancel(ownerID: "playlist:memo-owner")
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 0)
+            XCTAssertEqual(manager.knownCollectionTracks(for: otherAlbum), [second])
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 1)
+            manager.remove(ownerID: "playlist:memo-owner")
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 0)
+            XCTAssertTrue(manager.knownCollectionTracks(for: otherAlbum).isEmpty)
+            let cleared = await clearFixtureOwner(manager)
+            XCTAssertTrue(cleared)
+            XCTAssertEqual(manager.derivedMembershipMemoEntryCountForTesting, 0)
+            XCTAssertTrue(manager.knownCollectionTracks(for: album).isEmpty)
+        }
+    #endif
 
     func testLocalCatalogKeepsFirstOccurrenceWithinEachRawMembershipGroup() async throws {
         var sharedA = item("shared")
@@ -5777,6 +8732,23 @@ final class FoundationDownloadsTests: XCTestCase {
         XCTAssertEqual(
             manager.localCatalogItems(kind: .artist).map(\.id), ["artist-a", "artist-b"])
         XCTAssertTrue(manager.localSearchItems(query: "Album B").contains { $0.id == "album-b" })
+        let albumA = item("album-a", kind: .album)
+        let albumB = item("album-b", kind: .album)
+        let artistA = item("artist-a", kind: .artist)
+        let artistB = item("artist-b", kind: .artist)
+        projections.removeAll()
+        XCTAssertEqual(
+            manager.itemsWithDownloadedMusic(in: [
+                albumA, albumB, albumB, artistA, artistB, item("absent", kind: .album),
+            ]), [albumA, albumB, albumB, artistA, artistB],
+            "Batch filtering must preserve every eligible candidate occurrence and its metadata")
+        let batchGroupB = try XCTUnwrap(projections.first { $0.0 == "album-b" }?.1)
+        XCTAssertEqual(batchGroupB.map(\.id), ["shared", "seed-b"])
+        XCTAssertEqual(batchGroupB.map(\.title), ["B first occurrence", "B seed"])
+        XCTAssertTrue(
+            projections.contains {
+                $0.0 == nil && $0.1.map(\.title) == ["B first occurrence", "B seed"]
+            }, "Batch artist membership must retain its raw-owner metadata, independently of Songs")
         XCTAssertEqual(manager.owners[2].tracks.first?.title, "B later occurrence")
         _ = await clearFixtureOwner(manager)
     }
@@ -5921,9 +8893,18 @@ private actor DownloadsLibrary: FoundationLibrary {
                 request: request, cleanupRequest: request, plan: plan,
                 base: base, itemID: item.id, deviceID: "fixture-device"))
     }
+    private(set) var nativeProposalIDs: [String] = []
+    private var nativeProposalGate: DownloadGate?
+    func setNativeProposalGate(_ gate: DownloadGate) { nativeProposalGate = gate }
+
     func nativeDownloadProposal(
         for item: FoundationItem, quality: FoundationDownloadQuality, allowsCellular: Bool
     ) async throws -> FoundationNativeDownloadProposal {
+        nativeProposalIDs.append(item.id)
+        if let gate = nativeProposalGate {
+            nativeProposalGate = nil
+            await gate.wait()
+        }
         // This fixture's nativeTransfer is injected; no URL is loaded or passed to AVFoundation.
         let plan = try FoundationDownloadConversionPlan(
             quality: quality, duration: 1, sourceID: "fixture-source", audioStreamIndex: 0)
@@ -6102,6 +9083,7 @@ nonisolated private final class NativeDownloadVerificationFixture: @unchecked Se
     var verifications: Int { lock.withLock { count } }
     var finished: Bool { lock.withLock { isFinished } }
     func makeAvailable() { lock.withLock { isAvailable = true } }
+    func makeUnavailable() { lock.withLock { isAvailable = false } }
     func recordVerification() { lock.withLock { count += 1 } }
     func finish() { lock.withLock { isFinished = true } }
 }
@@ -6457,3 +9439,197 @@ private actor DownloadFixtureRootRetention {
     private(set) var isRetained = false
     func retain() { isRetained = true }
 }
+
+#if os(macOS)
+    private nonisolated enum ActualStoragePressureFixture {
+        struct Snapshot: Sendable {
+            let capacity: UInt64
+            let available: UInt64
+            let device: Int32
+            let apfs: Bool
+        }
+        struct Fill: Sendable {
+            let bytes: Int
+            let errno: Int32
+            let milliseconds: Int
+        }
+        final class WriteEvidence: @unchecked Sendable {
+            private let lock = NSLock()
+            private var observed = false
+            var outOfSpace: Bool { lock.withLock { observed } }
+            func record(_ error: Error) { lock.withLock { observed = isOutOfSpace(error) } }
+        }
+        static func isOutOfSpace(_ error: Error) -> Bool {
+            var current = error as NSError
+            for _ in 0..<4 {
+                if current.domain == NSPOSIXErrorDomain && current.code == Int(ENOSPC) {
+                    return true
+                }
+                if current.domain == NSCocoaErrorDomain
+                    && current.code == NSFileWriteOutOfSpaceError
+                {
+                    return true
+                }
+                guard let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError else {
+                    break
+                }
+                current = underlying
+            }
+            return false
+        }
+        static func snapshot(_ url: URL) throws -> Snapshot {
+            var info = statfs()
+            guard url.path.withCString({ statfs($0, &info) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let apfs = withUnsafePointer(to: &info.f_fstypename) {
+                $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) == "apfs" }
+            }
+            return Snapshot(
+                capacity: UInt64(info.f_blocks) * UInt64(info.f_bsize),
+                available: UInt64(max(0, info.f_bavail)) * UInt64(info.f_bsize),
+                device: info.f_fsid.val.0, apfs: apfs)
+        }
+        static func fill(_ url: URL) throws -> Fill {
+            let start = ContinuousClock.now
+            let deadline = start.advanced(by: .seconds(60))
+            let descriptor = url.path.withCString {
+                open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            }
+            guard descriptor >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            defer { close(descriptor) }
+            let block = [UInt8](repeating: 0xa7, count: 1_024 * 1_024)
+            var total = 0
+            var size = block.count
+            while ContinuousClock.now < deadline, total + size <= 128 * 1_024 * 1_024 {
+                try Task.checkCancellation()
+                let written = block.withUnsafeBytes { write(descriptor, $0.baseAddress!, size) }
+                if written > 0 {
+                    total += written
+                    continue
+                }
+                let code = errno
+                if written < 0 && code == EINTR { continue }
+                if written < 0 && code == ENOSPC {
+                    if size > 4_096 {
+                        size = 4_096
+                        continue
+                    }
+                    let elapsed = start.duration(to: .now).components
+                    return Fill(
+                        bytes: total, errno: code,
+                        milliseconds: Int(
+                            elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        }
+    }
+#endif
+
+#if os(iOS) && !targetEnvironment(simulator)
+    private nonisolated enum PhysicalIOSStoragePressure {
+        struct Snapshot: Sendable {
+            let capacity: UInt64
+            let available: UInt64
+        }
+        struct Fill: Sendable {
+            let bytes: UInt64
+            let code: Int32
+            let milliseconds: Int
+        }
+        static func machine() -> String {
+            var size = 0
+            guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 0, size < 256 else {
+                return ""
+            }
+            var buffer = [CChar](repeating: 0, count: size)
+            guard
+                buffer.withUnsafeMutableBytes({
+                    sysctlbyname("hw.machine", $0.baseAddress, &size, nil, 0)
+                }) == 0
+            else { return "" }
+            return buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        }
+        static func snapshot() throws -> Snapshot {
+            var info = statfs()
+            guard NSHomeDirectory().withCString({ statfs($0, &info) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return Snapshot(
+                capacity: UInt64(info.f_blocks) * UInt64(info.f_bsize),
+                available: UInt64(max(0, info.f_bavail)) * UInt64(info.f_bsize))
+        }
+        static func report(
+            stage: String, snapshot: Snapshot, bytes: UInt64 = 0, error: Int32 = 0,
+            milliseconds: Int = 0, writeCeilingBytes: UInt64 = 0,
+            requestedCeilingBytes: UInt64 = 0
+        ) {
+            var fields: [String: Any] = [
+                "stage": stage, "capacityBytes": snapshot.capacity,
+                "availableBytes": snapshot.available, "writtenBytes": bytes, "errno": error,
+                "milliseconds": milliseconds, "pid": getpid(),
+            ]
+            if writeCeilingBytes > 0 {
+                fields["writeCeilingBytes"] = writeCeilingBytes
+                fields["requestedCeilingBytes"] = requestedCeilingBytes
+                fields["reclamationAllowanceBytes"] = 2 * 1_024 * 1_024 * 1_024
+            }
+            if let data = try? JSONSerialization.data(
+                withJSONObject: fields, options: [.sortedKeys]),
+                let text = String(data: data, encoding: .utf8)
+            {
+                let line = Data(("VELACANTO_PHYSICAL_PRESSURE " + text + "\n").utf8)
+                line.withUnsafeBytes { buffer in
+                    _ = write(STDOUT_FILENO, buffer.baseAddress, buffer.count)
+                }
+            }
+        }
+        static func fill(_ descriptor: Int32, ceiling: UInt64) throws -> Fill {
+            let start = ContinuousClock.now
+            // The measured spare device has about 95 GB free. This bounds one
+            // capacity workload; it is not a playback or latency acceptance threshold.
+            let deadline = start.advanced(by: .seconds(600))
+            var nextProgress = start.advanced(by: .seconds(10))
+            let block = [UInt8](repeating: 0xa7, count: 1_024 * 1_024)
+            var written: UInt64 = 0
+            var size = block.count
+            while ContinuousClock.now < deadline, written + UInt64(size) <= ceiling {
+                try Task.checkCancellation()
+                let count = block.withUnsafeBytes { write(descriptor, $0.baseAddress!, size) }
+                if count > 0 {
+                    written += UInt64(count)
+                    let now = ContinuousClock.now
+                    if now >= nextProgress {
+                        let elapsed = start.duration(to: now).components
+                        report(
+                            stage: "filling", snapshot: try snapshot(), bytes: written,
+                            milliseconds: Int(
+                                elapsed.seconds * 1_000 + elapsed.attoseconds
+                                    / 1_000_000_000_000_000))
+                        nextProgress = now.advanced(by: .seconds(10))
+                    }
+                    continue
+                }
+                let code = errno
+                if count < 0 && code == EINTR { continue }
+                if count < 0 && code == ENOSPC {
+                    if size > 4_096 {
+                        size = 4_096
+                        continue
+                    }
+                    let elapsed = start.duration(to: .now).components
+                    return Fill(
+                        bytes: written, code: code,
+                        milliseconds: Int(
+                            elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
+                }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        }
+    }
+#endif

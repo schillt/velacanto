@@ -338,6 +338,164 @@ final class FoundationAlbumTrackPolicyTests: XCTestCase {
         XCTAssertEqual(tracks.map(\.discNumber), discs)
     }
 
+    @MainActor
+    func testLearnedCurrentKeysRespectMetadataOverridesAndUnicodeEquivalence() {
+        let actions = FoundationLibraryActions(
+            sourceScope: "current-key-fixture", read: { _ in nil }, write: { _, _ in },
+            mutateFavorite: { _, _ in })
+        defer { actions.invalidate() }
+        let canonical = item("canonical", title: "Éclair — Live", disc: 1)
+        let copy = item("copy", title: canonical.title, disc: 1)
+        actions.observeTrackCopies([canonical, copy])
+        let learned = actions.trackVisibilityRevision
+        actions.observeTrackCopies([copy, canonical, copy])
+        XCTAssertEqual(actions.trackVisibilityRevision, learned)
+        XCTAssertEqual(actions.visibleTrackSourceIndices([copy, canonical]), [1])
+        var renamed = copy
+        renamed.title = "Other Song"
+        var otherAlbum = copy
+        otherAlbum.album = .init(id: "other-album", title: "Other Album")
+        var otherTrack = copy
+        otherTrack.trackNumber = 2
+        var otherDisc = copy
+        otherDisc.discNumber = 2
+        for changed in [renamed, otherAlbum, otherTrack, otherDisc] {
+            let previous = actions.trackVisibilityRevision
+            actions.observeTrackCopies([changed])
+            XCTAssertEqual(actions.trackVisibilityRevision, previous + 1)
+            actions.observeTrackCopies([changed])
+            XCTAssertEqual(actions.trackVisibilityRevision, previous + 1)
+            XCTAssertEqual(actions.visibleTracks([changed, canonical]), [changed, canonical])
+        }
+        var decomposed = copy
+        decomposed.title = "E\u{301}clair — Live"
+        XCTAssertEqual(decomposed.title, canonical.title)
+        XCTAssertFalse(decomposed.title.utf8.elementsEqual(canonical.title.utf8))
+        var folded = copy
+        folded.title = "eclair live"
+        var defaultDisc = copy
+        defaultDisc.discNumber = nil
+        for equivalent in [decomposed, folded, defaultDisc] {
+            XCTAssertEqual(actions.visibleTrackSourceIndices([equivalent, canonical]), [1])
+        }
+        let overrideActions = FoundationLibraryActions(
+            sourceScope: "current-key-override-fixture", read: { _ in nil }, write: { _, _ in },
+            mutateFavorite: { _, _ in })
+        defer { overrideActions.invalidate() }
+        overrideActions.observeTrackCopies([canonical, copy], albumID: "observed-override")
+        // The retained canonical item's raw album differs from its observed key's album.
+        XCTAssertEqual(overrideActions.visibleTrackSourceIndices([copy, canonical]), [0])
+        XCTAssertEqual(
+            overrideActions.visibleTrackSourceIndices(
+                [copy, canonical], albumID: "observed-override"), [1]
+        )
+    }
+
+    @MainActor
+    func testNilCurrentKeysKeepEligibilityFallbackSeparateAndAvailabilityOrderStable() {
+        var showDuplicates = false
+        let actions = FoundationLibraryActions(
+            sourceScope: "nil-current-key-fixture", read: { _ in nil }, write: { _, _ in },
+            showDuplicateAlbumTracks: { showDuplicates }, mutateFavorite: { _, _ in })
+        defer { actions.invalidate() }
+        let canonical = item("canonical", disc: 1)
+        let copy = item("copy", disc: 1)
+        actions.observeTrackCopies([canonical, copy])
+        var missingTrack = canonical
+        missingTrack.trackNumber = nil
+        var zeroTrack = canonical
+        zeroTrack.trackNumber = 0
+        var zeroDisc = canonical
+        zeroDisc.discNumber = 0
+        var emptyTitle = canonical
+        emptyTitle.title = " !!! "
+        var missingAlbum = canonical
+        missingAlbum.album = nil
+        let wrongKind = FoundationItem(
+            id: canonical.id, title: canonical.title, subtitle: canonical.subtitle,
+            kind: .album, duration: canonical.duration, album: canonical.album,
+            trackNumber: canonical.trackNumber, discNumber: canonical.discNumber)
+        for current in [missingTrack, zeroTrack, zeroDisc, emptyTitle, missingAlbum, wrongKind] {
+            var calls: [String] = []
+            XCTAssertEqual(
+                actions.visibleTrackSourceIndices(
+                    [current, copy],
+                    isAvailable: {
+                        calls.append($0.id)
+                        return $0.id == copy.id
+                    }), [0, 1])
+            XCTAssertEqual(calls, [canonical.id, copy.id])
+        }
+        var overrideCalls: [String] = []
+        XCTAssertEqual(
+            actions.visibleTrackSourceIndices(
+                [canonical, copy], albumID: " \n ",
+                isAvailable: {
+                    overrideCalls.append($0.id)
+                    return $0.id == copy.id
+                }), [0, 1])
+        XCTAssertEqual(overrideCalls, [canonical.id, copy.id])
+        let other = item("other", title: "Other Song", track: 2, disc: 1)
+        var repeated = copy
+        repeated.playlistEntryID = "repeated-occurrence"
+        let raw = [canonical, other, copy, repeated]
+        var selectionCalls: [String] = []
+        let selected = actions.visibleTrackSourceIndices(
+            raw,
+            isAvailable: {
+                selectionCalls.append($0.id)
+                return $0.id == copy.id
+            })
+        XCTAssertEqual(selected, [2, 1, 3])
+        XCTAssertEqual(selected.map { raw[$0] }, [copy, other, repeated])
+        XCTAssertEqual(
+            selectionCalls, [canonical.id, copy.id, canonical.id, copy.id, canonical.id, copy.id])
+        showDuplicates = true
+        var bypassCalls = 0
+        XCTAssertEqual(
+            actions.visibleTrackSourceIndices(
+                [copy, canonical, copy],
+                isAvailable: { _ in
+                    bypassCalls += 1
+                    return false
+                }), [0, 1, 2])
+        XCTAssertEqual(bypassCalls, 0)
+        showDuplicates = false
+        XCTAssertTrue(actions.visibleTracks([copy]).isEmpty)
+        actions.invalidate()
+        XCTAssertEqual(actions.visibleTracks([copy]), [copy])
+    }
+
+    @MainActor
+    func testKnownKeyWithoutCanonicalEntryStillSelectsReadyRawOccurrencesAtCapacity() {
+        let actions = FoundationLibraryActions(
+            sourceScope: "current-key-capacity-fixture", read: { _ in nil }, write: { _, _ in },
+            mutateFavorite: { _, _ in })
+        defer { actions.invalidate() }
+        let limit = FoundationLibraryActions.maximumCollectionTracks
+        actions.observeTrackCopies(
+            (0..<limit).map {
+                item("bound-\($0)", title: "Bound \($0)", track: $0 + 1, disc: 1)
+            })
+        let unavailable = item("late-unavailable", title: "Late Song", track: limit + 1, disc: 1)
+        let ready = item("late-ready", title: "Late Song", track: limit + 1, disc: 1)
+        let other = item("next-slot", title: "Next Song", track: limit + 2, disc: 1)
+        var repeated = ready
+        repeated.playlistEntryID = "second-occurrence"
+        actions.observeTrackCopies([unavailable, ready])
+        let raw = [unavailable, other, ready, repeated]
+        var calls: [String] = []
+        let indices = actions.visibleTrackSourceIndices(
+            raw,
+            isAvailable: {
+                calls.append($0.id)
+                return $0.id == ready.id
+            })
+        XCTAssertEqual(indices, [2, 1, 3])
+        XCTAssertEqual(indices.map { raw[$0] }, [ready, other, repeated])
+        XCTAssertEqual(calls, [unavailable.id, ready.id])
+    }
+
     private func item(
         _ id: String, title: String = "Synthetic Song", album: String? = "album",
         track: Int? = 1, disc: Int? = nil

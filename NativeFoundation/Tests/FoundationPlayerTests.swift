@@ -10,6 +10,931 @@ final class FoundationPlayerTests: XCTestCase {
     private let track = FoundationItem(
         id: "synthetic", title: "", subtitle: "", kind: .track, duration: nil)
 
+    #if os(iOS)
+        private typealias SessionConfiguration = FoundationPlaybackSessionActivation.Configuration
+
+        private enum ConfigurationProbeFailure: Error, Equatable {
+            case configure, activate
+        }
+
+        @MainActor
+        private final class ConfigurationProbe {
+            var configuration: SessionConfiguration
+            var events: [String] = []
+            var configured: [SessionConfiguration] = []
+            var activationCalls = 0
+            var configurationFails = false
+            var configurationFailsAfterMutation = false
+            var results: [Result<Bool, ConfigurationProbeFailure>] = [.success(true)]
+            var epoch: FoundationPlaybackSessionActivation.ConfigurationEpoch?
+            var duringConfigure: (() -> Void)?
+            var duringActivate: (() -> Void)?
+
+            init(_ configuration: SessionConfiguration = .desired) {
+                self.configuration = configuration
+            }
+
+            func run() async throws -> Bool {
+                try await FoundationPlaybackSessionActivation.perform(
+                    epoch: epoch,
+                    readConfiguration: {
+                        self.events.append("read")
+                        return self.configuration
+                    },
+                    configure: { desired in
+                        self.events.append("configure")
+                        self.configured.append(desired)
+                        if self.configurationFails { throw ConfigurationProbeFailure.configure }
+                        self.configuration = desired
+                        self.duringConfigure?()
+                        if self.configurationFailsAfterMutation {
+                            throw ConfigurationProbeFailure.configure
+                        }
+                    },
+                    activate: {
+                        self.events.append("activate")
+                        self.activationCalls += 1
+                        self.duringActivate?()
+                        guard self.activationCalls <= self.results.count else {
+                            throw ConfigurationProbeFailure.activate
+                        }
+                        return try self.results[self.activationCalls - 1].get()
+                    })
+            }
+        }
+
+        func testPlaybackSessionMatchingConfigurationSkipsSetterButStillActivates() async throws {
+            let probe = ConfigurationProbe()
+            let result = try await probe.run()
+            XCTAssertTrue(result)
+            XCTAssertEqual(probe.configured.count, 0)
+            XCTAssertEqual(probe.activationCalls, 1)
+            XCTAssertEqual(probe.events, ["read", "activate"])
+        }
+
+        func testPlaybackSessionFreshConfigurationReusesResumeAndRepairsLaterDrift() async throws {
+            let probe = ConfigurationProbe(
+                .init(category: .ambient, mode: .default, policy: .default, options: []))
+            probe.results = [.success(true), .success(true), .success(true)]
+            let first = try await probe.run()
+            let resumed = try await probe.run()
+            XCTAssertTrue(first && resumed)
+            XCTAssertEqual(probe.configured, [.desired])
+            XCTAssertEqual(probe.activationCalls, 2)
+            XCTAssertEqual(probe.events, ["read", "configure", "activate", "read", "activate"])
+
+            // No cached configured flag may hide an external/native configuration reset.
+            probe.configuration = .init(
+                category: .playback, mode: .default, policy: .longFormAudio,
+                options: [.mixWithOthers])
+            let afterDrift = try await probe.run()
+            XCTAssertTrue(afterDrift)
+            XCTAssertEqual(probe.configured, [.desired, .desired])
+            XCTAssertEqual(probe.activationCalls, 3)
+            XCTAssertEqual(Array(probe.events.suffix(3)), ["read", "configure", "activate"])
+        }
+
+        func testPlaybackSessionEveryConfigurationMismatchIsRepairedBeforeActivation() async throws
+        {
+            let mismatches: [SessionConfiguration] = [
+                .init(category: .ambient, mode: .default, policy: .longFormAudio, options: []),
+                .init(category: .playback, mode: .spokenAudio, policy: .longFormAudio, options: []),
+                .init(category: .playback, mode: .default, policy: .default, options: []),
+                .init(
+                    category: .playback, mode: .default, policy: .longFormAudio,
+                    options: [.mixWithOthers]),
+                .init(
+                    category: .playback, mode: .default, policy: .longFormAudio,
+                    options: .init(rawValue: 1 << 30)),
+            ]
+            for configuration in mismatches {
+                let probe = ConfigurationProbe(configuration)
+                let result = try await probe.run()
+                XCTAssertTrue(result)
+                XCTAssertEqual(probe.configured, [.desired])
+                XCTAssertEqual(probe.configuration, .desired)
+                XCTAssertEqual(probe.activationCalls, 1)
+                XCTAssertEqual(probe.events, ["read", "configure", "activate"])
+            }
+        }
+
+        func testPlaybackSessionConfigurationFailureNeverAttemptsActivation() async {
+            let original = SessionConfiguration(
+                category: .ambient, mode: .default, policy: .default, options: [])
+            let probe = ConfigurationProbe(original)
+            probe.configurationFails = true
+            do {
+                _ = try await probe.run()
+                XCTFail("Configuration failure must propagate")
+            } catch {
+                XCTAssertEqual(error as? ConfigurationProbeFailure, .configure)
+            }
+            XCTAssertEqual(probe.configuration, original)
+            XCTAssertEqual(probe.configured, [.desired])
+            XCTAssertEqual(probe.activationCalls, 0)
+            XCTAssertEqual(probe.events, ["read", "configure"])
+        }
+
+        func testPlaybackSessionActivationDeclineAndErrorPropagateWithoutRetry() async throws {
+            let original = SessionConfiguration(
+                category: .ambient, mode: .default, policy: .default, options: [])
+            let declined = ConfigurationProbe(original)
+            declined.results = [.success(false)]
+            let result = try await declined.run()
+            XCTAssertFalse(result)
+            XCTAssertEqual(declined.configured, [.desired])
+            XCTAssertEqual(declined.activationCalls, 1)
+            XCTAssertEqual(declined.events, ["read", "configure", "activate"])
+
+            let failed = ConfigurationProbe(original)
+            failed.results = [.failure(.activate)]
+            do {
+                _ = try await failed.run()
+                XCTFail("Activation error must propagate")
+            } catch {
+                XCTAssertEqual(error as? ConfigurationProbeFailure, .activate)
+            }
+            XCTAssertEqual(failed.configured, [.desired])
+            XCTAssertEqual(failed.activationCalls, 1)
+            XCTAssertEqual(failed.events, ["read", "configure", "activate"])
+        }
+
+        func testPlaybackSessionLaterExplicitActivationRemainsAvailableAfterFailure() async throws {
+            let probe = ConfigurationProbe()
+            probe.results = [.failure(.activate), .success(true)]
+            do {
+                _ = try await probe.run()
+                XCTFail("First activation error must propagate")
+            } catch {
+                XCTAssertEqual(error as? ConfigurationProbeFailure, .activate)
+            }
+            XCTAssertEqual(probe.activationCalls, 1, "No automatic retry")
+            let result = try await probe.run()
+            XCTAssertTrue(result)
+            XCTAssertEqual(probe.configured.count, 0)
+            XCTAssertEqual(probe.activationCalls, 2)
+            XCTAssertEqual(probe.events, ["read", "activate", "read", "activate"])
+        }
+
+        func testPlaybackSessionPartiallyAppliedConfigurationFailureForcesNextMatchingAttempt()
+            async throws
+        {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true), .success(true)]
+            let initial = try await probe.run()
+            XCTAssertTrue(initial)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured.count, 1)
+
+            probe.configuration = .init(
+                category: .ambient, mode: .default, policy: .default, options: [])
+            probe.configurationFailsAfterMutation = true
+            do {
+                _ = try await probe.run()
+                XCTFail("A partially applied setter error must propagate")
+            } catch {
+                XCTAssertEqual(error as? ConfigurationProbeFailure, .configure)
+            }
+            XCTAssertEqual(
+                probe.configuration, .desired,
+                "The throwing setter already changed the public getters")
+            XCTAssertTrue(
+                epoch.requiresConfiguration,
+                "Setter failure must invalidate a previously configured epoch")
+            XCTAssertEqual(probe.configured.count, 2)
+            XCTAssertEqual(probe.activationCalls, 1, "A throwing setter cannot activate")
+
+            probe.configurationFailsAfterMutation = false
+            let retried = try await probe.run()
+            XCTAssertTrue(retried)
+            XCTAssertEqual(
+                probe.configured.count, 3,
+                "Matching getters cannot suppress explicit retry after a setter error")
+            XCTAssertEqual(probe.activationCalls, 2)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(Array(probe.events.suffix(3)), ["read", "configure", "activate"])
+
+            let resumed = try await probe.run()
+            XCTAssertTrue(resumed)
+            XCTAssertEqual(
+                probe.configured.count, 3,
+                "Successful retry restores the same epoch; do not rotate it on each setter attempt")
+            XCTAssertEqual(probe.activationCalls, 3)
+            XCTAssertEqual(Array(probe.events.suffix(2)), ["read", "activate"])
+        }
+
+        func testPlaybackSessionFirstNativeEpochForcesOneConfigurationWhenMatching() async throws {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true)]
+            XCTAssertTrue(epoch.requiresConfiguration)
+            let first = try await probe.run()
+            XCTAssertTrue(first)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured, [.desired])
+            XCTAssertEqual(probe.activationCalls, 1)
+
+            let resumed = try await probe.run()
+            XCTAssertTrue(resumed)
+            XCTAssertEqual(probe.configured, [.desired])
+            XCTAssertEqual(probe.activationCalls, 2)
+            XCTAssertEqual(probe.events, ["read", "configure", "activate", "read", "activate"])
+        }
+
+        func testPlaybackSessionResetInvalidatesWithoutActionsUntilNextExplicitAttempt()
+            async throws
+        {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true), .success(true)]
+            let initial = try await probe.run()
+            XCTAssertTrue(initial)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            let events = probe.events
+
+            epoch.invalidate()
+            epoch.invalidate()
+            XCTAssertTrue(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.events, events)
+            XCTAssertEqual(probe.configured.count, 1, "Reset cannot reconfigure automatically")
+            XCTAssertEqual(probe.activationCalls, 1, "Reset cannot activate or resume playback")
+
+            let afterReset = try await probe.run()
+            let laterResume = try await probe.run()
+            XCTAssertTrue(afterReset && laterResume)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured, [.desired, .desired])
+            XCTAssertEqual(probe.activationCalls, 3)
+            XCTAssertEqual(
+                probe.events,
+                [
+                    "read", "configure", "activate", "read", "configure", "activate", "read",
+                    "activate",
+                ])
+        }
+
+        func testPlaybackSessionFailedResetConfigurationStaysPendingForExplicitRetry() async throws
+        {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true)]
+            let initial = try await probe.run()
+            XCTAssertTrue(initial)
+            epoch.invalidate()
+            probe.configurationFails = true
+            do {
+                _ = try await probe.run()
+                XCTFail("Failed post-reset configuration must propagate")
+            } catch {
+                XCTAssertEqual(error as? ConfigurationProbeFailure, .configure)
+            }
+            XCTAssertTrue(epoch.requiresConfiguration)
+            XCTAssertEqual(
+                probe.configuration, .desired, "Matching getters cannot consume reset invalidation")
+            XCTAssertEqual(probe.configured.count, 2)
+            XCTAssertEqual(probe.activationCalls, 1)
+
+            probe.configurationFails = false
+            let retried = try await probe.run()
+            XCTAssertTrue(retried)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured, [.desired, .desired, .desired])
+            XCTAssertEqual(probe.activationCalls, 2)
+        }
+
+        func testPlaybackSessionResetDuringConfigurationCannotBeClearedByOlderSuccess() async throws
+        {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true)]
+            probe.duringConfigure = { epoch.invalidate() }
+            probe.duringActivate = {
+                XCTAssertTrue(
+                    epoch.requiresConfiguration,
+                    "Old setter success cannot restore a newer reset epoch")
+            }
+            let first = try await probe.run()
+            XCTAssertTrue(first)
+            XCTAssertTrue(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured.count, 1)
+            XCTAssertEqual(probe.activationCalls, 1)
+
+            probe.duringConfigure = nil
+            probe.duringActivate = nil
+            let retried = try await probe.run()
+            XCTAssertTrue(retried)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured, [.desired, .desired])
+            XCTAssertEqual(probe.activationCalls, 2)
+        }
+
+        func testPlaybackSessionResetDuringActivationSurvivesOlderCompletion() async throws {
+            let epoch = FoundationPlaybackSessionActivation.ConfigurationEpoch()
+            let probe = ConfigurationProbe()
+            probe.epoch = epoch
+            probe.results = [.success(true), .success(true), .success(true)]
+            probe.duringActivate = {
+                XCTAssertFalse(
+                    epoch.requiresConfiguration,
+                    "Mark successful configuration before awaiting activation")
+                epoch.invalidate()
+            }
+            let first = try await probe.run()
+            XCTAssertTrue(first)
+            XCTAssertTrue(
+                epoch.requiresConfiguration,
+                "Older activation completion cannot clear a newer reset")
+            XCTAssertEqual(probe.activationCalls, 1)
+
+            probe.duringActivate = nil
+            let afterReset = try await probe.run()
+            let resumed = try await probe.run()
+            XCTAssertTrue(afterReset && resumed)
+            XCTAssertFalse(epoch.requiresConfiguration)
+            XCTAssertEqual(probe.configured, [.desired, .desired])
+            XCTAssertEqual(probe.activationCalls, 3)
+        }
+    #endif
+
+    func testNewQueueReusesVisibleProjectionAndKeepsRepeatedOccurrences() {
+        for refreshDuringObservation in [false, true] {
+            let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+            defer { player.stop() }
+            var projections = [[String]]()
+            var publications = [[UUID]]()
+            player.configureTrackProjection(
+                project: { items in
+                    if !items.isEmpty { projections.append(items.compactMap(\.playlistEntryID)) }
+                    return items
+                },
+                observe: { [weak player] items in
+                    if refreshDuringObservation, !items.isEmpty { player?.refreshTrackVisibility() }
+                })
+            let observation = player.$queue.dropFirst().sink { publications.append($0.map(\.id)) }
+            defer { observation.cancel() }
+            player.setQueue([track, track, track, track], selectedIndex: 1)
+            let ids = player.persistedQueue.map(\.id)
+            XCTAssertEqual(Set(ids).count, 3)
+            XCTAssertEqual(player.selectedEntryID, ids.first)
+            XCTAssertEqual(player.upcoming.map(\.id), Array(ids.dropFirst()))
+            XCTAssertEqual(publications, [ids])
+            // Resolve the requested suffix, then publish the installed queue once.
+            let expected = ids.map(\.uuidString)
+            XCTAssertEqual(projections, [expected, expected])
+            player.refreshTrackVisibility()
+            XCTAssertEqual(projections, [expected, expected, expected])
+            XCTAssertEqual(publications, [ids])
+        }
+    }
+
+    func testNewQueuePublishesHiddenSelectionInOrderAfterRetainedHistory() throws {
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        defer { player.stop() }
+        player.configureTrackProjection(project: { Array($0.prefix(1)) })
+        player.setQueue([track, track], selectedIndex: 0)
+        let history = try XCTUnwrap(player.selectedEntryID)
+        var publications = [[UUID]]()
+        let observation = player.$queue.dropFirst().sink { publications.append($0.map(\.id)) }
+        defer { observation.cancel() }
+        player.setQueue([track, track], selectedIndex: 0)
+        let current = try XCTUnwrap(player.selectedEntryID)
+        XCTAssertNotEqual(current, history)
+        XCTAssertEqual(publications, [[history, current]])
+        XCTAssertEqual(player.persistedQueue.count, 3)
+        XCTAssertEqual(player.history.map(\.id), [history])
+        XCTAssertTrue(player.upcoming.isEmpty)
+        let snapshot = FoundationPlaybackSnapshot(player: player)
+        XCTAssertEqual(snapshot.entries.map(\.id), player.persistedQueue.map(\.id))
+        XCTAssertEqual(snapshot.selectedEntryID, current)
+        player.configureTrackProjection(project: { $0 })
+        XCTAssertEqual(player.queue.map(\.id), player.persistedQueue.map(\.id))
+    }
+
+    func testInitialSavedQueueProjectsOnceAndPublishesDuplicateInOrder() {
+        for revisionDuringObservation in [false, true] {
+            let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+            defer { player.stop() }
+            let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+            let ids = entries.map(\.id)
+            let snapshot = FoundationPlaybackSnapshot(
+                entries: entries, selectedEntryID: ids[1], shuffleEnabled: true, repeatMode: .all)
+            var calls = 0
+            var events: [String] = []
+            var subscriptions = Set<AnyCancellable>()
+            player.configureTrackProjection(
+                project: { items in
+                    if !items.isEmpty {
+                        calls += 1
+                        XCTAssertEqual(items.compactMap(\.playlistEntryID), ids.map(\.uuidString))
+                    }
+                    return items
+                },
+                observe: { [weak player] items in
+                    guard !items.isEmpty else { return }
+                    events.append("observe")
+                    if revisionDuringObservation { player?.refreshTrackVisibility() }
+                })
+            player.$selectedEntryID.dropFirst().sink { id in
+                events.append(id == nil ? "clear" : "select")
+                if let id { XCTAssertEqual(id, ids[1]) }
+            }.store(in: &subscriptions)
+            player.$queue.dropFirst().sink { queue in
+                events.append("queue")
+                XCTAssertEqual(queue.map(\.id), ids)
+            }.store(in: &subscriptions)
+            player.sessionChanged.sink { events.append("session") }.store(in: &subscriptions)
+            XCTAssertTrue(player.restoreSavedSession(snapshot, position: 17))
+            XCTAssertEqual(events, ["clear", "observe", "queue", "select", "session"])
+            XCTAssertEqual(calls, 1)
+            XCTAssertEqual(player.history.map(\.id), [ids[0]])
+            XCTAssertEqual(player.upcoming.map(\.id), [ids[2]])
+            XCTAssertEqual(player.selectedEntryID, ids[1])
+            XCTAssertEqual(player.savedPlaybackPosition, 17)
+            XCTAssertEqual(player.state, .paused)
+            XCTAssertNil(player.selectionTask)
+            player.refreshTrackVisibility()
+            XCTAssertEqual(calls, 2)
+            XCTAssertEqual(events.count, 5)
+            subscriptions.removeAll()
+        }
+    }
+
+    func testInitialSavedQueueAddsHiddenSelectionAfterPublishingVisibleHistory() {
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        defer { player.stop() }
+        let entries = (0..<4).map { _ in FoundationQueueEntry(item: track) }
+        let ids = entries.map(\.id)
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: ids[2], shuffleEnabled: false, repeatMode: .off)
+        var events: [String] = []
+        var queues: [[UUID]] = []
+        var subscriptions = Set<AnyCancellable>()
+        player.configureTrackProjection(
+            project: { items in
+                items.filter {
+                    $0.playlistEntryID == ids[0].uuidString
+                        || $0.playlistEntryID == ids[3].uuidString
+                }
+            },
+            observe: { [weak player] _ in player?.refreshTrackVisibility() })
+        player.$selectedEntryID.dropFirst().sink { id in
+            events.append(id == nil ? "clear" : "select")
+        }.store(in: &subscriptions)
+        player.$queue.dropFirst().sink { queue in
+            events.append("queue")
+            queues.append(queue.map(\.id))
+        }.store(in: &subscriptions)
+        player.sessionChanged.sink { events.append("session") }.store(in: &subscriptions)
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 12))
+        XCTAssertEqual(events, ["clear", "queue", "select", "queue", "session"])
+        XCTAssertEqual(queues, [[ids[0], ids[3]], [ids[0], ids[2], ids[3]]])
+        XCTAssertEqual(player.persistedQueue.map(\.id), ids)
+        XCTAssertEqual(player.history.map(\.id), [ids[0]])
+        XCTAssertEqual(player.upcoming.map(\.id), [ids[3]])
+        XCTAssertEqual(player.selectedEntryID, ids[2])
+        XCTAssertEqual(player.savedPlaybackPosition, 12)
+        subscriptions.removeAll()
+        // A later visibility change must still rebuild from every raw occurrence.
+        player.configureTrackProjection(project: { $0 })
+        XCTAssertEqual(player.queue.map(\.id), ids)
+        XCTAssertEqual(player.history.map(\.id), Array(ids.prefix(2)))
+    }
+
+    func testRestoredPreviousRestartsSavedOccurrenceWithoutResolvingOrAutoplay() {
+        let item = FoundationItem(
+            id: "restored-previous", title: "Synthetic", subtitle: "", kind: .track, duration: 20)
+        let entries = (0..<3).map { _ in FoundationQueueEntry(item: item) }
+        for index in [0, 1] {
+            for position in [3.001, 7.0] {
+                let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+                defer { player.stop() }
+                let snapshot = FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: entries[index].id,
+                    shuffleEnabled: false, repeatMode: .off)
+                XCTAssertTrue(player.restoreSavedSession(snapshot, position: position))
+                player.previous()
+                XCTAssertEqual(player.selectedEntryID, entries[index].id)
+                XCTAssertEqual(player.savedPlaybackPosition, 0)
+                XCTAssertEqual(player.elapsed, 0)
+                XCTAssertFalse(player.wantsPlayback)
+                XCTAssertEqual(player.state, .paused)
+                XCTAssertNil(player.selectionTask)
+                XCTAssertNil(player.nativePlayer.currentItem)
+                XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+            }
+        }
+    }
+
+    func
+        testExplicitAppSelectionKeepsAutoplayAndRetiredSavedPositionCannotRestartAnotherOccurrence()
+    {
+        let entries = (0..<3).map { _ in FoundationQueueEntry(item: track) }
+        for action in ["select", "next", "previous"] {
+            let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+            defer { player.stop() }
+            XCTAssertTrue(
+                player.restoreSavedSession(
+                    FoundationPlaybackSnapshot(
+                        entries: entries, selectedEntryID: entries[1].id,
+                        shuffleEnabled: false, repeatMode: .off), position: 7))
+            // Ordinary replacement retires the saved position before a different occurrence acts.
+            player.restoreSession(
+                FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: entries[2].id,
+                    shuffleEnabled: false, repeatMode: .all))
+            XCTAssertNil(player.restoredSessionPresentationPosition)
+            switch action {
+            case "select": player.select(entries[1].id)
+            case "next": player.next()
+            default: player.previous()
+            }
+            XCTAssertEqual(player.selectedEntryID, entries[action == "next" ? 0 : 1].id)
+            XCTAssertTrue(player.wantsPlayback, "Explicit app selection keeps existing autoplay")
+            XCTAssertNotNil(player.selectionTask)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+    }
+
+    func testPausedHandoffPreviousRestartsMatchingDeferredPositionWithoutResolution() {
+        let entries = (0..<2).map { _ in FoundationQueueEntry(item: track) }
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        defer { player.stop() }
+        XCTAssertTrue(
+            player.continueSession(
+                FoundationPlaybackSnapshot(
+                    entries: entries, selectedEntryID: entries[1].id,
+                    shuffleEnabled: false, repeatMode: .off), position: 7, wasPlaying: false))
+        player.previous()
+        XCTAssertEqual(player.selectedEntryID, entries[1].id)
+        XCTAssertEqual(player.savedPlaybackPosition, 0)
+        XCTAssertFalse(player.wantsPlayback)
+        XCTAssertNil(player.selectionTask)
+        XCTAssertNil(player.nativePlayer.currentItem)
+    }
+
+    func testSavedPlaybackRestoresPositionPausedAndResumesTheSameDuplicateOccurrence() async throws
+    {
+        let tone = FoundationTestTones.items[0]
+        let file = try XCTUnwrap(try FoundationTestTones.resolve(tone))
+        let entries = (0..<3).map { _ in FoundationQueueEntry(item: tone) }
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[1].id,
+            shuffleEnabled: true, repeatMode: .all)
+        let resolver = SavedSessionResolutionProbe(file: file)
+        var activations = 0
+        let player = FoundationPlayer(
+            resolve: { _ in try await resolver.resolve() },
+            activateSession: { activations += 1 }, deactivateSession: {})
+        player.nativePlayer.volume = 0
+        defer { player.stop() }
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        XCTAssertEqual(player.state, .paused)
+        XCTAssertFalse(player.wantsPlayback)
+        XCTAssertEqual(player.elapsed, 3)
+        XCTAssertEqual(player.savedPlaybackPosition, 3)
+        XCTAssertNil(player.nativePlayer.currentItem)
+        XCTAssertNil(player.selectionTask)
+        XCTAssertEqual(activations, 0)
+        let before = await resolver.calls
+        XCTAssertEqual(before, 0)
+        let playing = expectation(description: "Saved session starts after its native seek")
+        let state = player.$state.filter { $0 == .playing }.first().sink { _ in playing.fulfill() }
+        player.play()
+        let result = await XCTWaiter.fulfillment(of: [playing], timeout: 10)
+        state.cancel()
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(player.nativePlayer.currentTime().seconds, 3, accuracy: 0.5)
+        XCTAssertEqual(player.selectedEntryID, entries[1].id)
+        XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        XCTAssertTrue(player.shuffleEnabled)
+        XCTAssertEqual(player.repeatMode, .all)
+        XCTAssertEqual(activations, 1)
+    }
+
+    func testNaturalSuccessorPublishesFreshPositionBeforeReplacingExhaustedItem() async throws {
+        let tone = FoundationTestTones.items[0]
+        let file = try XCTUnwrap(try FoundationTestTones.resolve(tone))
+        for mode in [FoundationPlayer.RepeatMode.off, .one, .all] {
+            let entries = [FoundationQueueEntry(item: tone), FoundationQueueEntry(item: tone)]
+            let start = mode == .all ? 1 : 0
+            let successor = mode == .off ? 1 : 0
+            let queue = FoundationPlaybackSnapshot(
+                entries: entries, selectedEntryID: entries[start].id, shuffleEnabled: false,
+                repeatMode: mode)
+            let player = FoundationPlayer(
+                resolve: { _ in file }, activateSession: {}, deactivateSession: {})
+            player.nativePlayer.volume = 0
+            defer { player.stop() }
+            XCTAssertTrue(player.restoreSavedSession(queue, position: 6.5))
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+                UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = FoundationPlaybackSessionStore(
+                scope: String(repeating: "a", count: 64), root: root)
+            let writer = FoundationPlaybackSessionPersistence(store: store)
+            let published = XCTestExpectation(description: "Native successor published: \(mode)")
+            // Capture the same full publication as FoundationApp. No later checkpoint may
+            // hide the value that a relaunch immediately after this write would restore.
+            player.play()
+            let subscription = player.sessionChanged.first().sink {
+                XCTAssertNotNil(player.nativePlayer.currentItem)
+                XCTAssertGreaterThan(player.nativePlayer.currentTime().seconds, 7)
+                let position = player.savedPlaybackPosition
+                XCTAssertEqual(position, 0, "Published exhausted time for \(mode) before disk I/O")
+                writer.submitSnapshot(
+                    FoundationPlaybackSnapshot(player: player),
+                    position: position)
+                published.fulfill()
+            }
+            let result = await XCTWaiter.fulfillment(of: [published], timeout: 12)
+            subscription.cancel()
+            let outcome = await writer.retireAndDrain().value
+            XCTAssertEqual(outcome, .saved)
+            XCTAssertEqual(result, .completed)
+            let record = try XCTUnwrap(store.loadRecord())
+            XCTAssertEqual(record.snapshot.selectedEntryID, entries[successor].id)
+            XCTAssertEqual(record.snapshot.entries.map(\.id), entries.map(\.id))
+            XCTAssertEqual(record.snapshot.repeatMode, mode)
+            XCTAssertTrue(player.restoreSavedSession(record.snapshot, position: record.position))
+            XCTAssertEqual(player.state, .paused)
+            XCTAssertEqual(player.elapsed, 0, "Exhausted native clock leaked into \(mode)")
+        }
+    }
+
+    func testSavedPositionValidationLegacyDefaultAndNearEndDoNotReplaceQueue() {
+        let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[0].id,
+            shuffleEnabled: false, repeatMode: .off)
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        defer { player.stop() }
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: nil))
+        XCTAssertEqual(player.elapsed, 0)
+        for position in [-1, .nan, .infinity, Double(Int64.max)] {
+            XCTAssertFalse(player.restoreSavedSession(snapshot, position: position))
+            XCTAssertEqual(player.selectedEntryID, entries[0].id)
+            XCTAssertEqual(player.persistedQueue.map(\.id), entries.map(\.id))
+        }
+        XCTAssertEqual(FoundationPlayer.savedResumePosition(8, duration: 8), 7.5)
+        XCTAssertEqual(FoundationPlayer.savedResumePosition(500, duration: 8), 7.5)
+        XCTAssertEqual(FoundationPlayer.savedResumePosition(0.1, duration: 0.2), 0)
+        XCTAssertEqual(FoundationPlayer.savedResumePosition(3, duration: nil), 3)
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        let changed = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[1].id,
+            shuffleEnabled: false, repeatMode: .off)
+        player.restoreSession(changed)
+        XCTAssertEqual(
+            player.elapsed, 0, "An ordinary/Handoff restore retires local restart intent")
+        XCTAssertEqual(player.selectedEntryID, entries[1].id)
+    }
+
+    func testUnavailableSavedSourceRetainsItsPositionForExplicitRetry() async throws {
+        let tone = FoundationTestTones.items[0]
+        let file = try XCTUnwrap(try FoundationTestTones.resolve(tone))
+        let entry = FoundationQueueEntry(item: tone)
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false, repeatMode: .off)
+        let resolver = SavedSessionResolutionProbe(file: file, failures: 1)
+        let player = FoundationPlayer(
+            resolve: { _ in try await resolver.resolve() }, activateSession: {},
+            deactivateSession: {})
+        player.nativePlayer.volume = 0
+        defer { player.stop() }
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        let failed = expectation(description: "Unavailable saved media reports failure")
+        let failure = player.$state.filter { $0 == .failed }.first().sink { _ in failed.fulfill() }
+        player.play()
+        let unavailable = await XCTWaiter.fulfillment(of: [failed], timeout: 5)
+        failure.cancel()
+        XCTAssertEqual(unavailable, .completed)
+        XCTAssertEqual(player.savedPlaybackPosition, 3)
+        XCTAssertEqual(player.selectedEntryID, entry.id)
+        XCTAssertEqual(player.persistedQueue.map(\.id), [entry.id])
+        XCTAssertFalse(player.wantsPlayback)
+        let playing = expectation(description: "Explicit retry seeks before starting")
+        let success = player.$state.filter { $0 == .playing }.first().sink { _ in playing.fulfill()
+        }
+        player.play()
+        let retried = await XCTWaiter.fulfillment(of: [playing], timeout: 10)
+        success.cancel()
+        XCTAssertEqual(retried, .completed)
+        XCTAssertEqual(player.nativePlayer.currentTime().seconds, 3, accuracy: 0.5)
+        XCTAssertEqual(player.selectedEntryID, entry.id)
+        let calls = await resolver.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testSupersededSavedSeekCannotStartOrRepositionANewerOccurrence() async throws {
+        let tone = FoundationTestTones.items[0]
+        let file = try XCTUnwrap(try FoundationTestTones.resolve(tone))
+        let entries = [FoundationQueueEntry(item: tone), FoundationQueueEntry(item: tone)]
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[0].id,
+            shuffleEnabled: false, repeatMode: .off)
+        let probe = SavedSessionSeekProbe()
+        let player = FoundationPlayer(
+            resolve: { _ in file }, activateSession: {}, deactivateSession: {},
+            startPlayback: { native in
+                native.play()
+                probe.starts += 1
+                probe.unexpectedStart?.fulfill()
+            },
+            seekForContinuation: { _, target, completion in
+                probe.target = target.seconds
+                probe.completion = completion
+                probe.entered.fulfill()
+            })
+        player.nativePlayer.volume = 0
+        defer { player.stop() }
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        player.play()
+        let seeking = await XCTWaiter.fulfillment(of: [probe.entered], timeout: 5)
+        XCTAssertEqual(seeking, .completed)
+        guard seeking == .completed else { return }
+        XCTAssertEqual(probe.target, 3)
+        XCTAssertEqual(probe.starts, 0)
+        let playing = expectation(description: "New occurrence starts normally")
+        let state = player.$state.filter { $0 == .playing }.first().sink { _ in playing.fulfill() }
+        player.select(entries[1].id)
+        let selected = await XCTWaiter.fulfillment(of: [playing], timeout: 10)
+        state.cancel()
+        XCTAssertEqual(selected, .completed)
+        guard selected == .completed else { return }
+        let starts = probe.starts
+        let unexpected = expectation(description: "Old resume cannot start playback again")
+        unexpected.isInverted = true
+        probe.unexpectedStart = unexpected
+        try XCTUnwrap(probe.completion)(true)
+        let obsolete = await XCTWaiter.fulfillment(of: [unexpected], timeout: 0.2)
+        XCTAssertEqual(obsolete, .completed)
+        XCTAssertEqual(probe.starts, starts)
+        XCTAssertEqual(player.selectedEntryID, entries[1].id)
+        XCTAssertLessThan(player.nativePlayer.currentTime().seconds, 2)
+    }
+
+    func testPausedSavedSeekAndPauseCheckpointImmediatelyWithoutPeriodicPausedWrites() {
+        let entry = FoundationQueueEntry(item: track)
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false, repeatMode: .off)
+        let player = FoundationPlayer(resolve: { _ in throw CancellationError() })
+        defer { player.stop() }
+        XCTAssertTrue(player.restoreSavedSession(snapshot, position: 3))
+        var checkpoints: [Double] = []
+        let subscription = player.sessionCheckpointRequested.sink {
+            if let position = player.savedPlaybackPosition { checkpoints.append(position) }
+        }
+        defer { subscription.cancel() }
+        player.checkpointPlaybackSession(force: false)
+        XCTAssertTrue(checkpoints.isEmpty)
+        player.seek(to: 4, entryID: entry.id)
+        XCTAssertEqual(checkpoints, [4])
+        player.pause()
+        XCTAssertEqual(checkpoints, [4, 4])
+        XCTAssertEqual(player.selectedEntryID, entry.id)
+        XCTAssertNil(player.nativePlayer.currentItem)
+    }
+
+    func testCheckpointScheduleHasFiveSecondCadenceAndImmediateExplicitBoundaries() {
+        var schedule = FoundationPlayer.CheckpointSchedule()
+        let first = UUID()
+        let second = UUID()
+        XCTAssertTrue(schedule.admit(occurrence: first, now: 0, force: false))
+        XCTAssertFalse(schedule.admit(occurrence: first, now: 4.999, force: false))
+        XCTAssertTrue(schedule.admit(occurrence: first, now: 5, force: false))
+        XCTAssertTrue(schedule.admit(occurrence: first, now: 5.1, force: true))
+        XCTAssertFalse(schedule.admit(occurrence: first, now: 10, force: false))
+        XCTAssertTrue(schedule.admit(occurrence: second, now: 10, force: false))
+        XCTAssertFalse(schedule.admit(occurrence: second, now: .nan, force: true))
+        XCTAssertTrue(schedule.admit(occurrence: second, now: 15, force: false))
+    }
+
+    func testSavedSessionCheckpointBindsRevisionOccurrenceAndScopeAndCannotRecreateCleanup()
+        async throws
+    {
+        let scope = String(repeating: "a", count: 64)
+        let otherScope = String(repeating: "b", count: 64)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[0].id,
+            shuffleEnabled: false, repeatMode: .off)
+        let store = FoundationPlaybackSessionStore(scope: scope, root: root)
+        let record = try XCTUnwrap(store.saveRecord(snapshot, position: 1))
+        XCTAssertTrue(store.saveCheckpoint(record, occurrence: entries[0].id, position: 3))
+        XCTAssertEqual(try store.loadRecord()?.position, 3)
+        XCTAssertFalse(store.saveCheckpoint(record, occurrence: entries[1].id, position: 7))
+        XCTAssertFalse(store.saveCheckpoint(record, occurrence: entries[0].id, position: .nan))
+        let refreshed = try XCTUnwrap(store.saveRecord(snapshot, position: 2))
+        XCTAssertNotEqual(record.revision, refreshed.revision)
+        XCTAssertEqual(try store.loadRecord()?.position, 2, "Old revision sidecar is ignored")
+        XCTAssertFalse(
+            FoundationPlaybackSessionStore(scope: otherScope, root: root)
+                .saveCheckpoint(record, occurrence: entries[0].id, position: 7))
+        let values = try store.checkpointFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+        let attributes = try FileManager.default.attributesOfItem(atPath: store.checkpointFile.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let cleared = await FoundationPlaybackSessionStore.clearScope(scope, root: root)
+        XCTAssertTrue(cleared)
+        XCTAssertFalse(store.saveCheckpoint(refreshed, occurrence: entries[0].id, position: 9))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.directory.path))
+    }
+
+    func testLocalSessionEnvelopeRejectsForeignUnknownAndOversizeWithoutDeletingSavedQueue()
+        async throws
+    {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entry = FoundationQueueEntry(item: track)
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: [entry], selectedEntryID: entry.id, shuffleEnabled: false, repeatMode: .off)
+        let store = FoundationPlaybackSessionStore(scope: "synthetic-a", root: root)
+        _ = try XCTUnwrap(store.saveRecord(snapshot, position: 1))
+        let saved = try Data(contentsOf: store.file)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let replacements: [[String: Any]] = [
+            ["version": 99], ["localSessionVersion": 99],
+            ["localSessionScope": "synthetic-b"], ["localSessionPosition": -1],
+        ]
+        for replacement in replacements {
+            var invalid = object
+            for (key, value) in replacement { invalid[key] = value }
+            try JSONSerialization.data(withJSONObject: invalid).write(to: store.file)
+            XCTAssertThrowsError(try store.loadRecord())
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.file.path))
+        }
+        for key in ["localSessionVersion", "localSessionScope", "localSessionRevision"] {
+            var incomplete = object
+            incomplete.removeValue(forKey: key)
+            try JSONSerialization.data(withJSONObject: incomplete).write(to: store.file)
+            XCTAssertThrowsError(try store.loadRecord(), "Incomplete local record: \(key)")
+        }
+        try saved.write(to: store.file)
+        try Data("invalid checkpoint".utf8).write(to: store.checkpointFile)
+        XCTAssertEqual(try store.loadRecord()?.position, 1)
+        XCTAssertEqual(try store.loadRecord()?.checkpointFailed, true)
+        let legacy = try JSONEncoder().encode(snapshot)
+        try legacy.write(to: store.file)
+        let loaded = try XCTUnwrap(store.loadRecord())
+        XCTAssertTrue(loaded.wasLegacy)
+        XCTAssertNil(loaded.position)
+        XCTAssertEqual(loaded.snapshot.entries.map(\.id), [entry.id])
+        try Data(repeating: 32, count: FoundationPlaybackSessionStore.maximumBytes + 1)
+            .write(to: store.file)
+        XCTAssertThrowsError(try store.loadRecord())
+        try saved.write(to: store.file)
+        var huge = track
+        huge.title = String(repeating: "T", count: FoundationPlaybackSessionStore.maximumBytes)
+        let enormous = FoundationPlaybackSnapshot(
+            entries: [FoundationQueueEntry(id: entry.id, item: huge)], selectedEntryID: entry.id,
+            shuffleEnabled: false, repeatMode: .off)
+        XCTAssertNil(store.saveRecord(enormous, position: 3))
+        XCTAssertEqual(try Data(contentsOf: store.file), saved)
+    }
+
+    func testLocalRecordRemainsReadableAndRewritableByTheUnchangedLegacySnapshotCodec()
+        async throws
+    {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entries = [FoundationQueueEntry(item: track), FoundationQueueEntry(item: track)]
+        let snapshot = FoundationPlaybackSnapshot(
+            entries: entries, selectedEntryID: entries[1].id,
+            shuffleEnabled: true, repeatMode: .all)
+        let store = FoundationPlaybackSessionStore(scope: "synthetic-a", root: root)
+        let record = try XCTUnwrap(store.saveRecord(snapshot, position: 3))
+        XCTAssertTrue(store.saveCheckpoint(record, occurrence: entries[1].id, position: 4))
+        let bytes = try Data(contentsOf: store.file)
+        // This decoder/encoder is the actual unchanged 0.7 queue implementation,
+        // rather than a second schema or a test imitation of an old client.
+        let oldClient = try JSONDecoder().decode(FoundationPlaybackSnapshot.self, from: bytes)
+        XCTAssertTrue(oldClient.isValid)
+        XCTAssertEqual(oldClient.entries.map(\.id), entries.map(\.id))
+        XCTAssertEqual(oldClient.selectedEntryID, entries[1].id)
+        XCTAssertTrue(oldClient.shuffleEnabled)
+        XCTAssertEqual(oldClient.repeatMode, .all)
+        let oldBytes = try JSONEncoder().encode(oldClient)
+        let oldObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: oldBytes) as? [String: Any])
+        XCTAssertFalse(oldObject.keys.contains(where: { $0.hasPrefix("localSession") }))
+        try oldBytes.write(to: store.file, options: .atomic)
+        let reloaded = try XCTUnwrap(store.loadRecord())
+        XCTAssertTrue(reloaded.wasLegacy)
+        XCTAssertNil(reloaded.position, "An old-client rewrite retires its orphaned local sidecar")
+        XCTAssertEqual(reloaded.snapshot.entries.map(\.id), entries.map(\.id))
+    }
+
     private func requirePlayerTaskCompletion(
         _ task: Task<Void, Never>?, name: String, cleanup: @MainActor () async -> Void
     ) async -> Bool {
@@ -395,11 +1320,21 @@ final class FoundationPlayerTests: XCTestCase {
         XCTAssertNil(player.nativePlayer.currentItem)
     }
 
+    @MainActor
+    private final class ResolverGate {
+        var entries = 0
+    }
+
     func testCancelledLateResourceCannotReplaceSelectionAndReleasesItsLease() async throws {
+        let gate = ResolverGate()
         let resources = PlaybackResourceProbe()
         let player = FoundationPlayer(
             resolve: { _ in throw URLError(.unknown) },
-            resolveResource: { _ in try await resources.resolve() },
+            resolveResource: { _ in
+                // The live resolver reads main-actor connectivity before the downloads gate.
+                gate.entries += 1
+                return try await resources.resolve()
+            },
             makeItem: { _ in AVPlayerItem(asset: AVMutableComposition()) },
             activateSession: {}, deactivateSession: {}, startPlayback: { _ in })
         player.setQueue([track, track], selectedIndex: 0)
@@ -408,6 +1343,7 @@ final class FoundationPlayerTests: XCTestCase {
         player.next()
         let current = player.selectionTask
         try await resources.waitForCalls(2)
+        XCTAssertEqual(gate.entries, 2)
         await resources.succeed(1)
         guard
             await requirePlayerTaskCompletion(
@@ -1767,9 +2703,9 @@ final class FoundationPlayerTests: XCTestCase {
             ])
     }
 
-    private static func silentWAV() -> Data {
-        // Six seconds of 8 kHz, mono, signed 16-bit little-endian PCM.
-        let byteCount: UInt32 = 8_000 * 6 * 2
+    static func silentWAV(seconds: UInt32 = 6) -> Data {
+        // 8 kHz, mono, signed 16-bit little-endian PCM.
+        let byteCount: UInt32 = 8_000 * seconds * 2
         var data = Data()
         func append16(_ value: UInt16) {
             var littleEndian = value.littleEndian
@@ -3338,6 +4274,33 @@ private actor PlaybackResourceProbe {
             throw error
         }
     }
+}
+
+private actor SavedSessionResolutionProbe {
+    let file: URL
+    private(set) var calls = 0
+    private var failures: Int
+    init(file: URL, failures: Int = 0) {
+        self.file = file
+        self.failures = failures
+    }
+    func resolve() throws -> URL {
+        calls += 1
+        if failures > 0 {
+            failures -= 1
+            throw URLError(.notConnectedToInternet)
+        }
+        return file
+    }
+}
+
+@MainActor
+private final class SavedSessionSeekProbe {
+    let entered = XCTestExpectation(description: "Saved session reaches native seek")
+    var target: Double?
+    var completion: (@Sendable (Bool) -> Void)?
+    var starts = 0
+    var unexpectedStart: XCTestExpectation?
 }
 
 #if os(iOS)

@@ -130,6 +130,7 @@ actor FoundationCatalogComposition {
     struct Page: Sendable {
         let page: FoundationPage
         var state: State = .ready
+        var retained = false
     }
     private struct Slot {
         var snapshot: Snapshot
@@ -293,7 +294,7 @@ actor FoundationCatalogComposition {
             }
             current.snapshot.items = combined
             current.snapshot.nextStartIndex = result.page.nextStartIndex
-            current.snapshot.freshKeys = Set(newKeys)
+            current.snapshot.freshKeys = result.retained ? [] : Set(newKeys)
             current.snapshot.state =
                 result.state == .ready && current.snapshot.items.isEmpty
                 ? .empty : result.state

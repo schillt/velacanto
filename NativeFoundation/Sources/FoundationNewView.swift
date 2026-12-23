@@ -16,6 +16,9 @@ struct FoundationNewView<Profile: View>: View {
     let isActive: Bool
     @EnvironmentObject private var actions: FoundationLibraryActions
     @State private var isVisible = false
+    #if os(macOS)
+        @State private var visit = FoundationMacLibraryVisit()
+    #endif
     @State private var trackRevision = 0
     @State private var albumRevision = 0
     @State private var openedItem: FoundationItem?
@@ -48,11 +51,14 @@ struct FoundationNewView<Profile: View>: View {
         } action: { wide in
             hasWideViewport = wide
         }
+        #if os(macOS)
+            .onScrollPhaseChange { _, phase in visit.motion.setMoving(phase != .idle) }
+            .onChange(of: active && !connectivity.localOnly) { _, online in
+                if !online { visit.leave() }
+            }
+            .onDisappear { visit.leave() }
+        #endif
         .refreshable { requestRefresh() }
-        .foundationLibraryRefresh(
-            revision: actions.libraryRefreshRevision,
-            active: isActive && isVisible && !connectivity.localOnly
-        ) { requestRefresh() }
         .onChange(of: connectivity.successfulRetryRevision) { _, _ in
             guard isActive else { return }
             requestRefresh()
@@ -109,12 +115,12 @@ struct FoundationNewView<Profile: View>: View {
             guard active, !Task.isCancelled else { return }
             #if DEBUG
                 await FoundationTrace.withPage(origin: .new, page: .shelf) {
-                    await tracks.refreshVisible(allowsNetwork: !connectivity.localOnly) {
+                    await loadPreview(tracks) {
                         try await library.recentTracks(startIndex: $0)
                     }
                 }
             #else
-                await tracks.refreshVisible(allowsNetwork: !connectivity.localOnly) {
+                await loadPreview(tracks) {
                     try await library.recentTracks(startIndex: $0)
                 }
             #endif
@@ -194,12 +200,12 @@ struct FoundationNewView<Profile: View>: View {
             guard active, !Task.isCancelled else { return }
             #if DEBUG
                 await FoundationTrace.withPage(origin: .new, page: .shelf) {
-                    await albums.refreshVisible(allowsNetwork: !connectivity.localOnly) {
+                    await loadPreview(albums) {
                         try await library.recentAlbums(startIndex: $0)
                     }
                 }
             #else
-                await albums.refreshVisible(allowsNetwork: !connectivity.localOnly) {
+                await loadPreview(albums) {
                     try await library.recentAlbums(startIndex: $0)
                 }
             #endif
@@ -261,7 +267,7 @@ struct FoundationNewView<Profile: View>: View {
                     readySongIDs: connectivity.localOnly ? primaryGenres.readySongIDs : nil)
                 if groups.isEmpty {
                     Text(
-                        albums.isLoading && displayedAlbums.isEmpty
+                        albums.needsContentPlaceholder() && displayedAlbums.isEmpty
                             ? "Loading new music…"
                             : "No matching genres in this selection. Browse New Albums to explore more."
                     ).font(.subheadline).foregroundStyle(.secondary)
@@ -298,6 +304,16 @@ struct FoundationNewView<Profile: View>: View {
         .accessibilityIdentifier("new-music-by-genre")
     }
 
+    private func loadPreview(
+        _ model: FoundationBrowseModel, using loader: (Int) async throws -> FoundationPage
+    ) async {
+        #if os(macOS)
+            await visit.load(model, allowsNetwork: !connectivity.localOnly, using: loader)
+        #else
+            await model.refreshVisible(allowsNetwork: !connectivity.localOnly, using: loader)
+        #endif
+    }
+
     private func requestRefresh() {
         guard active, !connectivity.localOnly else { return }
         tracks.request(.refresh)
@@ -315,7 +331,8 @@ struct FoundationNewView<Profile: View>: View {
                 NavigationLink {
                     FoundationCatalogView(
                         title: title, model: model, library: library, player: player,
-                        isActive: isActive, showsTrackArtwork: true, loader: loader
+                        isActive: isActive, showsTrackArtwork: true,
+                        validatesOnActivation: true, loader: loader
                     )
                     #if os(iOS)
                         .toolbar(.visible, for: .navigationBar)
@@ -337,7 +354,7 @@ struct FoundationNewView<Profile: View>: View {
     @ViewBuilder private func sectionState(
         _ model: FoundationBrowseModel, retry: @escaping () -> Void
     ) -> some View {
-        if model.isLoading, model.items.isEmpty, !connectivity.localOnly {
+        if model.needsContentPlaceholder(), model.items.isEmpty, !connectivity.localOnly {
             FoundationLoadingPlaceholder(layout: model === albums ? .albumShelf : .rows)
         }
         if let error = model.errorMessage, !model.hasConnectionIssue, !connectivity.localOnly {
@@ -552,7 +569,7 @@ struct FoundationLibraryMostPlayedAlbums: View {
     @EnvironmentObject private var actions: FoundationLibraryActions
     @ObservedObject var model: FoundationBrowseModel
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     var refreshRevision = 0
     @State private var consumedRefreshRevision = 0
@@ -594,7 +611,7 @@ struct FoundationLibraryMostPlayedAlbums: View {
                 if connectivity.hasConnectionIssue || model.hasConnectionIssue {
                     FoundationOfflineNotice()
                 }
-                if model.isLoading, model.items.isEmpty, !connectivity.localOnly {
+                if model.needsContentPlaceholder(), model.items.isEmpty, !connectivity.localOnly {
                     FoundationLoadingPlaceholder(layout: .albumGrid)
                 }
                 if let error = model.errorMessage, !model.hasConnectionIssue,

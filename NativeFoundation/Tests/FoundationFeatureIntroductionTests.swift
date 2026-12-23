@@ -229,12 +229,20 @@ final class FoundationFeatureIntroductionTests: XCTestCase {
     }
 
     #if os(iOS)
-        func testStorageWalkthroughExplicitActionsRequireAACWithoutSubstitutingOriginal() {
+        func testStorageWalkthroughExplicitChoicesRespectOriginalSupport() {
+            let supportsOriginal = FoundationDownloadOptions.supportsManagedOriginal
+            #if DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+                XCTAssertFalse(supportsOriginal)
+            #endif
             let defaults = defaults()
             let preferences = FoundationPlaybackPreferences(defaults: defaults)
             FoundationIntroductionSystemStorageStep.setEnabled(true, preferences: preferences)
             XCTAssertEqual(preferences.downloadQuality, .original)
-            XCTAssertFalse(preferences.systemManagedDownloads)
+            XCTAssertEqual(preferences.systemManagedDownloads, supportsOriginal)
+            let original = FoundationPlaybackPreferences(defaults: defaults)
+            XCTAssertEqual(original.downloadQuality, .original)
+            XCTAssertEqual(original.systemManagedDownloads, supportsOriginal)
+            FoundationIntroductionSystemStorageStep.setEnabled(false, preferences: preferences)
             for quality in [FoundationDownloadQuality.aac320, .aac192, .aac128] {
                 FoundationIntroductionSystemStorageStep.chooseQuality(
                     quality, preferences: preferences)
@@ -249,6 +257,11 @@ final class FoundationFeatureIntroductionTests: XCTestCase {
                 FoundationIntroductionSystemStorageStep.chooseQuality(
                     .original, preferences: preferences)
                 XCTAssertEqual(preferences.downloadQuality, .original)
+                XCTAssertEqual(preferences.systemManagedDownloads, supportsOriginal)
+                let restoredOriginal = FoundationPlaybackPreferences(defaults: defaults)
+                XCTAssertEqual(restoredOriginal.downloadQuality, .original)
+                XCTAssertEqual(restoredOriginal.systemManagedDownloads, supportsOriginal)
+                FoundationIntroductionSystemStorageStep.setEnabled(false, preferences: preferences)
                 XCTAssertFalse(preferences.systemManagedDownloads)
             }
         }

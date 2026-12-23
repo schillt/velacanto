@@ -76,7 +76,7 @@
 		</dict>
 		<dict>
 			<key>FooterText</key>
-			<string>Manage new AAC downloads in Settings &gt; General &gt; iPhone Storage. Existing downloads remain in VelaCanto. Original requires this option to be off.</string>
+			<string>Open Downloaded Music &gt; New Download Options in VelaCanto to see supported quality and storage choices. For supported individual songs, managed Original needs VelaCanto open. MP3 and AAC decode to 16-bit stereo with peaks limited to full scale before lossless packaging. Turn management off for unchanged original files. Existing downloads and retries keep their original choices. Find managed downloads in Settings &gt; General &gt; iPhone or iPad Storage &gt; VelaCanto.</string>
 			<key>Title</key>
 			<string>Downloads</string>
 			<key>Type</key>

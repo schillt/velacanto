@@ -4,7 +4,7 @@ import SwiftUI
 struct FoundationGenreView: View {
     let genre: FoundationItem
     let library: any FoundationLibrary
-    @ObservedObject var player: FoundationPlayer
+    let player: FoundationPlayer
     let isActive: Bool
     @StateObject private var albums: FoundationBrowseModel
 
@@ -25,7 +25,7 @@ struct FoundationGenreView: View {
     var body: some View {
         FoundationCatalogView(
             title: genre.title, model: albums, library: library, player: player,
-            isActive: isActive
+            isActive: isActive, validatesOnActivation: true
         ) { try await library.albums(genreID: genre.id, startIndex: $0) }
     }
 }

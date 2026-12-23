@@ -12,6 +12,7 @@ if [ -e "$result_root" ]; then
   exit 2
 fi
 mkdir -p "$result_root"
+case_root=
 DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 export DEVELOPER_DIR
 source_guard() {
@@ -70,19 +71,19 @@ raise SystemExit(status if status >= 0 else 128 - status)
 PYBOUND
 }
 export_failure_evidence() {
-  if [ -d "$result_root/RootLyricsUI.xcresult" ]; then
-    run_bounded 30 "$result_root/export-tests.log" \
+  if [ -n "$case_root" ] && [ -d "$case_root/RootLyricsUI.xcresult" ]; then
+    run_bounded 30 "$case_root/export-tests.log" \
       "$DEVELOPER_DIR/usr/bin/xcresulttool" get test-results tests \
-      --path "$result_root/RootLyricsUI.xcresult" --format json || :
-    if [ -s "$result_root/export-tests.log" ]; then
-      cp "$result_root/export-tests.log" "$result_root/tests.json"
+      --path "$case_root/RootLyricsUI.xcresult" --format json || :
+    if [ -s "$case_root/export-tests.log" ]; then
+      cp "$case_root/export-tests.log" "$case_root/tests.json"
     fi
-    run_bounded 30 "$result_root/export-summary.log" \
+    run_bounded 30 "$case_root/export-summary.log" \
       "$DEVELOPER_DIR/usr/bin/xcresulttool" get test-results summary \
-      --path "$result_root/RootLyricsUI.xcresult" --format json || :
-    run_bounded 30 "$result_root/export-attachments.log" \
+      --path "$case_root/RootLyricsUI.xcresult" --format json || :
+    run_bounded 30 "$case_root/export-attachments.log" \
       "$DEVELOPER_DIR/usr/bin/xcresulttool" export attachments \
-      --path "$result_root/RootLyricsUI.xcresult" --output-path "$result_root/Attachments" || :
+      --path "$case_root/RootLyricsUI.xcresult" --output-path "$case_root/Attachments" || :
   fi
 }
 # Preserve structured results and real app captures even when xcodebuild/test verification fails.
@@ -167,23 +168,44 @@ qualified.write_bytes(plistlib.dumps(qualify(d)))
 (root / 'xctestrun-path').write_text(str(qualified))
 (root / 'raw-xctestrun-path').write_text(str(runs[0]))
 PY
-run_bounded 180 "$result_root/test.log" "$DEVELOPER_DIR/usr/bin/xcodebuild" \
-  -xctestrun "$(cat "$result_root/xctestrun-path")" \
-  -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
-  -only-testing:VelacantoRootLyricsUITests/FoundationRootLyricsRetirementUITests/testActualRootSignOutRetiresHeldLyricsWithoutChangingSelectedOccurrence \
-  -resultBundlePath "$result_root/RootLyricsUI.xcresult" test-without-building
-export_failure_evidence
-source_guard verify
-# Successful validation has already exported its evidence; suppress duplicate exit exports.
-trap - 0
-python3 - "$result_root/tests.json" "$result_root/export-summary.log" <<'PY'
+# Every required selector has its own fresh result and existing 180-second deadline.
+case_number=0
+for test_case in \
+  "FoundationRootLyricsRetirementUITests/testActualRootSignOutRetiresHeldLyricsWithoutChangingSelectedOccurrence" \
+  "FoundationRootLyricsRetirementUITests/testActualRootTypedAccountAndSecureFailuresRecoverOnlyAfterRetryPress" \
+  "FoundationRootLyricsRetirementUITests/testActualRootOtherTypedFailuresPreserveLocalStateAndRecover" \
+  "FoundationRootLyricsRetirementUITests/testActualRootPartialCleanupAndUnconfirmedServerSignOutAreTruthful"
+do
+  case_number=$((case_number + 1))
+  if [ "$case_number" -eq 1 ]; then
+    # Preserve the original old-case result/log/export paths in the fresh root.
+    case_root="$result_root"
+  else
+    case_root="$result_root/Case$case_number"
+    if [ -e "$case_root" ]; then
+      printf '%s\n' 'Refusing to overwrite an external Root UI case.' >&2
+      exit 2
+    fi
+    mkdir "$case_root"
+  fi
+  run_bounded 180 "$case_root/test.log" "$DEVELOPER_DIR/usr/bin/xcodebuild" \
+    -xctestrun "$(cat "$result_root/xctestrun-path")" \
+    -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+    "-only-testing:VelacantoRootLyricsUITests/$test_case" \
+    -resultBundlePath "$case_root/RootLyricsUI.xcresult" test-without-building
+  export_failure_evidence
+  source_guard verify
+  python3 - "$case_root/tests.json" "$case_root/export-summary.log" "$test_case" <<'PY'
 import json, sys
 root = json.load(open(sys.argv[1]))
-expected = 'FoundationRootLyricsRetirementUITests/testActualRootSignOutRetiresHeldLyricsWithoutChangingSelectedOccurrence'
+required = {'FoundationRootLyricsRetirementUITests/testActualRootSignOutRetiresHeldLyricsWithoutChangingSelectedOccurrence', 'FoundationRootLyricsRetirementUITests/testActualRootPartialCleanupAndUnconfirmedServerSignOutAreTruthful', 'FoundationRootLyricsRetirementUITests/testActualRootTypedAccountAndSecureFailuresRecoverOnlyAfterRetryPress', 'FoundationRootLyricsRetirementUITests/testActualRootOtherTypedFailuresPreserveLocalStateAndRecover'}
+expected = sys.argv[3]
+if expected not in required:
+    raise SystemExit("Unknown external Root UI selector")
 found = []
 def walk(node):
     if isinstance(node, dict):
-        if node.get('nodeType') == 'Test Case' and node.get('nodeIdentifier', '').removesuffix('()') == expected:
+        if node.get('nodeType') == 'Test Case':
             found.append(node)
         for value in node.values():
             walk(value)
@@ -191,12 +213,21 @@ def walk(node):
         for value in node:
             walk(value)
 walk(root)
-if len(found) != 1 or found[0].get('result') != 'Passed':
+if (len(found) != 1 or found[0].get('nodeIdentifier', '').removesuffix('()') != expected
+        or found[0].get('result') != 'Passed'):
     raise SystemExit('Required external root UI test did not execute and pass exactly once')
 summary = json.load(open(sys.argv[2]))
 if (summary.get('totalTestCount') != 1 or summary.get('passedTests') != 1
         or summary.get('failedTests') != 0 or summary.get('skippedTests') != 0
-        or summary.get('expectedFailures') != 0 or summary.get('runtimeWarnings')):
+        or summary.get('expectedFailures') != 0 or summary.get('runtimeWarnings')
+        or summary.get('testFailures')):
     raise SystemExit('External root UI gate has unexpected discovery, failures, skips or runtime warnings')
 print('Required genuine root lyrics retirement UI gate executed and passed.')
 PY
+  printf '%s\n' "$test_case" > "$case_root/verified-selector"
+done
+[ "$case_number" -eq 4 ]
+source_guard verify
+# Successful cases exported their own evidence; suppress duplicate exit exports.
+trap - 0
+printf '%s\n' 'All four required external Root UI selectors executed and passed separately.'

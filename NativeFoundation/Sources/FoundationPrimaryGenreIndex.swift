@@ -78,6 +78,7 @@ actor FoundationPrimaryGenreIndex {
 
     enum Failure: Error, Equatable {
         case stale, invalidPage, unknownMetadata, duplicateSong, resourceLimit, incomplete
+        case conflictingGenreNames, songCountChanged
     }
 
     private struct GenreSet: Hashable { let ids: [String] }
@@ -124,9 +125,9 @@ actor FoundationPrimaryGenreIndex {
             work.pages += 1
             guard !work.ended, page.total >= 0,
                 page.startIndex == work.songSetIndices.count,
-                work.total == nil || work.total == page.total,
                 page.songs.count <= page.total - page.startIndex
             else { throw Failure.invalidPage }
+            if let total = work.total, total != page.total { throw Failure.songCountChanged }
             work.total = page.total
             for song in page.songs {
                 try Task.checkCancellation()

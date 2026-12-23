@@ -58,10 +58,12 @@ struct FoundationIntroductionFeature: Identifiable, Equatable {
         #if os(iOS)
             shared + [
                 .init(
-                    id: systemStorageID, release: "0.6", title: "Manage new downloads in Settings",
+                    id: systemStorageID, release: "0.6",
+                    title: "Choose where to store new downloads",
                     symbol: "internaldrive",
                     detail:
-                        "Choose AAC quality to manage new downloads in your device’s storage settings. Existing downloads stay in VelaCanto."
+                        "Choose AAC for system storage or keep original files in VelaCanto."
+                        + " Existing downloads and retries keep their original choices."
                 )
             ]
         #else

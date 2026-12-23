@@ -6,11 +6,11 @@ set -eu
 # substitute. Keep names tied to real test methods in FoundationDownloadsUITests.
 if [ "${1:-}" = --list-smokes ]; then
   [ "$#" -eq 1 ] || { printf '%s\n' 'Usage: test-downloads-ui.sh --list-smokes' >&2; exit 2; }
-  printf '%s\n' search downloads signin queue playlist adaptive
+  printf '%s\n' search downloads signin queue playlist adaptive lyrics composition
   exit 0
 fi
 if [ "${1:-}" = --smoke ]; then
-  [ "$#" -eq 2 ] || { printf '%s\n' 'Usage: test-downloads-ui.sh --smoke {search|downloads|signin|queue|playlist|adaptive}' >&2; exit 2; }
+  [ "$#" -eq 2 ] || { printf '%s\n' 'Usage: test-downloads-ui.sh --smoke {search|downloads|signin|queue|playlist|adaptive|lyrics|composition}' >&2; exit 2; }
   case "$2" in
     search)
       set -- \
@@ -23,7 +23,8 @@ if [ "${1:-}" = --smoke ]; then
     downloads)
       set -- \
         -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testWaitingCancellationFailureRetryAndRemoval \
-        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testRelaunchDuplicateTracksLocalPlaybackAndRemoveAll
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testRelaunchDuplicateTracksLocalPlaybackAndRemoveAll \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testUnsupportedOriginalSystemStorageRequiresExplicitChoiceBeforeDownload
       ;;
     signin)
       set -- \
@@ -35,12 +36,29 @@ if [ "${1:-}" = --smoke ]; then
       set -- -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testNativeQueuePresentationActionsReorderAndPlaybackContinuity
       ;;
     playlist)
-      set -- -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testNativePlaylistOccurrenceDragAndActionsPreservePlayingQueue
+      set -- \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testNativePlaylistOccurrenceDragAndActionsPreservePlayingQueue \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testPlaylistsNativePullDownSearchMatchesClearsAndSurvivesRotation \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testPlaylistTrackSearchJoinsSavedRefreshAndFindsLatestQueryOnLaterPage \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testPlaylistNativeTrackSearchPreservesDuplicateOccurrenceAndUnfilteredTail
       ;;
     adaptive)
       set -- \
         -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testAdaptivePlayerControlsAndQueuePreservePlaybackContext \
         -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testQueueArtworkZoomAndNativeSwipeActionsPreserveOccurrencePlayback
+      ;;
+    composition)
+      set -- \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testLocalFolderSongSearchIsReachableWithoutRemoteHits \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testComposedSongsSourceSwitchRetainsLetterAndVisibleOffset \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testComposedSongsSourceSwitchRetainsQueryAndLocalDetailsAreMetadataOnly
+      ;;
+    lyrics)
+      set -- \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testLyricsLoadingAndLoadedPresentationSurviveRepeatedRotationAndReopen \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testLyricsFollowTrackChangesWithoutClosingPane \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testLyricsFailureRequiresExplicitRetryWithLargeTextAndContinuousPlayback \
+        -only-testing:VelacantoDownloadsUITests/FoundationDownloadsUITests/testMissingLyricsShowsUnavailableControlAfterClosingPane
       ;;
     *) printf '%s\n' 'Unknown smoke selection. Use --list-smokes.' >&2; exit 2 ;;
   esac

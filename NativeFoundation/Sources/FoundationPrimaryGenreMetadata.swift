@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Dedicated metadata census payload. No media URLs, artwork or entire track DTOs survive decoding.
@@ -13,12 +14,83 @@ struct FoundationPrimaryGenreMetadataPage: Sendable {
     let nextStartIndex: Int?
 }
 
+/// One digest per bounded provider page, calculated off the UI actor. Persist only the
+/// digest. Length prefixes separate strings and counts, including an explicit empty tag set.
+extension FoundationPrimaryGenreMetadataPage {
+    nonisolated static func membershipDigest(_ songs: [Song]) throws -> Data {
+        var bytes = Data()
+        func appendCount(_ value: Int) {
+            var length = UInt32(value).bigEndian
+            withUnsafeBytes(of: &length) { bytes.append(contentsOf: $0) }
+        }
+        func appendString(_ value: String) {
+            appendCount(value.utf8.count)
+            bytes.append(contentsOf: value.utf8)
+        }
+        let limits = FoundationPrimaryGenreIndex.Limits()
+        guard songs.count <= limits.songsPerPage else {
+            throw FoundationPrimaryGenreIndex.Failure.resourceLimit
+        }
+        var hash = SHA256()
+        for song in songs {
+            try Task.checkCancellation()
+            guard !song.id.isEmpty, song.id.utf8.count <= limits.identifierBytesPerValue,
+                song.genres.count <= limits.genresPerSong
+            else { throw FoundationPrimaryGenreIndex.Failure.resourceLimit }
+            bytes.removeAll(keepingCapacity: true)
+            appendString(song.id)
+            var names: [String: Set<String>] = [:]
+            for tag in song.genres {
+                guard !tag.id.isEmpty, tag.id.utf8.count <= limits.identifierBytesPerValue,
+                    tag.title.utf8.count <= 512
+                else { throw FoundationPrimaryGenreIndex.Failure.resourceLimit }
+                let name = tag.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .precomposedStringWithCanonicalMapping
+                guard !name.isEmpty else {
+                    throw FoundationPrimaryGenreIndex.Failure.unknownMetadata
+                }
+                names[tag.id, default: []].insert(name)
+            }
+            // Keep the wire digest unchanged for unambiguous tags. Hash every distinct
+            // spelling before display-name resolution, independent of provider tag order.
+            appendCount(names.values.reduce(0) { $0 + $1.count })
+            for id in names.keys.sorted() {
+                for name in names[id]!.sorted() {
+                    appendString(id)
+                    appendString(name)
+                }
+            }
+            hash.update(data: bytes)
+        }
+        return Data(hash.finalize())
+    }
+
+    func validateCursor(_ requested: Int) throws {
+        let limits = FoundationPrimaryGenreIndex.Limits()
+        guard total <= limits.songs, songs.count <= limits.songsPerPage else {
+            throw FoundationPrimaryGenreIndex.Failure.resourceLimit
+        }
+        guard requested == startIndex, startIndex >= 0, total >= startIndex,
+            songs.count <= total - startIndex
+        else { throw FoundationPrimaryGenreIndex.Failure.invalidPage }
+        let end = startIndex + songs.count
+        if let nextStartIndex {
+            guard nextStartIndex == end, end < total, !songs.isEmpty else {
+                throw FoundationPrimaryGenreIndex.Failure.invalidPage
+            }
+        } else if end != total {
+            throw FoundationPrimaryGenreIndex.Failure.incomplete
+        }
+    }
+}
+
 /// One atomically published descriptor map and its complete-census policy result.
 struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
     let snapshot: FoundationPrimaryGenreIndex.Snapshot
     let descriptors: [FoundationItem]
     /// Optional for records saved by earlier app versions. Persisted only after a complete census.
     let builtWithAppVersion: String?
+    let membershipDigests: [Int: Data]?
     /// A completed attempt is recorded even when a provider cannot supply content metadata.
     let contentMetadataVersion: Int?
     let contentIndex: FoundationPrimaryGenreContentIndex?
@@ -26,8 +98,10 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
     init(
         snapshot: FoundationPrimaryGenreIndex.Snapshot, descriptors: [FoundationItem],
         builtWithAppVersion: String? = nil, contentMetadataVersion: Int? = nil,
-        contentIndex: FoundationPrimaryGenreContentIndex? = nil
+        contentIndex: FoundationPrimaryGenreContentIndex? = nil,
+        membershipDigests: [Int: Data]? = nil
     ) {
+        self.membershipDigests = membershipDigests
         self.snapshot = snapshot
         self.descriptors = descriptors
         self.builtWithAppVersion = builtWithAppVersion
@@ -43,6 +117,7 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
     }
 
     private init(copying record: Self, builtWithAppVersion: String?) {
+        membershipDigests = record.membershipDigests
         snapshot = record.snapshot
         descriptors = record.descriptors
         self.builtWithAppVersion = builtWithAppVersion
@@ -52,7 +127,7 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case storageVersion, packedSnapshot, snapshot, descriptors, builtWithAppVersion,
-            contentMetadataVersion, contentIndex
+            contentMetadataVersion, contentIndex, membershipDigests
     }
     init(from decoder: any Decoder) throws {
         let box = try decoder.container(keyedBy: CodingKeys.self)
@@ -69,6 +144,7 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
             }
             snapshot = try box.decode(FoundationPrimaryGenreIndex.Snapshot.self, forKey: .snapshot)
         }
+        membershipDigests = try box.decodeIfPresent([Int: Data].self, forKey: .membershipDigests)
         descriptors = try box.decode([FoundationItem].self, forKey: .descriptors)
         builtWithAppVersion = try box.decodeIfPresent(String.self, forKey: .builtWithAppVersion)
         contentMetadataVersion = try box.decodeIfPresent(Int.self, forKey: .contentMetadataVersion)
@@ -78,6 +154,7 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
     }
     func encode(to encoder: any Encoder) throws {
         var box = encoder.container(keyedBy: CodingKeys.self)
+        try box.encodeIfPresent(membershipDigests, forKey: .membershipDigests)
         try box.encode(2, forKey: .storageVersion)
         try box.encode(FoundationPrimaryGenrePackedSnapshot(snapshot), forKey: .packedSnapshot)
         try box.encode(descriptors, forKey: .descriptors)
@@ -161,6 +238,14 @@ struct FoundationPrimaryGenreRecord: Equatable, Codable, Sendable {
     /// Disk restoration is subject to the same bounds and source/policy checks as publication.
     func isValid(for scope: FoundationPrimaryGenreIndex.Scope) -> Bool {
         let limits = FoundationPrimaryGenreIndex.Limits()
+        if let membershipDigests {
+            guard membershipDigests[0] != nil, membershipDigests.count <= limits.pages,
+                membershipDigests.allSatisfy({ offset, digest in
+                    offset >= 0 && offset < max(1, snapshot.songCount)
+                        && digest.count == SHA256.Digest.byteCount
+                })
+            else { return false }
+        }
         guard
             builtWithAppVersion.map({
                 !$0.isEmpty && $0.utf8.count <= 128
@@ -1098,6 +1183,7 @@ struct FoundationPrimaryGenreNameRanks: Equatable, Codable, Sendable {
 actor FoundationPrimaryGenreContentWorker {
     static let maximumLogicalWorkspaceBytes = 96 * 1_024 * 1_024
     private var builder = FoundationPrimaryGenreContentIndex.Builder()
+    private(set) var membershipDigests: [Int: Data] = [:]
     private let maximumRecordBytes: Int
 
     init(maximumRecordBytes: Int = FoundationPrimaryGenreContentIndex.maximumBytes) {
@@ -1114,6 +1200,17 @@ actor FoundationPrimaryGenreContentWorker {
             throw FoundationPrimaryGenreIndex.Failure.resourceLimit
         }
     }
+    func appendPage(_ page: FoundationPrimaryGenreMetadataPage, source: FoundationCatalogSource)
+        throws
+    {
+        guard membershipDigests.count < FoundationPrimaryGenreIndex.Limits().pages,
+            membershipDigests[page.startIndex] == nil
+        else { throw FoundationPrimaryGenreIndex.Failure.invalidPage }
+        membershipDigests[page.startIndex] =
+            try FoundationPrimaryGenreMetadataPage.membershipDigest(page.songs)
+        try append(page.songs, source: source)
+    }
+
     func conflictBatch(kind: FoundationItem.Kind) throws -> [String] {
         try Task.checkCancellation()
         return try builder.conflictBatch(kind: kind)
@@ -1146,12 +1243,14 @@ actor FoundationPrimaryGenreContentWorker {
         }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        func record(_ content: FoundationPrimaryGenreContentIndex) -> FoundationPrimaryGenreRecord {
+        func record(
+            _ content: FoundationPrimaryGenreContentIndex, digests: [Int: Data]? = nil
+        ) -> FoundationPrimaryGenreRecord {
             .init(
                 snapshot: snapshot, descriptors: descriptors,
                 builtWithAppVersion: builtWithAppVersion,
                 contentMetadataVersion: FoundationPrimaryGenreContentIndex.version,
-                contentIndex: content)
+                contentIndex: content, membershipDigests: digests)
         }
         var result = record(content)
         // Preserve mandatory canonical Name ordering before optional own-track facts.
@@ -1163,6 +1262,11 @@ actor FoundationPrimaryGenreContentWorker {
             result = record(content)
         }
         try Task.checkCancellation()
+        if !membershipDigests.isEmpty {
+            // Preserve the existing ordering fields and eight-MiB limit even for tight records.
+            let checked = record(content, digests: membershipDigests)
+            if try encoder.encode(checked).count <= maximumRecordBytes { result = checked }
+        }
         guard result.isValid(for: snapshot.scope),
             try encoder.encode(result).count <= maximumRecordBytes
         else { throw FoundationPrimaryGenreIndex.Failure.resourceLimit }

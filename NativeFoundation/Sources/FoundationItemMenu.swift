@@ -149,13 +149,35 @@ struct FoundationItemMenu: View {
             if showsDownloadActions,
                 item.kind == .track || item.kind == .album || item.kind == .playlist
             {
-                if !downloads.hasDownloadedData(for: item) {
+                if FoundationDownloadOptions.supportsManagedOriginal && downloads.hasAppFile(item) {
+                    Label("Saved in VelaCanto", systemImage: "checkmark.circle")
+                }
+                let pending = downloads.pendingOriginals.first {
+                    item.kind == .track && $0.request.item.id == item.id
+                }
+                if let pending {
+                    Button("Cancel Download", systemImage: "xmark.circle") {
+                        guard canPerform(.downloads) else { return }
+                        downloads.cancelOriginalCheck(pending.id)
+                    }
+                } else if downloads.canDownloadRemovedOriginal(item) {
+                    Button("Download Again", systemImage: "arrow.down.circle") {
+                        guard canPerform(.downloads), !connectivity.localOnly,
+                            downloads.canDownloadRemovedOriginal(item)
+                        else { return }
+                        downloads.downloadAgain(item)
+                    }
+                    .accessibilityIdentifier("download-again-removed-original")
+                    .disabled(connectivity.localOnly)
+                } else if !downloads.hasDownloadedData(for: item) {
                     FoundationDownloadActionButton(
                         item: item, showsTitle: true, canPerform: canPerform)
                 }
-                if let owner = downloads.owners.first(where: {
-                    $0.item.id == item.id && $0.item.kind == item.kind
-                }) {
+                if pending == nil,
+                    let owner = downloads.owners.first(where: {
+                        $0.item.id == item.id && $0.item.kind == item.kind
+                    })
+                {
                     switch owner.state {
                     case .queued, .expanding, .waitingForWiFi, .downloading:
                         Button("Cancel Download", systemImage: "xmark.circle") {

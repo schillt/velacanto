@@ -62,13 +62,14 @@ final class FoundationLyricsModel: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var isActive = true
-    private var loadTask: Task<FoundationLyrics?, Error>?
+    private var loadTask: Task<Void, Never>?
     private var generation = 0
 
-    /// The visible lyrics content owns the task. Redraws do not reload a completed result.
+    /// The presentation owns the request, independent of a transient layout child's task.
+    /// Explicit retirement still cancels it; reattachment never reloads a completed result.
     func load(
         item: FoundationItem, library: any FoundationLibrary,
-        isCurrent: @MainActor () -> Bool
+        isCurrent: @escaping @MainActor () -> Bool
     ) async {
         guard isActive, state == .idle, isCurrent(), !Task.isCancelled else { return }
         if item.hasLyrics == false {
@@ -78,23 +79,32 @@ final class FoundationLyricsModel: ObservableObject {
         generation += 1
         let request = generation
         state = .loading
-        let task = Task { try await library.lyrics(for: item) }
-        loadTask = task
-        defer { if request == generation { loadTask = nil } }
-        do {
-            let lyrics = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.generation == request {
+                    self.loadTask = nil
+                    // Selection can change before the outgoing view observes it. A rejected
+                    // result must not leave a reattached presentation waiting on a finished task.
+                    if self.state == .loading { self.state = .idle }
+                }
             }
-            guard isActive, request == generation, isCurrent(), !Task.isCancelled else { return }
-            state = lyrics.map(State.loaded) ?? .missing
-        } catch {
-            guard isActive, request == generation, isCurrent(), !Task.isCancelled else { return }
-            let failure = FoundationLibraryError.category(error)
-            // A still-visible provider cancellation needs an explicit recovery action.
-            state = .failed(failure)
+            do {
+                let lyrics = try await library.lyrics(for: item)
+                guard let self, self.isActive, request == self.generation, isCurrent(),
+                    !Task.isCancelled
+                else { return }
+                self.state = lyrics.map(State.loaded) ?? .missing
+            } catch {
+                guard let self, self.isActive, request == self.generation, isCurrent(),
+                    !Task.isCancelled
+                else { return }
+                let failure = FoundationLibraryError.category(error)
+                // A still-visible provider cancellation needs an explicit recovery action.
+                self.state = .failed(failure)
+            }
         }
+        loadTask = task
+        await task.value
     }
 
     /// Invalidate before hiding so a provider that ignores cancellation cannot publish.
@@ -140,10 +150,40 @@ struct FoundationLyricsView: View {
     var availabilityChanged: (Bool) -> Void = { _ in }
     @EnvironmentObject private var connectivity: FoundationConnectivity
     @State private var retry = 0
+    #if os(iOS)
+        @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+        @ScaledMetric(relativeTo: .body) private var fullFailureHeight: CGFloat = 144
+    #endif
 
     private var hasLoadedLyrics: Bool {
         if case .loaded = model.state { return true }
         return false
+    }
+
+    @ViewBuilder private func failureMessage(_ error: FoundationLibraryError) -> some View {
+        let message = ContentUnavailableView(
+            "Couldn’t load lyrics", systemImage: "exclamationmark.bubble",
+            description: Text(error.localizedDescription))
+        #if os(iOS)
+            if error == .network && dynamicTypeSize.isAccessibilitySize {
+                // The system message can scroll its explanation out of sight. Reserve room
+                // for it at the current text size or show the cause above the same Retry.
+                ViewThatFits(in: .vertical) {
+                    message.frame(minHeight: fullFailureHeight)
+                    Text("Network error")
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityValue("Couldn’t load lyrics. \(error.localizedDescription)")
+                        .padding(.top, 32)
+                }
+            } else {
+                message
+            }
+        #else
+            message
+        #endif
     }
 
     var body: some View {
@@ -160,9 +200,7 @@ struct FoundationLyricsView: View {
                     ContentUnavailableView("Lyrics unavailable", systemImage: "quote.bubble")
                 case .failed(let error):
                     VStack(spacing: 16) {
-                        ContentUnavailableView(
-                            "Couldn’t load lyrics", systemImage: "exclamationmark.bubble",
-                            description: Text(error.localizedDescription))
+                        failureMessage(error)
                         Button("Retry") {
                             model.prepareRetry()
                             retry += 1
@@ -212,7 +250,6 @@ struct FoundationLyricsView: View {
             guard selection != entryID else { return }
             model.cancel()
         }
-        .onDisappear { model.cancel() }
     }
 }
 

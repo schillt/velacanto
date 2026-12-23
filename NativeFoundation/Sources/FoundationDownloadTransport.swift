@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 
 /// Transient only. Authenticated requests must never be encoded into the manifest.
@@ -11,16 +12,136 @@ struct FoundationDownloadSource: Sendable {
 enum FoundationDownloadError: Error, LocalizedError, Equatable {
     case unsupported, permission, response, incomplete, storage, cleanup, cancelled, network
     case nativeProtection, conversionCleanup, systemManagementUnavailable,
-        originalSystemManagementUnavailable
+        originalSystemManagementUnavailable, unsupportedManagedOriginalSource
+
+    // Only these fixed categories cross into the UI. Never display an underlying
+    // codec error, server response, URL, account name or file path.
+    enum OriginalProblem: Equatable, Sendable {
+        #if DEBUG
+            case offlineClock(scale: Int32, delta: Int64?)
+            case offlineMilliseconds(delta: Int64, remainder: Int, rate: Int)
+        #endif
+        case packetTable, decodedFrames, sourceClock, readbackClock, durationLimit
+        case stagedBytes, delivery, missingParts, terminal, offlineCache, offlineFormat,
+            offlineTrack, offlineDuration, offlineCoverage, packageReadback
+        case peak, depth, timing, encoding, size, mismatch, receipt, changed, metadata,
+            verification, processing
+        case file, package, excluded, settings, existing, unavailable, admission
+        case removing, leased, inventory, active, settling, previousSession, otherSession,
+            foreground
+
+        var message: String {
+            switch self {
+            case .stagedBytes:
+                "The original file or its local package was incomplete. Check the connection and available storage before retrying."
+            case .delivery:
+                "The local package transfer ended early. Keep VelaCanto open while retrying."
+            case .missingParts:
+                "The system didn’t receive every part of the audio package. Keep VelaCanto open and retry."
+            case .terminal:
+                "The system download ended without confirming a saved package. Check available storage and retry."
+            case .offlineCache:
+                "The system didn’t confirm that the saved song is playable offline. Retry or keep the original file in VelaCanto."
+            case .offlineFormat:
+                "The system didn’t report a single unprotected FLAC version. Choose In VelaCanto to keep the original file."
+            case .offlineTrack:
+                "The saved audio track didn’t match the verified format or timing. Choose In VelaCanto to keep the original file."
+            #if DEBUG
+                case .offlineMilliseconds(let delta, let remainder, let rate):
+                    "Saved duration mismatch (\(delta) ticks at 1000 Hz, source fraction \(remainder)/\(rate) ms). Choose In VelaCanto to keep the original file."
+                case .offlineClock(let scale, let delta):
+                    if let delta {
+                        "Saved duration mismatch (\(delta) ticks at \(scale) Hz). Choose In VelaCanto to keep the original file."
+                    } else {
+                        "Saved duration unavailable (clock \(scale) Hz). Choose In VelaCanto to keep the original file."
+                    }
+            #endif
+            case .offlineDuration:
+                "The saved package duration didn’t match the decoded song. Choose In VelaCanto to keep the original file."
+            case .offlineCoverage:
+                "The system reported no audio tracks and the saved package could not be matched to its delivery. Retry or keep the original file in VelaCanto."
+            case .packageReadback:
+                "VelaCanto couldn’t verify the saved package and its receipt. Reopen Downloaded Music before retrying."
+            case .verification:
+                "VelaCanto couldn’t verify the packaged audio. Choose In VelaCanto to keep the original file."
+            case .processing:
+                "VelaCanto couldn’t finish preparing the system download. Retry or keep the original file in VelaCanto."
+            case .peak:
+                "This song contains an invalid decoded sample. Choose In VelaCanto to keep the original file."
+            case .depth:
+                "This lossless song needs more than 16 bits per sample. Keep the original file in VelaCanto to preserve its precision."
+            case .timing:
+                "The FLAC header and library durations disagree. Choose In VelaCanto to keep the original file."
+            case .packetTable:
+                "The file doesn’t specify usable audio timing. Choose In VelaCanto to keep the original file."
+            case .decodedFrames:
+                "The decoded audio didn’t match the file’s sample count. Choose In VelaCanto to keep the original file."
+            case .sourceClock:
+                "The library duration doesn’t match the decoded song or its encoded packets. Choose In VelaCanto to keep the original file."
+            case .readbackClock:
+                "The converted FLAC failed its sample count check. Choose In VelaCanto to keep the original file."
+            case .durationLimit:
+                "Conversion supports up to 20 minutes of audio. Choose In VelaCanto to keep the original file."
+            case .encoding:
+                "This device couldn’t encode the FLAC package. Try again or keep the original file in VelaCanto."
+            case .size:
+                "The FLAC package exceeds the 64 MiB conversion limit. Choose In VelaCanto to save the original file."
+            case .mismatch:
+                "The packaged audio didn’t match the decoded song. Choose In VelaCanto to keep the original file."
+            case .receipt:
+                "VelaCanto couldn’t verify that previous system downloads have finished cleanup. Reopen Downloaded Music and retry after cleanup."
+            case .changed:
+                "The source changed during verification. Reopen the song and try again."
+            case .metadata:
+                "VelaCanto couldn’t verify the server permissions or song details. Check your connection and try again."
+            case .file:
+                "This song already has a file in VelaCanto. To change storage, remove the download from the song’s menu, then download it again."
+            case .package:
+                "This song already has a system download. Check Downloaded Music before requesting another copy."
+            case .excluded:
+                "This song was removed from downloads. Retry won’t restore it. Use Download Again to request it explicitly."
+            case .settings:
+                "This request used Original with system Storage. Restore that choice in New Download Options to retry it."
+            case .existing:
+                "This request keeps its existing storage choice. Use Retry Download for a failed song or remove the request before changing storage."
+            case .foreground:
+                "Keep VelaCanto open and active, then tap Download again."
+            case .removing:
+                "Removal of this song is still pending. Finish playback and retry after removal."
+            case .leased:
+                "The player is using this download. Switch to another song before retrying."
+            case .inventory:
+                "VelaCanto is checking saved downloads. Retry after Downloaded Music finishes loading."
+            case .active:
+                "This song already has a download in progress. Let it finish before retrying."
+            case .settling:
+                "A system download is finishing. Retry after it leaves the active downloads list."
+            case .previousSession:
+                "iPhone Storage hasn’t confirmed the end of this song’s earlier download. Retry is blocked to prevent a duplicate."
+            case .otherSession:
+                "VelaCanto can’t verify a previous system download for this account. Retry is blocked until the session can be verified."
+            case .unavailable:
+                "System Storage isn’t available for this request. Choose In VelaCanto to save the original file."
+            case .admission:
+                "The download could not be queued. Check available storage and try again."
+            }
+        }
+    }
+
+    case originalProblem(OriginalProblem)
 
     var errorDescription: String? {
         switch self {
+        case .originalProblem(let reason): reason.message
         case .nativeProtection:
-            "System download protection could not be verified. The asset was not saved. Use VelaCanto downloads while system management is being validated."
+            "System download protection could not be verified. The asset was not saved. Choose In VelaCanto to save the song in the app."
         case .systemManagementUnavailable:
             "System Settings downloads are not yet available on this device. Turn off Manage New Downloads in iPhone Storage to download in VelaCanto."
         case .originalSystemManagementUnavailable:
-            "Original downloads stay in VelaCanto. Remove this failed request, then download again with iPhone Storage management off."
+            "This request can’t start in system Storage. Retry the song from its menu or remove the request and choose In VelaCanto."
+        case .unsupportedManagedOriginalSource:
+            "This track can’t be saved at Original quality in system Storage. No other quality was selected."
+                + " In New Download Options, choose Original files in VelaCanto or an AAC quality if available."
         case .unsupported: "This download quality is not available for this file or server."
         case .permission: "The server did not allow this download."
         case .response: "The download response could not be verified."
@@ -148,6 +269,27 @@ enum FoundationDownloadTransport {
         }
     }
 
+    /// A single complete file. The ingest loop also verifies the actual
+    /// stream to EOF and separately checks the sealed descriptor.
+    static func checkManagedOriginalResponse(_ response: URLResponse, url: URL, expected: Int)
+        throws
+    {
+        guard expected > 0, let http = response as? HTTPURLResponse,
+            http.url?.absoluteString == url.absoluteString
+        else { throw FoundationDownloadError.response }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw FoundationDownloadError.permission
+        }
+        let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        guard http.statusCode == 200,
+            http.value(forHTTPHeaderField: "Content-Range") == nil,
+            http.value(forHTTPHeaderField: "Transfer-Encoding") == nil,
+            encoding == nil || encoding == "identity",
+            http.value(forHTTPHeaderField: "Content-Length") == String(expected),
+            http.expectedContentLength == Int64(expected)
+        else { throw FoundationDownloadError.response }
+    }
+
     static func configuration(allowsCellular: Bool) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.allowsCellularAccess = allowsCellular
@@ -164,11 +306,13 @@ enum FoundationDownloadTransport {
         return configuration
     }
 
+    static let storageReserve: Int64 = 256 * 1_024 * 1_024
+
     /// Keep a local free-space reserve without imposing a format or duration limit on originals.
     static func receiveBudget(source: FoundationDownloadSource, destination: URL) throws
         -> FoundationDownloadByteBudget
     {
-        let reserve: Int64 = 256 * 1_024 * 1_024
+        let reserve = storageReserve
         let files = FileManager.default
         let paths = [files.temporaryDirectory, destination.deletingLastPathComponent()]
         var capacity = Int64.max
@@ -294,11 +438,615 @@ final class FoundationDownloadDelegate: NSObject, URLSessionDownloadDelegate, @u
 /// Native HLS remains a distinct transport. It never moves or rewrites package payload/layout,
 /// substitutes an Original file, or hands an unowned location to AVFoundation.
 nonisolated enum FoundationNativeDownloadTransport {
+    /// Only this transport file can issue a delivery capability or a finality
+    /// proof. A grant belongs to one explicit
+    /// in-memory request and cannot authorize a restored or replaced owner.
+    struct OriginalDelivery: Sendable {
+        let intent: FoundationDownloads.OriginalIntent
+        let assessment: FoundationDownloads.OriginalAssessment?
+        let packetsPerSegment: Int
+        fileprivate let permit: OriginalPermit
+
+        @concurrent func retire(
+            _ store: FoundationNativeAllocationStore,
+            source: FoundationManagedOriginalFLAC.VerifiedResources?,
+            completion: OriginalCompletion?
+        ) async throws -> RetiredOriginal? {
+            if let completion, let source {
+                try completion.requireOwnership(store, source: source)
+                try store.retire(unpublishedOriginal: true)
+            } else {
+                let receipt = try store.load()
+                guard receipt.trackID == store.trackID else {
+                    throw FoundationDownloadError.cleanup
+                }
+                if receipt.phase == .reserved { try store.retire() }
+            }
+            let receipt = try store.load()
+            guard receipt.hasProvenRetirement else { throw FoundationDownloadError.cleanup }
+            guard let completion, let trackID = store.trackID else { return nil }
+            let (pinned, pin) = try FoundationScopedAccountRemoval.snapshotRetired(store)
+            let proof = RetiredOriginal(
+                trackID: trackID, package: completion.package,
+                taskIdentifier: completion.taskIdentifier, pin: pin)
+            guard pinned.unpublishedOriginal == true, proof.matches(receipt), proof.matches(pinned)
+            else { throw FoundationDownloadError.cleanup }
+            return proof
+        }
+
+        @concurrent func acquire(
+            _ resources: FoundationManagedOriginalFLAC.VerifiedResources,
+            store: FoundationNativeAllocationStore, request: OriginalRequest
+        ) async throws -> OriginalCompletion {
+            try Task.checkCancellation()
+            #if os(iOS)
+                try request.validate(for: store)
+                return try await coordinateOriginal(
+                    resources, store: store, request: request,
+                    peers: FoundationManagedOriginalFLAC.devicePeers(permit),
+                    native: DeviceOriginalTask(store: store))
+            #else
+                throw FoundationDownloadError.originalSystemManagementUnavailable
+            #endif
+        }
+    }
+
+    #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst) && !DEBUG && !FOUNDATION_ISOLATED_TEST_HOST
+        static func managedOriginal(_ confirmation: FoundationDownloads.ManagedOriginalConfirmation)
+            -> OriginalDelivery
+        {
+            let assessment = confirmation.assessment
+            return OriginalDelivery(
+                intent: assessment.intent, assessment: assessment, packetsPerSegment: 32,
+                permit: OriginalPermit())
+        }
+    #endif
+    /// The private initializer also gates creation of the iOS
+    /// loopback adapter across files. A persisted owner is never a permit.
+    struct OriginalPermit: Sendable {
+        fileprivate init() {}
+    }
+
+    struct OriginalRequest: Sendable {
+        let trackID: String
+        let title: String
+        let artwork: Data?
+
+        func validate(for store: FoundationNativeAllocationStore) throws {
+            guard !trackID.isEmpty, store.trackID == trackID, store.validSession,
+                !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !title.unicodeScalars.contains(where: {
+                    CharacterSet.controlCharacters.contains($0)
+                })
+            else { throw FoundationDownloadError.response }
+            if let artwork {
+                guard artwork.count <= FoundationCurrentArtwork.maximumBytes,
+                    FoundationCurrentArtwork.decode(artwork) != nil
+                else { throw FoundationDownloadError.response }
+            }
+        }
+    }
+
+    /// An unpublished completion can be retired by its exact owner even if
+    /// the last send, closure of a peer, or subsequent source validation failed.
+    struct OriginalFailure: Error {
+        let unpublished: OriginalCompletion?
+        let terminalNoAllocation: Bool
+        let reason: FoundationDownloadError
+    }
+
+    fileprivate struct NativeExit {
+        let task: Int
+        let location: URL?
+        let sealed: Bool
+    }
+
+    fileprivate protocol OriginalTask: AnyObject {
+        func preflight(_ master: URL) throws
+        func start(_ master: URL, request: OriginalRequest) throws
+        func completed() throws -> Bool
+        func join(cancel: Bool) async -> NativeExit?
+    }
+
+    fileprivate static func coordinateOriginal(
+        _ source: FoundationManagedOriginalFLAC.VerifiedResources,
+        store: FoundationNativeAllocationStore, request: OriginalRequest,
+        peers: any FoundationManagedOriginalFLAC.PeerIO, native: any OriginalTask
+    ) async throws -> OriginalCompletion {
+        var failure: FoundationDownloadError?
+        var delivered: FoundationManagedOriginalFLAC.VerifiedResources.Delivery?
+        do {
+            delivered = try await source.serve(
+                peers,
+                start: { endpoint in
+                    try request.validate(for: store)
+                    guard
+                        let url = URL(
+                            string: "http://" + endpoint.host + endpoint.prefix + "master.m3u8"),
+                        url.host == "127.0.0.1", url.port == Int(peers.port),
+                        url.path == endpoint.prefix + "master.m3u8",
+                        url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
+                    else { throw FoundationDownloadError.response }
+                    try native.preflight(url)
+                    try Task.checkCancellation()
+                    try store.beginCreating()
+                    try native.start(url, request: request)
+                }, completed: native.completed)
+        } catch {
+            let cause = error as? FoundationDownloadError
+            failure =
+                cause == .incomplete
+                ? .originalProblem(.delivery)
+                : (cause ?? (Task.isCancelled ? .cancelled : .response))
+        }
+        // serve has closed every descriptor. A failed pump must cancel its
+        // own task, but the cancellation must not cut short this finality join.
+        guard let exit = await native.join(cancel: failure != nil || Task.isCancelled),
+            exit.task > 0
+        else { throw failure ?? FoundationDownloadError.cleanup }
+        let receipt = try store.load()
+        guard receipt.trackID == request.trackID, receipt.taskIdentifier == exit.task,
+            receipt.creationVersion == 1, receipt.retired != true,
+            receipt.nativeURL == exit.location
+        else { throw FoundationDownloadError.cleanup }
+        let reason =
+            failure
+            ?? (Task.isCancelled ? .cancelled : FoundationDownloadError.originalProblem(.terminal))
+        guard let package = receipt.package else {
+            guard !exit.sealed, receipt.completionAttempted != true,
+                receipt.phase == .terminalNoAllocation || receipt.phase == .allocated
+            else { throw FoundationDownloadError.cleanup }
+            try store.retire(allowPartialAllocation: true)
+            let retired = try store.load()
+            guard retired.hasProvenRetirement, retired.phase == receipt.phase,
+                retired.trackID == request.trackID, retired.taskIdentifier == exit.task,
+                retired.nativeURL == exit.location, retired.package == nil,
+                retired.namespaceBookmark == receipt.namespaceBookmark,
+                retired.phase != .terminalNoAllocation || retired.namespaceBookmark == nil
+            else { throw FoundationDownloadError.cleanup }
+            throw OriginalFailure(
+                unpublished: nil, terminalNoAllocation: retired.phase == .terminalNoAllocation,
+                reason: reason)
+        }
+        _ = try store.activeOriginal(package, task: exit.task)
+        // Retain the package for reclamation even when delivery failed or
+        // the owner cancelled while the terminal callback was in flight.
+        let sealedDelivery = exit.sealed && failure == nil && !Task.isCancelled ? delivered : nil
+        let completion = OriginalCompletion(
+            resources: source, taskIdentifier: exit.task, package: package,
+            rendition: .init(
+                requestedQuality: .original, declaredAudioCodec: "flac",
+                container: "hls", duration: source.duration),
+            delivery: sealedDelivery)
+        guard sealedDelivery != nil, !Task.isCancelled else {
+            throw OriginalFailure(
+                unpublished: completion, terminalNoAllocation: false, reason: reason)
+        }
+        return completion
+    }
+
+    #if os(iOS)
+        /// Owned exclusively by coordinateOriginal. The helper task cannot
+        /// outlive join, even if the parent is cancelled during a delegate wait.
+        private final class DeviceOriginalTask: OriginalTask {
+            let store: FoundationNativeAllocationStore
+            private var worker: FoundationNativeDownloadDelegate?
+            private var session: AVAssetDownloadURLSession?
+            private var issued: AVAssetDownloadTask?
+            private var operation: Task<URL, Error>?
+
+            init(store: FoundationNativeAllocationStore) { self.store = store }
+
+            func preflight(_ master: URL) throws {
+                // The asset cookie option is additive, not an override.
+                guard session == nil,
+                    HTTPCookieStorage.shared.cookies(for: master)?.isEmpty != false
+                else { throw FoundationDownloadError.response }
+            }
+
+            func start(_ master: URL, request: OriginalRequest) throws {
+                let worker = FoundationNativeDownloadDelegate(
+                    progress: { _, _ in }, store: store, backgroundEventsFinished: { _ in },
+                    deferLiveRetirementUntilFinality: true,
+                    acknowledgedDelivery: { identifier in
+                        await MainActor.run {
+                            FoundationAppRuntime.model.finishBackgroundDownloadEvents(identifier)
+                        }
+                    }, originalMaster: master)
+                self.worker = worker
+                let configuration = URLSessionConfiguration.background(
+                    withIdentifier: store.sessionIdentifier)
+                configuration.allowsCellularAccess = false
+                configuration.allowsExpensiveNetworkAccess = false
+                configuration.allowsConstrainedNetworkAccess = false
+                configuration.isDiscretionary = false
+                configuration.timeoutIntervalForResource = 120
+                configuration.httpCookieStorage = nil
+                configuration.httpShouldSetCookies = false
+                configuration.urlCredentialStorage = nil
+                configuration.urlCache = nil
+                configuration.connectionProxyDictionary = [:]
+                configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+                let session = AVAssetDownloadURLSession(
+                    configuration: configuration, assetDownloadDelegate: worker,
+                    delegateQueue: worker.delegateQueue)
+                self.session = session
+                let restrictions: AVAssetReferenceRestrictions = [
+                    .forbidLocalReferenceToRemote, .forbidRemoteReferenceToLocal,
+                    .forbidCrossSiteReference,
+                ]
+                let asset = AVURLAsset(
+                    url: master,
+                    options: [
+                        AVURLAssetReferenceRestrictionsKey: NSNumber(value: restrictions.rawValue),
+                        AVURLAssetAllowsCellularAccessKey: false,
+                        AVURLAssetAllowsExpensiveNetworkAccessKey: false,
+                        AVURLAssetAllowsConstrainedNetworkAccessKey: false,
+                    ])
+                let download = AVAssetDownloadConfiguration(asset: asset, title: request.title)
+                download.auxiliaryContentConfigurations = []
+                if let artwork = request.artwork { download.artworkData = artwork }
+                let task = try worker.makeTask(session: session) {
+                    session.makeAssetDownloadTask(downloadConfiguration: download)
+                }
+                task.taskDescription = store.sessionIdentifier
+                issued = task
+                guard worker.matchesOriginal(session, task),
+                    HTTPCookieStorage.shared.cookies(for: master)?.isEmpty != false,
+                    !Task.isCancelled
+                else {
+                    task.cancel()
+                    throw FoundationDownloadError.cleanup
+                }
+                operation = Task { try await worker.run(task) }
+            }
+
+            func completed() throws -> Bool {
+                guard let worker, operation != nil else { throw FoundationDownloadError.cleanup }
+                return try worker.originalTaskSucceeded()
+            }
+
+            func join(cancel: Bool) async -> NativeExit? {
+                guard let worker, let session else { return nil }
+                let pending = operation
+                if cancel { pending?.cancel() }
+                let result = await withTaskCancellationHandler {
+                    await pending?.result
+                } onCancel: {
+                    pending?.cancel()
+                }
+                guard await worker.finishAndAwaitFinality(session),
+                    let issued, worker.matchesOriginal(session, issued), let result
+                else { return nil }
+                switch result {
+                case .success(let url):
+                    return NativeExit(task: issued.taskIdentifier, location: url, sealed: true)
+                case .failure:
+                    return NativeExit(
+                        task: issued.taskIdentifier, location: worker.originalAnnouncement,
+                        sealed: false)
+                }
+            }
+        }
+    #endif
+
+    /// Metadata agreement is necessary for a completed package. It does not establish
+    /// compressed byte equivalence or replace the upstream full PCM comparison.
+    struct OfflineFLAC {
+        typealias Timeline = FoundationManagedOriginalFLAC.VerifiedResources.Timeline
+
+        struct Track {
+            let count: Int
+            let mediaType: AVMediaType
+            let range: CMTimeRange
+            let descriptions: Int
+            let media: CMMediaType
+            let subtype: FourCharCode
+            let stream: AudioStreamBasicDescription?
+        }
+
+        let playableOffline: Bool
+        let protected: Bool
+        let singleAudioFLACVariant: Bool
+        let duration: CMTime
+        let track: Track?
+
+        private var enumeratedEmpty = false
+
+        init(
+            playableOffline: Bool, protected: Bool, singleAudioFLACVariant: Bool,
+            duration: CMTime, track: Track?
+        ) {
+            self.playableOffline = playableOffline
+            self.protected = protected
+            self.singleAudioFLACVariant = singleAudioFLACVariant
+            self.duration = duration
+            self.track = track
+        }
+
+        func requireMatch(
+            _ source: Timeline, delivery: FoundationDownloadManifest.File.BoundDelivery? = nil
+        ) throws {
+            try checkObservedMetadata(source, delivered: delivery?.timeline)
+            if enumeratedEmpty, delivery?.timeline != source {
+                throw FoundationDownloadError.originalProblem(.offlineCoverage)
+            }
+        }
+
+        /// An unbound observation alone cannot establish complete delivery.
+        func checkObservedMetadata(_ source: Timeline) throws {
+            try checkObservedMetadata(source, delivered: nil)
+        }
+
+        // Only the package asset may report a truncated millisecond clock.
+        // The song must have a fractional millisecond, and the independent
+        // delivery must cover this exact frame count, sample rate and layout.
+        private func matchesDeliveredFloor(_ source: Timeline, delivered: Timeline?) -> Bool {
+            guard source.isSupported, source == delivered, duration.isNumeric,
+                duration.epoch == 0, duration.timescale == 1_000, duration.value > 0
+            else { return false }
+            let ticks = source.frames * 1_000
+            return ticks % source.rate != 0 && duration.value == Int64(ticks / source.rate)
+        }
+
+        fileprivate func checkObservedMetadata(_ source: Timeline, delivered: Timeline?) throws {
+            guard playableOffline else {
+                throw FoundationDownloadError.originalProblem(.offlineCache)
+            }
+            guard !protected, singleAudioFLACVariant else {
+                throw FoundationDownloadError.originalProblem(.offlineFormat)
+            }
+            guard source.matches(duration) || matchesDeliveredFloor(source, delivered: delivered)
+            else {
+                throw FoundationDownloadError.originalProblem(.offlineDuration)
+            }
+            if enumeratedEmpty {
+                guard track == nil else {
+                    throw FoundationDownloadError.originalProblem(.offlineTrack)
+                }
+                return
+            }
+            guard let track, track.count == 1, track.mediaType == .audio,
+                track.range.start.isNumeric, track.range.start.epoch == 0,
+                track.range.start.value == 0, source.matches(track.range.duration),
+                track.descriptions == 1, track.media == kCMMediaType_Audio,
+                track.subtype == kAudioFormatFLAC, let stream = track.stream,
+                stream.mFormatID == kAudioFormatFLAC,
+                stream.mSampleRate == Double(source.rate),
+                stream.mChannelsPerFrame == source.channels
+            else { throw FoundationDownloadError.originalProblem(.offlineTrack) }
+        }
+
+        #if DEBUG
+            // Local review only. Report a signed clock difference, never either
+            // absolute duration or any asset, account or server identifiers.
+            func clockFailure(_ source: Timeline) -> FoundationDownloadError.OriginalProblem {
+                let scale = duration.timescale
+                guard source.isSupported, duration.isNumeric, duration.epoch == 0, scale > 0,
+                    duration.value >= 0
+                else { return .offlineClock(scale: scale, delta: nil) }
+                let rate = Int64(source.rate)
+                let expected = (Int64(source.frames) * Int64(scale) + rate / 2) / rate
+                if scale == 1_000 {
+                    return .offlineMilliseconds(
+                        delta: duration.value - expected,
+                        remainder: (source.frames * 1_000) % source.rate, rate: source.rate)
+                }
+                return .offlineClock(scale: scale, delta: duration.value - expected)
+            }
+        #endif
+        fileprivate static func localAsset(_ url: URL) throws -> AVURLAsset {
+            guard url.isFileURL, url.host?.isEmpty != false,
+                url.user == nil, url.password == nil, url.query == nil, url.fragment == nil
+            else { throw FoundationDownloadError.incomplete }
+            return AVURLAsset(
+                url: url,
+                options: [
+                    AVURLAssetReferenceRestrictionsKey:
+                        NSNumber(
+                            value: AVAssetReferenceRestrictions.forbidLocalReferenceToRemote
+                                .rawValue),
+                    AVURLAssetAllowsCellularAccessKey: false,
+                    AVURLAssetAllowsExpensiveNetworkAccessKey: false,
+                    AVURLAssetAllowsConstrainedNetworkAccessKey: false,
+                    AVURLAssetPreferPreciseDurationAndTimingKey: true,
+                ])
+        }
+
+        fileprivate static func readTrack(_ asset: AVURLAsset) async throws -> Track {
+            guard let track = try await readTrack(loading: { try await asset.load(.tracks) }) else {
+                throw FoundationDownloadError.incomplete
+            }
+            return track
+        }
+
+        // Only a successful empty enumeration means no tracks were exposed.
+        // Errors and ambiguous tracks remain failures.
+        static func readTrack(loading: () async throws -> [AVAssetTrack]) async throws -> Track? {
+            try Task.checkCancellation()
+            let tracks = try await loading()
+            try Task.checkCancellation()
+            if tracks.isEmpty { return nil }
+            guard tracks.count == 1, let only = tracks.first, only.mediaType == .audio else {
+                throw FoundationDownloadError.originalProblem(.offlineTrack)
+            }
+            try Task.checkCancellation()
+            let range = try await only.load(.timeRange)
+            try Task.checkCancellation()
+            let formats = try await only.load(.formatDescriptions)
+            try Task.checkCancellation()
+            guard formats.count == 1, let desc = formats.first,
+                CMFormatDescriptionGetMediaType(desc) == kCMMediaType_Audio
+            else { throw FoundationDownloadError.originalProblem(.offlineTrack) }
+            return Track(
+                count: tracks.count, mediaType: only.mediaType, range: range,
+                descriptions: formats.count, media: CMFormatDescriptionGetMediaType(desc),
+                subtype: CMFormatDescriptionGetMediaSubType(desc),
+                stream: CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee)
+        }
+
+        // HLS can expose a variant without exposing any AVAssetTrack. Preserve
+        // that observation separately from absent, malformed or failed metadata.
+        static func loaded(
+            playableOffline: () -> Bool, protected: Bool, singleAudioFLACVariant: Bool,
+            duration: CMTime, loading: () async throws -> [AVAssetTrack]
+        ) async throws -> Self {
+            let track = try await readTrack(loading: loading)
+            try Task.checkCancellation()
+            var result = Self(
+                playableOffline: playableOffline(), protected: protected,
+                singleAudioFLACVariant: singleAudioFLACVariant, duration: duration, track: track)
+            result.enumeratedEmpty = track == nil
+            return result
+        }
+
+        static func inspect(_ url: URL) async throws -> Self {
+            try Task.checkCancellation()
+            let asset = try localAsset(url)
+            guard asset.url == url, asset.assetCache?.isPlayableOffline == true else {
+                throw FoundationDownloadError.originalProblem(.offlineCache)
+            }
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                let protected = try await asset.load(.hasProtectedContent)
+                try Task.checkCancellation()
+                let variants = try await asset.load(.variants)
+                try Task.checkCancellation()
+                let duration = try await asset.load(.duration)
+                try Task.checkCancellation()
+                return try await loaded(
+                    playableOffline: {
+                        asset.url == url && asset.assetCache?.isPlayableOffline == true
+                    },
+                    protected: protected,
+                    singleAudioFLACVariant: variants.count == 1
+                        && variants.first?.videoAttributes == nil
+                        && variants.first?.audioAttributes?.formatIDs == [kAudioFormatFLAC],
+                    duration: duration, loading: { try await asset.load(.tracks) })
+            } onCancel: {
+                asset.cancelLoading()
+            }
+        }
+    }
+
+    /// The issuer must join the native delegate's finality and inspect the
+    /// complete offline FLAC rendition before returning. Never accept a file
+    /// from a caller, or infer live finality from a persisted receipt.
+    struct OriginalCompletion: Sendable {
+        fileprivate let resources: FoundationManagedOriginalFLAC.VerifiedResources
+        fileprivate let taskIdentifier: Int
+        fileprivate let package: FoundationNativeDownloadPackage
+        fileprivate let rendition: FoundationNativeDownloadRendition
+        fileprivate let delivery: FoundationManagedOriginalFLAC.VerifiedResources.Delivery?
+
+        func requireOwnership(
+            _ store: FoundationNativeAllocationStore,
+            source: FoundationManagedOriginalFLAC.VerifiedResources
+        ) throws {
+            guard source === resources else { throw FoundationDownloadError.cleanup }
+            _ = try store.activeOriginal(package, task: taskIdentifier)
+        }
+
+        @concurrent func validatedFile(
+            _ store: FoundationNativeAllocationStore,
+            source: FoundationManagedOriginalFLAC.VerifiedResources,
+            isCurrent: @MainActor @Sendable () -> Bool
+        ) async throws -> FoundationDownloadManifest.File {
+            try Task.checkCancellation()
+            try requireOwnership(store, source: source)
+            guard let delivery else { throw FoundationDownloadError.originalProblem(.delivery) }
+            // The sealed delivery verifies identity with this exact resource set
+            // before its timeline can authorize a truncated asset clock.
+            let digest = try delivery.digest(for: source)
+            let deliveredTimeline = source.timeline
+            guard rendition.requestedQuality == .original,
+                rendition.declaredAudioCodec == "flac", rendition.container == "hls",
+                rendition.duration.isFinite, rendition.duration > 0,
+                rendition.duration == source.duration
+            else { throw FoundationDownloadError.incomplete }
+            let scope = store.directory.lastPathComponent
+            guard let trackID = store.trackID, let owned = package.resolveOwnedURL(scope: scope)
+            else { throw FoundationDownloadError.incomplete }
+
+            // Only coordinateOriginal returns a sealed delivery after joining the
+            // native task. Read public metadata before the final protection pass
+            // so any newly materialized OS metadata is covered by the leaf audit.
+            let observed = try await OfflineFLAC.inspect(owned)
+            try Task.checkCancellation()
+            try observed.checkObservedMetadata(source.timeline, delivered: deliveredTimeline)
+            guard await isCurrent() else { throw CancellationError() }
+            try Task.checkCancellation()
+            try requireOwnership(store, source: source)
+            try FoundationNativeDownloadTransport.strengthenAllocationProtection(
+                package,
+                resolve: { candidate in
+                    guard !Task.isCancelled, candidate == package,
+                        (try? store.activeOriginal(candidate, task: taskIdentifier)) != nil,
+                        candidate.resolveOwnedURL(scope: scope) == owned
+                    else { return nil }
+                    return owned
+                })
+            try Task.checkCancellation()
+            try requireOwnership(store, source: source)
+            guard package.resolveOwnedURL(scope: scope) == owned else {
+                throw FoundationDownloadError.cleanup
+            }
+            let bytes = try FoundationDownloadStorage.verifiedNativeBytes(
+                package, directory: store.directory)
+            try Task.checkCancellation()
+            guard bytes > 0 else { throw FoundationDownloadError.incomplete }
+            let name = "original-" + UUID().uuidString + ".movpkg"
+            let receipt = try store.activeOriginal(package, task: taskIdentifier)
+            let proof = try FoundationDownloadManifest.File.Original(
+                timeline: source.timeline, name: name, bytes: bytes, receipt: receipt,
+                deliveryV1: digest)
+            try Task.checkCancellation()
+            let candidate = FoundationDownloadManifest.File(
+                name: name, bytes: bytes, digest: "", nativePackage: package,
+                nativeRendition: rendition, original: proof)
+            try await FoundationDownloadStorage.verifyOriginal(
+                candidate, trackID: trackID, directory: store.directory)
+            try Task.checkCancellation()
+            try requireOwnership(store, source: source)
+            return candidate
+        }
+    }
+
+    /// In-memory proof for one never-published allocation after live finality
+    /// and verified removal. It cannot authorize an active or cold package.
+    struct RetiredOriginal: Sendable {
+        let trackID: String
+        let package: FoundationNativeDownloadPackage
+        fileprivate let taskIdentifier: Int
+        let pin: FoundationScopedAccountRemoval.DrainPin
+
+        func matches(_ receipt: FoundationNativeAllocationStore.Receipt) -> Bool {
+            receipt.unpublishedOriginal == true && receipt.hasProvenRetirement
+                && receipt.completionAttempted == true
+                && receipt.coldSignOutProof == nil && receipt.trackID == trackID
+                && receipt.taskIdentifier == taskIdentifier
+                && receipt.sessionIdentifier == package.sessionIdentifier
+                && receipt.nativeURL == package.nativeURL
+                && receipt.package?.nativeURL == package.nativeURL
+                && receipt.package?.sessionIdentifier == package.sessionIdentifier
+                && receipt.package?.bookmark == package.bookmark
+                && receipt.package?.namespaceBookmark == package.namespaceBookmark
+        }
+    }
+
     #if DEBUG
         fileprivate static var diagnosticEnabled: Bool {
             ProcessInfo.processInfo.arguments.contains("-diagnosticNativeDownload")
         }
     #endif
+    static func traceRetirement(_ fields: String) {
+        #if DEBUG
+            if diagnosticEnabled {
+                FoundationJournal.shared.record("download.native stage=retirement " + fields)
+            }
+        #endif
+    }
+
     /// Reconnect only an independently fenced, unrepresented identifier. This
     /// observer never creates/cancels a task or reads/writes a native allocation.
     static func observeUnrepresentedEmptySession(
@@ -580,7 +1328,7 @@ nonisolated enum FoundationNativeDownloadTransport {
                     }
                 } else {
                     // A receipt/identity failure is never recategorized as a network error.
-                    do { try store.retire() } catch {
+                    do { try store.retire(allowPartialAllocation: true) } catch {
                         #if DEBUG
                             if diagnosticEnabled {
                                 FoundationJournal.shared.record(
@@ -770,7 +1518,20 @@ nonisolated enum FoundationNativeDownloadTransport {
             for identifier in identifiers {
                 let store = FoundationNativeAllocationStore(
                     directory: directory, sessionIdentifier: identifier)
-                guard store.validSession, !Task.isCancelled, await mayRetire() else { continue }
+                #if DEBUG
+                    traceRetirement(
+                        "boundary=sweep-entry validSession=\(store.validSession) cancelled=\(Task.isCancelled)"
+                    )
+                #endif
+                guard store.validSession, !Task.isCancelled, await mayRetire() else {
+                    #if DEBUG
+                        traceRetirement("boundary=sweep-admission result=false")
+                    #endif
+                    continue
+                }
+                #if DEBUG
+                    traceRetirement("boundary=sweep-admission result=true")
+                #endif
                 let worker = FoundationNativeDownloadDelegate(
                     progress: { _, _ in }, store: store, backgroundEventsFinished: { _ in },
                     deferLiveRetirementUntilFinality: true,
@@ -788,12 +1549,29 @@ nonisolated enum FoundationNativeDownloadTransport {
                         try await onFinality?(store)
                     }
                     retired.insert(identifier)
+                    #if DEBUG
+                        traceRetirement("boundary=sweep-retired result=true")
+                    #endif
                 } catch {
+                    #if DEBUG
+                        traceRetirement(
+                            "boundary=sweep-failed "
+                                + FoundationNativeDownloadErrorFields.scalars(error))
+
+                    #endif
                     // Preserve this receipt; unrelated verified downloads remain usable.
                 }
             }
         #endif
         return retired
+    }
+
+    /// Normalize both Foundation representations. Missing values stay unknown.
+    static func protectionName(_ attribute: Any?) -> String? {
+        #if os(iOS)
+            if let value = attribute as? FileProtectionType { return value.rawValue }
+        #endif
+        return attribute as? String
     }
 
     /// Security metadata only. The immutable completed proof is never refreshed.
@@ -808,7 +1586,8 @@ nonisolated enum FoundationNativeDownloadTransport {
                     + [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
         },
         protection: (URL) throws -> String? = { url in
-            try FileManager.default.attributesOfItem(atPath: url.path)[.protectionKey] as? String
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            return FoundationNativeDownloadTransport.protectionName(attributes[.protectionKey])
         },
         setProtection: (URL) throws -> Void = { url in
             #if os(iOS)
@@ -1073,9 +1852,8 @@ nonisolated enum FoundationNativeDownloadTransport {
             if values.isRegularFile == true {
                 regularFiles += 1
                 #if os(iOS)
-                    let protection =
-                        try FileManager.default.attributesOfItem(atPath: url.path)[.protectionKey]
-                        as? String
+                    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+                    let protection = protectionName(attributes[.protectionKey])
                     guard
                         protection
                             == FileProtectionType.completeUntilFirstUserAuthentication.rawValue
@@ -1164,6 +1942,7 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
     private let acknowledgedDelivery: (@Sendable (String) async -> Void)?
     private let acknowledgedFinality: @Sendable (String) async -> Void
     private let deferLiveRetirementUntilFinality: Bool
+    private let originalMaster: URL?
     private let retireAllocation: @Sendable () throws -> Void
     private var deliveryTail: Task<Void, Never>?
     private var finality: Bool?
@@ -1208,7 +1987,8 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
         acknowledgedFinality: @escaping @Sendable (String) async -> Void = { _ in
             await MainActor.run {}
         },
-        retireAllocation: (@Sendable () throws -> Void)? = nil
+        retireAllocation: (@Sendable () throws -> Void)? = nil,
+        originalMaster: URL? = nil
     ) {
         self.progress = progress
         self.store = store
@@ -1216,13 +1996,62 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
         self.acknowledgedDelivery = acknowledgedDelivery
         self.acknowledgedFinality = acknowledgedFinality
         self.deferLiveRetirementUntilFinality = deferLiveRetirementUntilFinality
-        self.retireAllocation = retireAllocation ?? { @Sendable in try store.retire() }
+        self.originalMaster = originalMaster
+        self.retireAllocation =
+            retireAllocation ?? { @Sendable in try store.retire(allowPartialAllocation: true) }
         self.announceAllocation = announceAllocation
         self.sealAllocation = sealAllocation
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.isSuspended = true
         self.delegateQueue = queue
+    }
+
+    fileprivate func originalTaskSucceeded() throws -> Bool {
+        try lock.withLock {
+            guard originalMaster != nil, !cleanupFailed, invalidationFailed != true
+            else { throw FoundationDownloadError.cleanup }
+            switch terminalResult {
+            case nil: return false
+            case .failure(let error)?: throw error
+            case .success?: return true
+            }
+        }
+    }
+
+    fileprivate var originalAnnouncement: URL? { lock.withLock { location } }
+
+    #if os(iOS)
+        fileprivate func matchesOriginal(_ session: URLSession, _ task: URLSessionTask) -> Bool {
+            guard let originalMaster, let assetTask = task as? AVAssetDownloadTask,
+                session.configuration.identifier == store.sessionIdentifier,
+                task.taskDescription == store.sessionIdentifier,
+                assetTask.urlAsset.url == originalMaster
+            else { return false }
+            return lock.withLock {
+                session === ownedSession && task.taskIdentifier > 0
+                    && task.taskIdentifier == liveTaskIdentifier
+            }
+        }
+    #endif
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler:
+            @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        completionHandler(
+            originalMaster == nil ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    }
+
+    func urlSession(
+        _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+        completionHandler:
+            @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        completionHandler(
+            originalMaster == nil ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
     }
 
     func activateDelegateQueue() { delegateQueue.isSuspended = false }
@@ -1332,6 +2161,18 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
         _ session: URLSession, mayRetire: @escaping @MainActor @Sendable () -> Bool,
         onFinality: (@Sendable () async throws -> Void)? = nil
     ) async throws {
+        #if DEBUG
+            var diagnosticBoundary = "attach"
+            var diagnosticSucceeded = false
+            defer {
+                FoundationNativeDownloadTransport.traceRetirement(
+                    "boundary=worker-exit last=\(diagnosticBoundary) result=\(diagnosticSucceeded) cancelled=\(Task.isCancelled)"
+                )
+            }
+        #endif
+        #if DEBUG
+            FoundationNativeDownloadTransport.traceRetirement("boundary=worker-attach")
+        #endif
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             // Cold reconnection must attach retirement before delivering its events.
@@ -1354,43 +2195,83 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
                 return
             }
             session.getAllTasks { tasks in
+                #if DEBUG
+                    FoundationNativeDownloadTransport.traceRetirement(
+                        "boundary=session-tasks count=\(tasks.count)")
+                #endif
                 for task in tasks { task.cancel() }
                 session.finishTasksAndInvalidate()
             }
         }
         // The final delegate callback alone does not join its model delivery. Retain
         // the session and receipt until both finality and the scoped owner check hold.
-        guard await finishAndAwaitFinality(session), !Task.isCancelled,
-            await mayRetire(), !Task.isCancelled
-        else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "finality"
+        #endif
+        guard await finishAndAwaitFinality(session) else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "first-cancellation"
+        #endif
+        guard !Task.isCancelled else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "first-owner"
+        #endif
+        guard await mayRetire(), !Task.isCancelled else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "on-finality"
+        #endif
         try await onFinality?()
-        guard !Task.isCancelled, await mayRetire(), !Task.isCancelled else {
-            throw FoundationDownloadError.cleanup
-        }
+        #if DEBUG
+            diagnosticBoundary = "second-cancellation"
+        #endif
+        guard !Task.isCancelled else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "second-owner"
+        #endif
+        guard await mayRetire(), !Task.isCancelled else { throw FoundationDownloadError.cleanup }
+        #if DEBUG
+            diagnosticBoundary = "allocation-retire"
+        #endif
         try retireAllocation()
+        #if DEBUG
+            diagnosticSucceeded = true
+        #endif
     }
 
     func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        // A final callback without this task's completion must unblock the
+        // join, but must never authorize cleanup or imply allocation absence.
+        let missingCompletion = lock.withLock {
+            originalMaster != nil && liveTaskIdentifier != nil && terminalResult == nil
+        }
         // Public NSURLSession.h declares this the final session message, including
         // systemic errors. Terminal delivery is not proof of a successful task,
         // allocation absence, package eligibility, deletion or retirement.
         let result = lock.withLock { () -> (Bool, CheckedContinuation<Void, Error>?) in
             guard invalidationFailed == nil else { return (false, nil) }
-            invalidationFailed = error != nil
+            invalidationFailed = error != nil || missingCompletion
             let pending = retirement
             retirement = nil
             return (true, pending)
         }
         guard result.0 else { return }
+        #if DEBUG
+            FoundationNativeDownloadTransport.traceRetirement(
+                "boundary=session-invalidated failed=\(error != nil)")
+            if let error {
+                FoundationNativeDownloadTransport.traceRetirement(
+                    "boundary=session-error " + FoundationNativeDownloadErrorFields.scalars(error))
+            }
+        #endif
         defer {
             let acknowledgement = acknowledgeFinalInvalidation()
-            let succeeded = error == nil
+            let succeeded = error == nil && !missingCompletion
             Task {
                 await acknowledgement.value
                 completeFinality(succeeded)
             }
         }
-        if error != nil {
+        if error != nil || missingCompletion {
             // Retain the exact receipt. A final session error does not provide the
             // original live task's no-allocation callback history or cleanup proof.
             result.1?.resume(throwing: FoundationDownloadError.cleanup)
@@ -1499,6 +2380,11 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
             return true
         }
         guard matched else { throw FoundationDownloadError.cleanup }
+        #if os(iOS)
+            if originalMaster != nil && !matchesOriginal(session, task) {
+                throw FoundationDownloadError.cleanup
+            }
+        #endif
         let absolute: URL
         do { absolute = try Self.validatedCallbackURL(location) } catch {
             #if DEBUG
@@ -1547,6 +2433,13 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
                     && terminalResult == nil && !completionClaimed
             })
         else { return }
+        #if os(iOS)
+            if originalMaster != nil && !matchesOriginal(session, task) {
+                lock.withLock { cleanupFailed = true }
+                complete(.failure(FoundationDownloadError.cleanup))
+                return
+            }
+        #endif
         // Do not let a duplicate/stale task callback manufacture terminal proof after
         // the session has already failed. The original authority stays untouched.
         if failedSession {
@@ -1611,7 +2504,9 @@ nonisolated final class FoundationNativeDownloadDelegate: FoundationNativeDownlo
                 pending?.resume(returning: sealed)
             } else {
                 if !deferLiveRetirementUntilFinality { try store.retire() }
-                complete(.failure(FoundationDownloadError.incomplete))
+                let reason: FoundationDownloadError =
+                    originalMaster == nil ? .incomplete : .originalProblem(.terminal)
+                complete(.failure(reason))
             }
         } catch { complete(.failure(FoundationDownloadError.cleanup)) }
     }
